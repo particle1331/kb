@@ -638,7 +638,7 @@ body {
 .navbar .navbar-nav .nav-link {
   font-family: var(--kb-mono);
   font-size: 0.88rem;
-  font-weight: 500;
+  font-weight: 700;
   letter-spacing: 0.02em;
   text-transform: lowercase;
   color: var(--kb-invert-fg) !important;
@@ -914,10 +914,14 @@ h1, h2, h3, h4, .title {
 }
 
 #title-block-header .title {
-  font-family: var(--kb-sans);
+  font-family: var(--kb-mono);
   font-weight: 500;
   font-size: 2rem;
   letter-spacing: -0.025em;
+}
+
+body.kb-section-index #title-block-header h1.title {
+  font-weight: 700;
 }
 
 #title-block-header .subtitle,
@@ -1135,7 +1139,7 @@ main h2 {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   align-items: stretch;
-  background-color: var(--kb-bg);
+  background-color: var(--kb-inset);
   border: 2px solid var(--kb-border);
   border-radius: var(--kb-radius-md);
   overflow: hidden;

@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "atlas"
+name = "atlas-knowledge-base"
 version = "0.1.0"
 description = "Atlas — personal local-first knowledge base and research environment"
 readme = "README.md"

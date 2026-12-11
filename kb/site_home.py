@@ -63,7 +63,7 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
     align-items: center;
     gap: 0.65rem;
     margin: 0;
-    font-family: var(--kb-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    font-family: var(--kb-mono, ui-monospace, monospace);
     font-size: 1.9rem;
     font-weight: 700;
     letter-spacing: -0.025em;
@@ -279,7 +279,7 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
     border-radius: var(--kb-radius-md, 4px);
     padding: 13px 16px;
     margin-bottom: 10px;
-    background: var(--kb-bg, #0d1117);
+    background: var(--kb-inset, #010409);
     transition: border-color 0.1s ease, background-color 0.1s ease;
   }
   .kb-result-item:hover {
@@ -376,7 +376,7 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
     border-radius: 0;
     padding: 0;
     overflow: hidden;
-    background: var(--kb-bg, #0d1117);
+    background: var(--kb-inset, #010409);
     transition: border-color 0.1s ease;
   }
   .kb-section-head:has(a:hover) + .kb-section-body,
@@ -394,7 +394,7 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
     border: none;
     border-radius: 0;
     overflow: hidden;
-    background: var(--kb-bg, #0d1117);
+    background: var(--kb-inset, #010409);
     text-decoration: none;
     color: inherit;
     transition: background-color 0.14s ease;
@@ -469,7 +469,7 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
     border: none;
     border-radius: 0;
     overflow: hidden;
-    background: var(--kb-bg, #0d1117);
+    background: var(--kb-inset, #010409);
     text-decoration: none;
     color: inherit;
     transition: background-color 0.12s ease;
