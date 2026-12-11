@@ -162,7 +162,7 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
     flex: 1;
     border: none;
     outline: none;
-    font-family: var(--kb-mono, ui-monospace, monospace);
+    font-family: var(--kb-sans);
     font-size: 0.9rem;
     background: transparent;
     color: var(--kb-fg-strong, #f0f6fc);
@@ -198,7 +198,7 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
     color: var(--kb-muted, #8b949e);
     border-radius: 0;
     padding: 0 11px;
-    font-family: var(--kb-mono, ui-monospace, monospace);
+    font-family: var(--kb-sans);
     font-size: 0.78rem;
     line-height: 1.3;
     letter-spacing: 0.01em;

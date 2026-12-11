@@ -477,6 +477,7 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
 
     assets_dir = stage_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
+    _copy_tree_filtered(Path(__file__).with_name("fonts"), assets_dir / "fonts")
     (assets_dir / "brand.svg").write_text(BRAND_ICON_SVG, encoding="utf-8")
     (assets_dir / "brand-light.svg").write_text(BRAND_ICON_LIGHT_SVG, encoding="utf-8")
     (assets_dir / "theme-sync.html").write_text(THEME_SYNC_SCRIPT_HTML, encoding="utf-8")
@@ -561,6 +562,7 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
                     "light": ["flatly", "lofi-light.scss"],
                 },
                 "highlight-style": "github",
+                "css": "assets/fonts/fonts.css",
                 "toc": True,
                 "code-fold": False,
                 "include-after-body": [

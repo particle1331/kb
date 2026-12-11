@@ -348,6 +348,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>__TITLE__ - Source Explorer</title>
   <link rel="icon" href="../../assets/brand.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="../../assets/fonts/fonts.css" />
   <script>
   (function () {
     try {
@@ -384,8 +385,8 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       --tok-num: #d9a45b;
       --tok-key: #8ab4b0;
       --line-hl: rgba(233, 84, 32, 0.16);
-      --mono: "Ubuntu Mono", "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      --sans: "Mona Sans VF", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Backtick Fix", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
     }
     :root[data-theme="light"] {
       --bg: #ffffff;
@@ -444,7 +445,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       min-width: 0;
     }
     .brand {
-      font-family: var(--mono);
+      font-family: var(--sans);
       font-weight: 500;
       font-size: 14px;
       color: var(--text-strong);
@@ -466,7 +467,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 14px;
-      font-family: var(--mono);
+      font-family: var(--sans);
       font-size: 12.5px;
       flex-shrink: 0;
     }
@@ -523,7 +524,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .tree-controls input {
       width: 100%;
       padding: 6px 10px;
-      font-family: var(--mono);
+      font-family: var(--sans);
       font-size: 12.5px;
       border: 1px solid var(--border);
       border-radius: 3px;
@@ -556,7 +557,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       cursor: pointer;
       user-select: none;
       color: var(--muted);
-      font-family: var(--mono);
+      font-family: var(--sans);
       font-size: 12.5px;
     }
     .tree-dir-label:hover { background: var(--bg-hover); color: var(--text); }
@@ -569,7 +570,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       cursor: pointer;
       color: var(--text);
       text-decoration: none;
-      font-family: var(--mono);
+      font-family: var(--sans);
       font-size: 12.5px;
       white-space: nowrap;
       overflow: hidden;

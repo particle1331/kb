@@ -417,8 +417,8 @@ $callout-color-tip: #3fb950;
 $callout-color-warning: #d29922;
 $callout-color-important: #e95420;
 
-$font-family-sans-serif: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
-$font-family-monospace: "Ubuntu Mono", "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+$font-family-sans-serif: "Mona Sans VF", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Backtick Fix", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+$font-family-monospace: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 $font-size-root: 15px;
 $headings-font-weight: 600;
 
@@ -458,8 +458,8 @@ $headings-font-weight: 600;
   --kb-radius-xs: 2px;
   --kb-radius: 3px;
   --kb-radius-md: 4px;
-  --kb-mono: "Ubuntu Mono", "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --kb-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  --kb-mono: var(--bs-font-monospace);
+  --kb-sans: var(--bs-font-sans-serif);
 }
 """
 
@@ -514,8 +514,8 @@ $callout-color-tip: #1a7f37;
 $callout-color-warning: #9a6700;
 $callout-color-important: #e95420;
 
-$font-family-sans-serif: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
-$font-family-monospace: "Ubuntu Mono", "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+$font-family-sans-serif: "Mona Sans VF", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Backtick Fix", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+$font-family-monospace: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 $font-size-root: 15px;
 $headings-font-weight: 600;
 
@@ -555,8 +555,8 @@ $headings-font-weight: 600;
   --kb-radius-xs: 2px;
   --kb-radius: 3px;
   --kb-radius-md: 4px;
-  --kb-mono: "Ubuntu Mono", "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --kb-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  --kb-mono: var(--bs-font-monospace);
+  --kb-sans: var(--bs-font-sans-serif);
 }
 """
 
@@ -636,7 +636,7 @@ body {
 }
 
 .navbar .navbar-nav .nav-link {
-  font-family: var(--kb-mono);
+  font-family: var(--kb-sans);
   font-size: 0.88rem;
   font-weight: 700;
   letter-spacing: 0.02em;
@@ -813,7 +813,7 @@ body {
 }
 
 #quarto-sidebar .sidebar-link {
-  font-family: var(--kb-mono);
+  font-family: var(--kb-sans);
   font-size: 0.85rem;
   color: var(--kb-muted);
 }
@@ -914,13 +914,14 @@ h1, h2, h3, h4, .title {
 }
 
 #title-block-header .title {
-  font-family: var(--kb-mono);
-  font-weight: 500;
+  font-family: var(--kb-sans);
+  font-weight: 600;
   font-size: 2rem;
   letter-spacing: -0.025em;
 }
 
 body.kb-section-index #title-block-header h1.title {
+  font-family: var(--kb-mono);
   font-weight: 700;
 }
 
@@ -973,7 +974,7 @@ main h2 {
   background-color: var(--kb-inset) !important;
   border-color: var(--kb-border-strong) !important;
   color: var(--kb-fg) !important;
-  font-family: var(--kb-mono);
+  font-family: var(--kb-sans);
   font-size: 0.84rem;
 }
 
@@ -1109,7 +1110,7 @@ main h2 {
 }
 
 .quarto-listing-category .category {
-  font-family: var(--kb-mono);
+  font-family: var(--kb-sans);
   font-size: 0.84rem;
   text-transform: lowercase;
   color: var(--kb-muted);
@@ -1121,7 +1122,7 @@ main h2 {
 }
 
 .quarto-listing-category-title {
-  font-family: var(--kb-mono);
+  font-family: var(--kb-sans);
   font-size: 0.82rem;
   text-transform: lowercase;
   color: var(--kb-dim);
@@ -1640,7 +1641,7 @@ blockquote {
 }
 
 #TOC .nav-link {
-  font-family: var(--kb-mono);
+  font-family: var(--kb-sans);
   font-size: 0.82rem;
   color: var(--kb-muted);
 }

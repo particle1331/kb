@@ -1,0 +1,14 @@
+@font-face {
+  font-family: "Mona Sans VF";
+  src: url("MonaSans.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Mona Sans VF";
+  src: url("MonaSans-Italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 200 900;
+  font-display: swap;
+}
