@@ -1,0 +1,34 @@
+id: wilkinson-shift-study
+title: Wilkinson Shift & Conditioning Study
+summary: >
+  Empirical backward error and orthogonality drift across ill-conditioned
+  symmetric matrices under Wilkinson-shifted QR steps.
+status: active
+tags:
+  - mathematics
+  - numerical-methods
+notes:
+  - conditioning-and-stability
+  - eigenvalues
+references:
+  - trefethen1997numerical
+  - strang2016linear
+
+stages:
+  run:
+    description: Generate stub residual curve and summary metrics
+    cmd: ["python", "-m", "wilkinson_shift_study.pipeline"]
+    inputs:
+      - src/wilkinson_shift_study/
+    outputs:
+      - outputs/results.md
+      - outputs/figures/residual.svg
+
+presentation:
+  entry: report.qmd
+  requires_stages: [run]
+  format: html
+  thumbnail: outputs/figures/residual.svg
+
+test:
+  cmd: ["pytest"]

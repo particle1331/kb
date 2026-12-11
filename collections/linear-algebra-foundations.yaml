@@ -1,0 +1,35 @@
+id: linear-algebra-foundations
+title: Linear Algebra Foundations
+description: >
+  Core matrix factorizations and spectral ideas bridging geometry and numerical computation.
+overview: |
+  Matrix factorizations are the structural backbone of modern applied mathematics, scientific
+  computing, and machine learning. Rather than treating a matrix merely as a grid of numbers,
+  spectral decompositions reveal what a linear transformation actually does geometrically:
+  rotating orthogonal coordinate frames, stretching along principal axes, and exposing the
+  subspaces where energy and sensitivity concentrate.
+
+  This collection builds that foundation in a deliberate progression from square operators to
+  arbitrary rectangular maps. It begins with [[eigenvalues|Eigenvalues and Eigenvectors]],
+  focusing on invariant directions, characteristic polynomials, and the real symmetric spectral
+  theorem $A = Q \Lambda Q^\top$. From there, [[svd|Singular Value Decomposition]] generalizes
+  orthogonal diagonalization to any $m \times n$ matrix via $A = U \Sigma V^\top$ and
+  establishes the Eckart–Young–Mirsky optimality theorem for best rank-$k$ approximation.
+
+  To connect the algebra directly to finite-precision behavior, the path culminates in
+  [[project:svd-exploration|Singular Value Decomposition Exploration]]. There, a cyclic Jacobi
+  SVD implementation is benchmarked across noisy low-rank, geometrically decaying, and
+  ill-conditioned Hilbert matrices—turning abstract singular value decay and condition numbers
+  into concrete empirical curves.
+status: active
+importance: 5
+tags:
+  - mathematics
+  - linear-algebra
+items:
+  - ref: note:eigenvalues
+    note: Start with invariant directions and the symmetric spectral theorem.
+  - ref: note:svd
+    note: Generalize spectral decomposition to arbitrary rectangular matrices.
+  - ref: project:svd-exploration
+    note: Numerical benchmarks of Jacobi SVD, low-rank errors, and Hilbert conditioning.

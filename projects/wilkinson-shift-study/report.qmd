@@ -1,0 +1,12 @@
+---
+title: "Wilkinson Shift & Conditioning Study"
+bibliography: ../../references.bib
+---
+
+## Overview
+
+This study measures backward error and orthogonality loss under Wilkinson shifts as matrix conditioning degrades (see [[conditioning-and-stability]] and [[eigenvalues]]) [@trefethen1997numerical; @strang2016linear].
+
+![Residual drift](outputs/figures/residual.svg)
+
+{{< include outputs/results.md >}}

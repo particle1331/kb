@@ -1,0 +1,31 @@
+---
+id: qr-decomposition
+title: QR Decomposition
+status: draft
+summary: >
+  Factorization of a matrix into an orthogonal basis Q and an upper-triangular
+  factor R via Gram-Schmidt, Householder reflectors, or Givens rotations.
+tags:
+  - mathematics
+  - linear-algebra
+  - numerical-methods
+  - method
+prerequisites:
+  - eigenvalues
+related:
+  - svd
+references:
+  - trefethen1997numerical
+  - strang2016linear
+created: 2026-12-09
+updated: 2026-12-09
+---
+
+## Overview
+
+Any matrix $A \in \mathbb{R}^{m \times n}$ ($m \ge n$) can be written as $A = QR$, where $Q$ has orthonormal columns and $R$ is upper triangular [@trefethen1997numerical; @strang2016linear].
+
+## Numerical Algorithms
+
+- **Modified Gram–Schmidt** improves orthogonality over classical Gram–Schmidt but still loses orthogonality when $A$ is ill-conditioned.
+- **Householder reflections** achieve backward stability and form the standard workhorse for least squares and eigenvalue iteration (see [[eigenvalues]] and [[svd]]).

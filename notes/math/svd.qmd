@@ -1,0 +1,43 @@
+---
+id: svd
+title: Singular Value Decomposition
+status: active
+summary: >
+  Factorization of any real or complex matrix into orthogonal rotations and
+  non-negative scaling along principal axes, with optimality for low-rank approximation.
+tags:
+  - mathematics
+  - linear-algebra
+  - numerical-methods
+  - concept
+prerequisites:
+  - eigenvalues
+related: []
+references:
+  - strang2016linear
+  - trefethen1997numerical
+created: 2026-12-09
+updated: 2026-12-09
+---
+
+## Statement
+
+Every matrix $A \in \mathbb{R}^{m \times n}$ admits a factorization
+
+$$
+A = U \Sigma V^\top,
+$$
+
+where $U \in \mathbb{R}^{m \times m}$ and $V \in \mathbb{R}^{n \times n}$ are orthogonal matrices and $\Sigma \in \mathbb{R}^{m \times n}$ is diagonal with non-negative entries $\sigma_1 \ge \sigma_2 \ge \dots \ge \sigma_r > 0$ [@strang2016linear; @trefethen1997numerical].
+
+## Connection to Eigenvalues
+
+The columns of $V$ are eigenvectors of $A^\top A$ and the columns of $U$ are eigenvectors of $A A^\top$, with $\sigma_i^2 = \lambda_i(A^\top A)$ (see [[eigenvalues]]).
+
+## Eckart–Young–Mirsky Theorem
+
+Truncating to the top $k$ singular triplets yields the best rank-$k$ approximation $A_k = \sum_{i=1}^k \sigma_i u_i v_i^\top$ in both spectral and Frobenius norms:
+
+$$
+\|A - A_k\|_2 = \sigma_{k+1}, \qquad \|A - A_k\|_F = \sqrt{\sum_{i=k+1}^r \sigma_i^2}.
+$$

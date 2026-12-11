@@ -1,0 +1,15 @@
+title: atlas
+
+home:
+  title: atlas knowledge base
+  description: |-
+    a workspace for efficient read / write of notes, snippets, and runnable[^runnable] projects
+
+    [^runnable]: Kept runnable over time via a consistent interface across projects and tests that ensure workflows are current.
+  projects:
+    - svd-exploration          # 1st = featured showcase card
+    - tridiagonal-qr-bench     # 2nd & 3rd = secondary project row
+    - wilkinson-shift-study
+  collections:
+    - linear-algebra-foundations
+    - numerical-linear-algebra

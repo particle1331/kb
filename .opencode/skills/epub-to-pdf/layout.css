@@ -1,0 +1,211 @@
+/* Reflowable book layout; the converter uses the same text and image bounds. */
+@page {
+  size: letter;
+  margin: .82in .92in;
+  @top-left {
+    content: string(chapter);
+    font: 8pt "DejaVu Sans", Arial, sans-serif;
+    color: #454545;
+    vertical-align: bottom;
+    margin-bottom: 12pt;
+    padding-bottom: 7pt;
+    border-bottom: .5pt solid #d0d0d0;
+  }
+  @bottom-right {
+    content: counter(page);
+    font: bold 9pt "DejaVu Sans", Arial, sans-serif;
+    color: #242424;
+    vertical-align: top;
+    padding-top: 14pt;
+  }
+  @bottom-left {
+    content: "Contents";
+    -weasy-link: url(#contents);
+    font: 8pt "DejaVu Sans", Arial, sans-serif;
+    color: #a60017;
+    vertical-align: top;
+    padding-top: 14pt;
+  }
+}
+@page front {
+  @top-left { content: none; }
+  @bottom-left { content: none; }
+}
+@page cover {
+  @top-left { content: none; }
+  @bottom-left { content: none; }
+  @bottom-right { content: none; }
+}
+@page divider {
+  background: #f8f5f4;
+  @top-left { content: none; }
+}
+
+html { font: 11pt/1.45 "DejaVu Serif", Georgia, serif; color: #1b1b1b; }
+body { margin: 0; }
+.epub-section, .contents-page { break-before: page; }
+.epub-section:first-child, .contents-page:first-child { break-before: auto; }
+.epub-section[data-running] { string-set: chapter attr(data-running); }
+.epub-section.cover { page: cover; text-align: center; }
+.epub-section.part { page: divider; }
+.contents-page { page: front; }
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: "DejaVu Sans", Arial, sans-serif;
+  line-height: 1.18;
+  hyphens: none;
+  break-after: avoid;
+  bookmark-level: none;
+}
+h1 { font-size: 17pt; color: #a60017; margin: 20pt 0 7pt; }
+h2 { font-size: 13.25pt; margin: 15pt 0 5pt; }
+h3 { font-size: 11pt; margin: 12pt 0 4.5pt; }
+h4, h5, h6 { font-size: 10pt; margin: 12pt 0 4.5pt; }
+[data-outline] { bookmark-label: attr(data-outline); bookmark-state: closed; }
+[data-outline-level="1"] { bookmark-level: 1; bookmark-state: open; }
+[data-outline-level="2"] { bookmark-level: 2; }
+[data-outline-level="3"] { bookmark-level: 3; }
+[data-outline-level="4"] { bookmark-level: 4; }
+[data-outline-level="5"] { bookmark-level: 5; }
+[data-outline-level="6"] { bookmark-level: 6; }
+.opening {
+  font-size: 27pt;
+  color: #171717;
+  margin: 0 0 21pt;
+  padding-bottom: 14pt;
+  border-bottom: 1.2pt solid #c7001b;
+}
+.opening .label, .eyebrow {
+  display: block;
+  margin: 0 0 8pt;
+  font: bold 9pt/1.4 "DejaVu Sans", Arial, sans-serif;
+  letter-spacing: 1.6pt;
+  text-transform: uppercase;
+  color: #bd001a;
+}
+.part .opening { margin-top: 90pt; }
+
+.contents-page { font: 9.6pt/1.4 "DejaVu Sans", Arial, sans-serif; }
+.toc-heading {
+  margin: 0 0 12pt;
+  padding-bottom: 10pt;
+  border-bottom: 1pt solid #c7001b;
+  font: bold 32pt/1.13 "DejaVu Serif", Georgia, serif;
+  color: #171717;
+}
+.contents-page ol, .contents-page ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.toc-row { break-inside: avoid; margin: 0; }
+.toc-row a { display: block; padding: 1.4pt 0; color: inherit; }
+.toc-row a::after {
+  content: leader(dotted) target-counter(attr(href), page);
+  color: #565656;
+}
+.toc-level-1 { font-weight: bold; }
+.toc-level-2 { padding-left: 12pt; }
+.toc-level-3 { padding-left: 24pt; }
+.toc-level-4 { padding-left: 36pt; }
+.toc-level-5, .toc-level-6 { padding-left: 48pt; }
+
+p { margin: 0 0 8.5pt; widows: 3; orphans: 3; overflow-wrap: anywhere; }
+a { color: #a60017; text-decoration: none; overflow-wrap: anywhere; }
+sup, sub { line-height: 0; }
+ul, ol { margin: 5pt 0 9pt; padding-left: 19pt; }
+li { margin: 2pt 0; overflow-wrap: anywhere; }
+dt { font-weight: bold; break-after: avoid; }
+dd { margin: 2pt 0 7pt 15pt; }
+
+img, svg { max-width: 100%; max-height: 535pt; height: auto; }
+figure, .figure { text-align: center; break-inside: avoid; }
+figure { margin: 13pt 0 12pt; }
+figure img, .figure img { display: block; margin: 0 auto; }
+.cover figure { margin: 0; }
+.cover img, .cover svg { max-height: 666pt; }
+img.emoji { display: inline; height: .93em; width: auto; vertical-align: -.1em; }
+figcaption, .figure > h6, figure > h6 {
+  margin: 7pt 0 0;
+  padding-top: 6pt;
+  border-top: .5pt solid #c9c9c9;
+  font: 9pt/1.36 "DejaVu Sans", Arial, sans-serif;
+  color: #3d3d3d;
+  text-align: left;
+  break-before: avoid;
+  break-after: auto;
+}
+figcaption .label, .figure > h6 .label { color: #a60017; font-weight: bold; }
+
+blockquote, aside, [data-type="note"] {
+  margin: 11pt 0;
+  padding: 7pt 11pt;
+  border-left: 2pt solid #c7001b;
+  box-decoration-break: clone;
+}
+aside, [data-type="note"] { background: #f8f3f3; }
+aside p:last-child, blockquote p:last-child { margin-bottom: 0; }
+[data-type="attribution"] { font-size: 9.25pt; font-style: italic; }
+[data-type="footnotes"] {
+  margin-top: 16pt;
+  padding-top: 8pt;
+  border-top: .75pt solid #c9c9c9;
+  font-size: 9pt;
+}
+[data-type="footnote"] { break-inside: avoid; }
+
+/* Standard HTMLBook index markup, including its nested entry lists. */
+.epub-section .index > div[data-type="index"] {
+  columns: 2;
+  column-gap: 24pt;
+  font: 8.5pt/1.35 "DejaVu Sans", Arial, sans-serif;
+}
+[data-type="indexdiv"] > h3 {
+  margin: 9pt 0 3pt;
+  padding-bottom: 2pt;
+  border-bottom: .5pt solid #d4caca;
+  color: #a60017;
+}
+[data-type="indexdiv"] ul { margin: 2pt 0 0; padding: 0; list-style: none; }
+[data-type="indexdiv"] ul ul { padding-left: 9pt; }
+[data-type="index-term"] { font-weight: bold; }
+
+pre, code, kbd { font-family: "DejaVu Sans Mono", Menlo, monospace; hyphens: none; }
+code { font-size: .91em; overflow-wrap: anywhere; }
+pre {
+  margin: 8pt 0 10pt;
+  padding: 7pt 9pt;
+  border-left: 1.5pt solid #bdbdbd;
+  background: #f4f4f4;
+  font-size: 8.8pt;
+  line-height: 1.28;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-decoration-break: clone;
+  widows: 3;
+  orphans: 3;
+}
+pre code { font-size: inherit; }
+pre .k, pre .kn, pre .kc { font-weight: bold; }
+pre .s, pre .s1, pre .s2 { color: #a60017; }
+pre .c, pre .c1, pre .cm { color: #555; font-style: italic; }
+
+table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  margin: 11pt 0;
+  font: 8.7pt/1.35 "DejaVu Sans", Arial, sans-serif;
+}
+caption { text-align: left; font-weight: bold; color: #a60017; break-after: avoid; }
+thead { background: #f1e8e8; }
+th, td {
+  text-align: left;
+  vertical-align: top;
+  padding: 5pt 6pt;
+  border-bottom: .45pt solid #d1caca;
+  overflow-wrap: anywhere;
+}
+th p, td p { margin: 0; }
+tbody tr:nth-child(even) { background: #f6f6f6; }
