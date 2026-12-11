@@ -1,4 +1,4 @@
-# Atlas
+# atlas-knowledge-base
 
 A personal local-first knowledge base built for efficient reading, writing, and navigation of highly connected ideas — linking mathematical notes, reproducible Python computation, Quarto showcases, and AI-assisted knowledge retrieval via the `kb` CLI.
 
