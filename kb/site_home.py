@@ -184,14 +184,11 @@ _HOME_BLOCK_TEMPLATE = r"""```{=html}
   .kb-section-head a {
     font-size: 0.875rem;
   }
-  .kb-home .kb-project-card:first-child,
-  .kb-home .kb-col-card:first-child {
+  .kb-home .kb-project-card:first-child {
     border-top: 0;
   }
-  @media (min-width: 768px) {
-    .kb-home .kb-collection-list > .kb-col-card:nth-child(2) {
-      border-top: 0;
-    }
+  .kb-home .kb-collection-list {
+    margin-block-start: 0.85rem;
   }
 
   .kb-note-list {
@@ -274,10 +271,10 @@ __MASTHEAD_BLOCK__
       <button id="kbClearBtn" class="kb-clear-btn" type="button" hidden>Clear</button>
     </div>
     <div class="kb-filter-row" role="group" aria-label="Filter by type">
-      <button class="kb-kind-btn active" data-kind="all" type="button" aria-pressed="true">All (__TOTAL_COUNT__)</button>
-      <button class="kb-kind-btn" data-kind="note" type="button" aria-pressed="false">Notes (__NOTES_COUNT__)</button>
-      <button class="kb-kind-btn" data-kind="project" type="button" aria-pressed="false">Projects (__PROJECTS_COUNT__)</button>
-      <button class="kb-kind-btn" data-kind="collection" type="button" aria-pressed="false">Collections (__COLLECTIONS_COUNT__)</button>
+      <button class="kb-kind-btn active" data-kind="all" type="button" aria-pressed="true">all (__TOTAL_COUNT__)</button>
+      <button class="kb-kind-btn" data-kind="note" type="button" aria-pressed="false">notes (__NOTES_COUNT__)</button>
+      <button class="kb-kind-btn" data-kind="project" type="button" aria-pressed="false">projects (__PROJECTS_COUNT__)</button>
+      <button class="kb-kind-btn" data-kind="collection" type="button" aria-pressed="false">collections (__COLLECTIONS_COUNT__)</button>
     </div>
   </div>
   __EXAMPLES__
@@ -667,7 +664,7 @@ def build_home_qmd(
             for col in home_collections
         )
         sections.append(
-            _render_section("collections", "Collections", f'<div class="kb-collection-list">{rows}</div>')
+            _render_section("collections", "Awesome collections", f'<div class="kb-collection-list">{rows}</div>')
         )
 
     site_title = repo.site.title if repo.site is not None else "atlas"

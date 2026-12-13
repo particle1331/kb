@@ -43,7 +43,7 @@ def _make_showcase_repo(tmp_path: Path) -> Path:
         "---\nid: svd\ntitle: Singular Value Decomposition\nsummary: Optimal low-rank factorization.\n---\nBody.\n",
     )
     _write(
-        tmp_path / "notes/math/eigenvalues.ipynb",
+        tmp_path / "notes/linear-algebra/eigenvalues.ipynb",
         json.dumps(
             {
                 "nbformat": 4,
@@ -260,6 +260,10 @@ def test_quarto_single_project_stale_cache_and_all_grid(
     assert "Research &amp; Knowledge Base" not in hub_html
     assert "assets/brand.svg" in hub_html
     assert "assets/brand-light.svg" in hub_html
+    assert re.search(
+        r'<link\b(?=[^>]*\brel="icon")(?=[^>]*\bhref="[^"]*assets/favicon\.svg")',
+        hub_html,
+    )
     assert "quarto-color-scheme-toggle" in hub_html
     assert 'data-mode="light"' in hub_html
     assert 'data-mode="dark"' in hub_html
@@ -275,14 +279,23 @@ def test_quarto_single_project_stale_cache_and_all_grid(
     assert "Singular Value Decomposition" in hub_html
     assert (root / "build/site/assets/brand.svg").is_file()
     assert (root / "build/site/assets/brand-light.svg").is_file()
+    assert (root / "build/site/assets/favicon.svg").is_file()
     for label in ("notes", "projects", "collections"):
         listing_html = (root / f"build/site/{label}/index.html").read_text(encoding="utf-8")
         assert re.search(rf"<h1\b[^>]*>{label}</h1>", listing_html)
+        assert 'class="quarto-listing-category-title">categories<' in listing_html
+        assert 'data-category="">all <span' in listing_html
     assert (root / "build/site/notes/svd/index.html").is_file()
     eigen_html = (root / "build/site/notes/eigenvalues/index.html").read_text(encoding="utf-8")
     assert "EIGEN_SAVED_OUTPUT_OK" in eigen_html
     assert "../svd/index.html" in eigen_html
-    assert "Math" in eigen_html  # topic-grouped sidebar section
+    notes_html = (root / "build/site/notes/index.html").read_text(encoding="utf-8")
+    for page in (eigen_html, notes_html):
+        sidebar = re.search(r'<nav id="quarto-sidebar"[^>]*>(.*?)</nav>', page, re.DOTALL)
+        assert sidebar is not None
+        assert '<span class="menu-text">linear-algebra</span>' in sidebar[1]
+        assert '<span class="menu-text">math</span>' in sidebar[1]
+        assert "All notes" not in sidebar[1]
     assert (root / "build/site/thumbnails/alpha-lab.svg").is_file()
     assert (root / "build/site/projects/beta-lab/index.html").is_file()
 
@@ -356,11 +369,22 @@ def test_site_scaffold_configures_light_default_and_dark_option(tmp_path: Path) 
 
     assert (stage_dir / "lofi-dark.scss").is_file()
     assert (stage_dir / "lofi-light.scss").is_file()
-    for filename in ("brand.svg", "brand-light.svg"):
+    for filename, title_blue in (("brand.svg", "#8bb9ec"), ("brand-light.svg", "#245fa8")):
         logo = (stage_dir / "assets" / filename).read_text(encoding="utf-8")
         assert logo.count("<polygon ") == 9
         assert logo.count("<polyline ") == 4
         assert 'fill="#e95420"' in logo
+        assert logo.count(f'fill="{title_blue}"') == 2
+        assert re.search(rf'<polygon points="20\.8,2 [^"]+" fill="{title_blue}"/>', logo)
+        assert '<g stroke="#000000" stroke-width="0.45"' in logo
+        assert '<path stroke="#000000" stroke-width="1.5"' in logo
+        assert '<g stroke-width="0.65"' in logo
+        assert logo.count('stroke="#e95420"') == 2
+        assert logo.count(f'stroke="{title_blue}"') == 2
+    favicon = (stage_dir / "assets/favicon.svg").read_text(encoding="utf-8")
+    assert favicon.count("<polygon ") == 2
+    assert 'fill="#e95420"' in favicon
+    assert 'stroke="#000000"' in favicon
     assert (stage_dir / "assets/theme-sync.html").is_file()
 
     cfg = yaml.safe_load((stage_dir / "_quarto.yml").read_text(encoding="utf-8"))
@@ -370,6 +394,7 @@ def test_site_scaffold_configures_light_default_and_dark_option(tmp_path: Path) 
     assert theme["light"] == ["flatly", "lofi-light.scss"]
     assert cfg["format"]["html"]["respect-user-color-scheme"] is False
     assert cfg["website"]["search"] is False
+    assert cfg["website"]["favicon"] == "assets/favicon.svg"
     assert cfg["website"]["navbar"]["logo"] == {
         "light": "assets/brand-light.svg",
         "dark": "assets/brand.svg",

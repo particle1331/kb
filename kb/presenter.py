@@ -30,6 +30,7 @@ from kb.site_home import build_home_qmd
 from kb.site_theme import (
     BRAND_ICON_LIGHT_SVG,
     BRAND_ICON_SVG,
+    FAVICON_SVG,
     LOFI_DARK_THEME_SCSS,
     LOFI_LIGHT_THEME_SCSS,
     THEME_SYNC_SCRIPT_HTML,
@@ -365,10 +366,6 @@ def _make_placeholder_qmd(
     )
 
 
-def _topic_display_name(topic_slug: str) -> str:
-    return " ".join(part.capitalize() for part in topic_slug.split("-")) if topic_slug else "General"
-
-
 def _note_stage_entry_name(note: Note) -> str:
     return "index.ipynb" if note.source_format == "ipynb" else "index.qmd"
 
@@ -460,6 +457,7 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
     assets_dir.mkdir(parents=True, exist_ok=True)
     (assets_dir / "brand.svg").write_text(BRAND_ICON_SVG, encoding="utf-8")
     (assets_dir / "brand-light.svg").write_text(BRAND_ICON_LIGHT_SVG, encoding="utf-8")
+    (assets_dir / "favicon.svg").write_text(FAVICON_SVG, encoding="utf-8")
     (assets_dir / "theme-sync.html").write_text(THEME_SYNC_SCRIPT_HTML, encoding="utf-8")
     (stage_dir / "lofi-dark.scss").write_text(LOFI_DARK_THEME_SCSS, encoding="utf-8")
     (stage_dir / "lofi-light.scss").write_text(LOFI_LIGHT_THEME_SCSS, encoding="utf-8")
@@ -473,14 +471,12 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
     for note in repo.notes:
         notes_by_topic.setdefault(note.topic or "general", []).append(note)
 
-    sidebar_contents: list[Any] = [
-        {"text": "All notes", "href": "notes/index.qmd"},
-    ]
+    sidebar_contents: list[dict[str, Any]] = []
     for topic_slug in sorted(notes_by_topic):
         topic_notes = sorted(notes_by_topic[topic_slug], key=lambda n: n.title.lower())
         sidebar_contents.append(
             {
-                "section": _topic_display_name(topic_slug),
+                "section": topic_slug,
                 "contents": [
                     {
                         "text": n.title,
@@ -509,9 +505,13 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
             ],
             "resources": ["assets/**", "thumbnails/**", "notes/assets/**"],
         },
+        "language": {
+            "listing-page-field-categories": "categories",
+            "listing-page-category-all": "all",
+        },
         "website": {
             "title": site_title,
-            "favicon": "assets/brand-light.svg",
+            "favicon": "assets/favicon.svg",
             "search": False,
             "navbar": {
                 "title": site_title,
@@ -775,8 +775,9 @@ def _stage_notes_and_collections(
     (notes_dir / "index.qmd").write_text(
         "---\n"
         'title: "notes"\n'
-        'subtitle: "Concepts, derivations, methods, and self-contained technical references"\n'
+        'subtitle: "self-contained notebooks on concepts, derivations, and methods"\n'
         "page-layout: full\n"
+        "sidebar: notes\n"
         "body-classes: kb-section-index\n"
         "listing:\n"
         "  id: notes-list\n"
@@ -906,7 +907,7 @@ def _stage_notes_and_collections(
     (collections_dir / "index.qmd").write_text(
         "---\n"
         'title: "collections"\n'
-        'subtitle: "Study paths based on existing notes and projects"\n'
+        'subtitle: "a suggested order for exploring related notes and projects”"\n'
         "page-layout: full\n"
         "body-classes: kb-section-index\n"
         "listing:\n"
@@ -1005,7 +1006,7 @@ def _write_hub_files(
     (projects_dir / "index.qmd").write_text(
         "---\n"
         'title: "projects"\n'
-        'subtitle: "Reproducible computational experiments, models, and mathematical explorations"\n'
+        'subtitle: "reproducible computational experiments, models, and mathematical explorations"\n'
         "page-layout: full\n"
         "body-classes: kb-section-index\n"
         "listing:\n"

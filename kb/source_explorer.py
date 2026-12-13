@@ -347,7 +347,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>__TITLE__ - Source Explorer</title>
-  <link rel="icon" href="../../assets/brand-light.svg" type="image/svg+xml" />
+  <link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml" />
   <script>
   (function () {
     try {

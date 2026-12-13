@@ -101,7 +101,7 @@ def test_notebooks_are_tagged_for_cell_rendering_and_labels_say_projects(tmp_pat
     assert nb_file.content is not None
 
     html_text = render_source_explorer_html(proj, files)
-    assert '<link rel="icon" href="../../assets/brand-light.svg" type="image/svg+xml" />' in html_text
+    assert '<link rel="icon" href="../../assets/favicon.svg" type="image/svg+xml" />' in html_text
     assert "All Projects" in html_text
     assert "Back to Project" in html_text
     assert "function renderNotebook" in html_text

@@ -120,21 +120,26 @@ def render_collection_card_html(
     return f'<a class="kb-col-card kb-entry-row" href="{html.escape(href, quote=True)}">{inner}</a>'
 
 
-def _brand_icon_svg(*, empty: str, player: str, outline: str) -> str:
-    """Render the Atlas Hex board with the palette for the current theme."""
+def _brand_icon_svg(*, empty: str, player: str) -> str:
+    """Match the thin interior seams to the black trim around the perimeter accents."""
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 26" width="34" height="26" fill="none" aria-hidden="true">
-  <g stroke="{outline}" stroke-width="1.1" stroke-linejoin="miter">
+  <g stroke="#000000" stroke-width="0.45" stroke-linejoin="miter">
     <polygon points="5.6,2 9.4,4.2 9.4,8.6 5.6,10.8 1.8,8.6 1.8,4.2" fill="{empty}"/>
     <polygon points="13.2,2 17,4.2 17,8.6 13.2,10.8 9.4,8.6 9.4,4.2" fill="#e95420"/>
-    <polygon points="20.8,2 24.6,4.2 24.6,8.6 20.8,10.8 17,8.6 17,4.2" fill="{empty}"/>
+    <polygon points="20.8,2 24.6,4.2 24.6,8.6 20.8,10.8 17,8.6 17,4.2" fill="{player}"/>
     <polygon points="9.4,8.6 13.2,10.8 13.2,15.2 9.4,17.4 5.6,15.2 5.6,10.8" fill="{player}"/>
     <polygon points="17,8.6 20.8,10.8 20.8,15.2 17,17.4 13.2,15.2 13.2,10.8" fill="#e95420"/>
-    <polygon points="24.6,8.6 28.4,10.8 28.4,15.2 24.6,17.4 20.8,15.2 20.8,10.8" fill="{player}"/>
+    <polygon points="24.6,8.6 28.4,10.8 28.4,15.2 24.6,17.4 20.8,15.2 20.8,10.8" fill="{empty}"/>
     <polygon points="13.2,15.2 17,17.4 17,21.8 13.2,24 9.4,21.8 9.4,17.4" fill="#e95420"/>
     <polygon points="20.8,15.2 24.6,17.4 24.6,21.8 20.8,24 17,21.8 17,17.4" fill="{empty}"/>
     <polygon points="28.4,15.2 32.2,17.4 32.2,21.8 28.4,24 24.6,21.8 24.6,17.4" fill="{empty}"/>
   </g>
-  <g stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <path stroke="#000000" stroke-width="1.5" d="
+    M 1.8,4.2 L 5.6,2 9.4,4.2 13.2,2 17,4.2 20.8,2 24.6,4.2
+    V 8.6 L 28.4,10.8 V 15.2 L 32.2,17.4 V 21.8
+    L 28.4,24 24.6,21.8 20.8,24 17,21.8 13.2,24 9.4,21.8
+    V 17.4 L 5.6,15.2 V 10.8 L 1.8,8.6 Z"/>
+  <g stroke-width="0.65" stroke-linecap="round" stroke-linejoin="round">
     <polyline points="1.8,4.2 5.6,2 9.4,4.2 13.2,2 17,4.2 20.8,2 24.6,4.2" stroke="#e95420"/>
     <polyline points="9.4,21.8 13.2,24 17,21.8 20.8,24 24.6,21.8 28.4,24 32.2,21.8" stroke="#e95420"/>
     <polyline points="1.8,4.2 1.8,8.6 5.6,10.8 5.6,15.2 9.4,17.4 9.4,21.8" stroke="{player}"/>
@@ -144,8 +149,13 @@ def _brand_icon_svg(*, empty: str, player: str, outline: str) -> str:
 """
 
 
-BRAND_ICON_SVG = _brand_icon_svg(empty="#343b44", player="#f0f6fc", outline="#010409")
-BRAND_ICON_LIGHT_SVG = _brand_icon_svg(empty="#d8dee4", player="#1f2328", outline="#ffffff")
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <g fill="#e95420" stroke="#000000" stroke-width="2">
+    <polygon points="12.5,14 19.5,18 19.5,26 12.5,30 5.5,26 5.5,18"/>
+    <polygon points="19.5,2 26.5,6 26.5,14 19.5,18 12.5,14 12.5,6"/>
+  </g>
+</svg>
+"""
 
 THEME_SYNC_SCRIPT_HTML = """<script>
 (function () {
@@ -398,6 +408,9 @@ _DARK_COLORS = {
     "accent-text": "#ff9c73",
     "code-fg": "#c3cdda",
 }
+
+BRAND_ICON_SVG = _brand_icon_svg(empty="#343b44", player=_DARK_COLORS["link"])
+BRAND_ICON_LIGHT_SVG = _brand_icon_svg(empty="#d8dee4", player=_LIGHT_COLORS["link"])
 
 
 def _theme_scss(colors: Mapping[str, str]) -> str:
@@ -975,11 +988,19 @@ a:hover .kb-row-title,
 .kb-collection-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  row-gap: 0.85rem;
 }
 
 .kb-collection-list > .kb-col-card {
   display: flex;
   flex-direction: column;
+  padding-inline: 1rem;
+  border: 1px solid var(--kb-border);
+  border-radius: var(--kb-radius);
+}
+
+.kb-collection-list > .kb-col-card:hover {
+  border-color: var(--kb-border-strong);
 }
 
 .kb-col-card > .kb-tags {
