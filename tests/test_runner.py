@@ -107,8 +107,9 @@ def test_hybrid_caching_skip_invalidate_and_force(tmp_path: Path) -> None:
     ]
     assert (root / "projects/demo-lab/outputs/c.txt").read_text(encoding="utf-8") == "2"
 
-    # 3. Editing a helper inside directory input src/demo_lab/ invalidates both step-a and step-b
-    _write(root / "projects/demo-lab/src/demo_lab/helper.py", "FACTOR = 5\n")
+    # 3. Editing a helper invalidates both stages. Change the file size too so
+    # CPython cannot reuse timestamp-based bytecode from the same second.
+    _write(root / "projects/demo-lab/src/demo_lab/helper.py", "FACTOR = 50\n")
     statuses = {s.stage: s for s in inspect_project_cache(root, "demo-lab")}
     assert statuses["step-a"].state == "stale"
     assert any("helper.py" in reason for reason in statuses["step-a"].reasons)
@@ -120,7 +121,7 @@ def test_hybrid_caching_skip_invalidate_and_force(tmp_path: Path) -> None:
         ("step-b", "ran"),
     ]
     metrics = json.loads((root / "projects/demo-lab/outputs/metrics.json").read_text(encoding="utf-8"))
-    assert metrics == {"result": "hello:5"}
+    assert metrics == {"result": "hello:50"}
 
     # 4. Tampering with an output invalidates only step-b
     _write(root / "projects/demo-lab/outputs/metrics.json", '{"tampered": true}')
