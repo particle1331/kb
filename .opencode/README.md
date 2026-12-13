@@ -4,7 +4,7 @@ Project commands live in `commands/` and reload automatically in OpenCode.
 
 ## Agents
 
-The seven custom agents live in `agents/*.md` in this repository, not in
+The custom agents live in `agents/*.md` in this repository, not in
 `~/.config/opencode/agents/`. Keep these definitions in Git and edit them here.
 Each file contains the agent's model, explicit reasoning variant, permissions
 and instructions. Every custom agent must specify its reasoning level as
@@ -17,6 +17,7 @@ and instructions. Every custom agent must specify its reasoning level as
 | Oracle | `openai/gpt-6.2-astra#xhigh` |
 | Librarian | `openai/gpt-6-luna#medium` |
 | Explore | `openai/gpt-6-luna-fast#low` |
+| Atlas dump developer | `openai/gpt-6-luna#medium` |
 
 From the repository root, inspect the configuration OpenCode actually loads:
 
@@ -54,21 +55,17 @@ approval step. Add optional guidance, for example:
 
 The command runs in a fresh child session using `openai/gpt-6-luna`,
 leaving the main session's agent and model unchanged. OpenCode returns the
-child's result to the main agent. The [commit command handoff rule](../AGENTS.md#commit-command-handoff)
-instructs the main agent to display the hashes and summary without repeating the review,
-so you do not need to open the child session. Displaying the result uses a
-main-model response; the repository review and commits run on Luna.
+child's result to the main session, so you do not need to open the child session
+to see the hashes and summary.
 
 The child stages selected changes and creates new commits, but never pushes,
-amends existing commits, rewrites history or discards work. Ambiguous files
-(such as an unexplained résumé PDF update) remain uncommitted. Existing staged
-work is preserved; if it prevents safe grouping, the command reports a blocker.
-Before creating commits, the child runs `make doctor` once from the repository
-root, even for prose-only changes, plus any applicable content or rendering
-checks. The child must attempt the unmodified command; a failing or unavailable
-doctor check blocks commits unless you explicitly authorize proceeding after
-the reported failure. That exception does not waive content checks or commit
-hooks. Clean-tree and read-only reviews do not require doctor.
+amends existing commits, rewrites history or discards work. Ambiguous changes
+remain uncommitted. Existing staged work is preserved; if it prevents safe
+grouping, the command reports a blocker.
+Before creating commits, the child runs the applicable checks from
+[AGENTS.md](../AGENTS.md) and respects commit hooks. It skips `make doctor`
+because Atlas has no such target. Clean-tree and read-only reviews do not
+require pre-commit checks.
 Checks and commit hooks may produce generated changes, which are reviewed
 rather than automatically included. Undoing commits requires a separate request.
 
