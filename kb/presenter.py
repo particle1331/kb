@@ -298,7 +298,7 @@ def _prepare_project_qmd(
         resolved_body = link_public_project_files(resolved_body, public_paths)
         source_btn = (
             '[Browse source files](source.html)'
-            '{target="_blank" .btn .btn-outline-primary .btn-sm .kb-source-btn}'
+            '{target="_blank" .kb-source-btn}'
         )
         existing_footer = staged_meta.get("margin-footer")
         if existing_footer is None:
@@ -344,7 +344,7 @@ def _make_placeholder_qmd(
     if public_file_count > 0:
         meta["margin-footer"] = (
             '[Browse source files](source.html)'
-            '{target="_blank" .btn .btn-outline-primary .btn-sm .kb-source-btn}'
+            '{target="_blank" .kb-source-btn}'
         )
     fm = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
     reasons_md = "\n".join(f"- {r}" for r in missing_reasons)
@@ -378,39 +378,24 @@ def _estimate_reading_minutes(body: str) -> int:
     return max(1, round(words / 200))
 
 
-_NOTES_TABLE_EJS = r"""```{=html}
-<div class="kb-notes-table-wrap">
-<table class="kb-notes-table">
-  <thead>
-    <tr>
-      <th>updated</th>
-      <th>title</th>
-      <th>description</th>
-      <th>tags</th>
-      <th class="kb-nt-col-length">length</th>
-    </tr>
-  </thead>
-  <tbody class="list">
+_NOTES_LIST_EJS = r"""```{=html}
+<div class="list kb-notes-list">
   <% for (const item of items) { %>
-    <tr <%= metadataAttrs(item) %>>
-      <td class="kb-nt-date listing-date"><%= item.date || "—" %></td>
-      <td class="kb-nt-title-cell">
-        <a class="kb-nt-title listing-title" href="<%- item.path %>"><%= item.title %></a>
-        <% if (item.topic) { %><span class="kb-nt-topic"><%= item.topic %></span><% } %>
-      </td>
-      <td class="kb-nt-desc listing-description"><%= item.description || "" %></td>
-      <td class="kb-nt-tags-cell">
-        <div class="kb-nt-tags listing-categories">
-          <% for (const tag of (item.tags || [])) { %>
-            <span class="kb-nt-tag"><%= tag %></span>
-          <% } %>
+    <div class="kb-note-entry kb-entry-row" <%= metadataAttrs(item) %>>
+      <div class="kb-nt-date listing-date"><%= item.date || "—" %></div>
+      <div>
+        <a class="kb-row-title listing-title" href="<%- item.path %>"><%= item.title %></a>
+        <% if (item.description) { %>
+          <div class="kb-nt-desc listing-description"><%= item.description %></div>
+        <% } %>
+        <div class="kb-tags listing-categories">
+          <% if (item.topic) { %><span class="kb-topic"><%= item.topic %></span><% } %>
+          <% for (const tag of (item.tags || [])) { %><span class="kb-tag"><%= tag %></span><% } %>
+          <% if (item.length) { %><span class="kb-nt-length"><%= item.length %> read</span><% } %>
         </div>
-      </td>
-      <td class="kb-nt-length"><%= item.length || "" %></td>
-    </tr>
+      </div>
+    </div>
   <% } %>
-  </tbody>
-</table>
 </div>
 ```
 """
@@ -418,28 +403,24 @@ _NOTES_TABLE_EJS = r"""```{=html}
 _PROJECTS_LIST_EJS = r"""```{=html}
 <div class="list kb-project-list">
 <% for (const item of items) { %>
-  <a class="kb-project-card<%= item.image ? '' : ' kb-project-card--no-thumb' %>" <%= metadataAttrs(item) %> href="<%- item.path %>">
-    <% if (item.image) { %>
-      <div class="kb-project-media">
-        <img class="kb-project-thumb" src="<%- item.image %>" alt="<%= item.title %>" />
-      </div>
-    <% } %>
+  <a class="kb-project-card kb-entry-row" <%= metadataAttrs(item) %> href="<%- item.path %>">
     <div class="kb-project-body">
-      <div class="kb-project-title listing-title"><%= item.title %></div>
+      <span class="kb-row-title listing-title"><%= item.title %></span>
       <% if (item.description) { %>
         <div class="kb-project-desc listing-description"><%= item.description %></div>
       <% } %>
-      <div class="kb-project-foot">
-        <div class="kb-project-tags listing-categories">
-          <% for (const cat of (item.categories || [])) { %>
-            <span class="kb-project-tag"><%= cat %></span>
-          <% } %>
-        </div>
+      <div class="kb-tags listing-categories">
         <% if (item.date) { %>
-          <span class="kb-project-date listing-date"><%= item.date %></span>
+          <span class="listing-date"><%= item.date %></span>
+        <% } %>
+        <% for (const cat of (item.categories || [])) { %>
+          <span class="kb-tag"><%= cat %></span>
         <% } %>
       </div>
     </div>
+    <% if (item.image) { %>
+      <img class="kb-project-thumb" src="<%- item.image %>" alt="" loading="lazy">
+    <% } %>
   </a>
 <% } %>
 </div>
@@ -447,7 +428,7 @@ _PROJECTS_LIST_EJS = r"""```{=html}
 """
 
 def _build_collections_ejs(cards_by_path: dict[str, str]) -> str:
-    """Build the Quarto collections listing EJS wrapper around shared card HTML."""
+    """Build the Quarto collections listing EJS wrapper around shared row HTML."""
     cards_json = (
         json.dumps(cards_by_path, ensure_ascii=True)
         .replace("<", "\\u003c")
@@ -458,9 +439,9 @@ def _build_collections_ejs(cards_by_path: dict[str, str]) -> str:
         "<%\n"
         f"const _cardsByPath = {cards_json};\n"
         "%>\n"
-        '<div class="list kb-collection-grid">\n'
+        '<div class="list kb-collection-list">\n'
         "<% for (const item of items) { %>\n"
-        '  <a class="kb-col-card" <%= metadataAttrs(item) %> href="<%- item.path %>"><%= _cardsByPath[item.path] || "" %></a>\n'
+        '  <a class="kb-col-card kb-entry-row" <%= metadataAttrs(item) %> href="<%- item.path %>"><%= _cardsByPath[item.path] || "" %></a>\n'
         "<% } %>\n"
         "</div>\n"
         "```\n"
@@ -468,7 +449,7 @@ def _build_collections_ejs(cards_by_path: dict[str, str]) -> str:
 
 
 def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData) -> bool:
-    """Write _quarto.yml (lo-fi dark/light themes + topic-grouped Notes sidebar) and copy references.bib."""
+    """Write _quarto.yml (dark/light themes + topic-grouped Notes sidebar) and copy references.bib."""
     stage_dir.mkdir(parents=True, exist_ok=True)
     has_bib = False
     if paths.references_file.is_file():
@@ -477,7 +458,6 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
 
     assets_dir = stage_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
-    _copy_tree_filtered(Path(__file__).with_name("fonts"), assets_dir / "fonts")
     (assets_dir / "brand.svg").write_text(BRAND_ICON_SVG, encoding="utf-8")
     (assets_dir / "brand-light.svg").write_text(BRAND_ICON_LIGHT_SVG, encoding="utf-8")
     (assets_dir / "theme-sync.html").write_text(THEME_SYNC_SCRIPT_HTML, encoding="utf-8")
@@ -494,7 +474,7 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
         notes_by_topic.setdefault(note.topic or "general", []).append(note)
 
     sidebar_contents: list[Any] = [
-        {"text": "all notes", "href": "notes/index.qmd"},
+        {"text": "All notes", "href": "notes/index.qmd"},
     ]
     for topic_slug in sorted(notes_by_topic):
         topic_notes = sorted(notes_by_topic[topic_slug], key=lambda n: n.title.lower())
@@ -531,7 +511,7 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
         },
         "website": {
             "title": site_title,
-            "favicon": "assets/brand.svg",
+            "favicon": "assets/brand-light.svg",
             "search": False,
             "navbar": {
                 "title": site_title,
@@ -549,7 +529,7 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
             "sidebar": [
                 {
                     "id": "notes",
-                    "title": "notes",
+                    "title": "Notes",
                     "style": "docked",
                     "contents": sidebar_contents,
                 }
@@ -558,11 +538,11 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
         "format": {
             "html": {
                 "theme": {
-                    "dark": ["darkly", "lofi-dark.scss"],
                     "light": ["flatly", "lofi-light.scss"],
+                    "dark": ["darkly", "lofi-dark.scss"],
                 },
+                "respect-user-color-scheme": False,
                 "highlight-style": "github",
-                "css": "assets/fonts/fonts.css",
                 "toc": True,
                 "code-fold": False,
                 "include-after-body": [
@@ -784,18 +764,18 @@ def _stage_notes_and_collections(
     note_listings.sort(key=lambda e: str(e.get("title", "")).lower())
     note_listings.sort(key=lambda e: str(e.get("date", "")), reverse=True)
 
-    # Notes listing tab (notes/index.qmd) — searchable table layout
+    # Notes listing tab (notes/index.qmd) — searchable dated entries
     notes_dir = stage_dir / "notes"
     notes_dir.mkdir(parents=True, exist_ok=True)
     (notes_dir / "notes.yaml").write_text(
         yaml.safe_dump(note_listings, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
-    (notes_dir / "notes.ejs").write_text(_NOTES_TABLE_EJS, encoding="utf-8")
+    (notes_dir / "notes.ejs").write_text(_NOTES_LIST_EJS, encoding="utf-8")
     (notes_dir / "index.qmd").write_text(
         "---\n"
         'title: "notes"\n'
-        'subtitle: "concepts, derivations, methods, and self-contained technical references"\n'
+        'subtitle: "Concepts, derivations, methods, and self-contained technical references"\n'
         "page-layout: full\n"
         "body-classes: kb-section-index\n"
         "listing:\n"
@@ -882,7 +862,7 @@ def _stage_notes_and_collections(
         if table_rows:
             table_md = "\n".join(
                 [
-                    "::: {.kb-collection-table}",
+                    '::: {.kb-collection-table role="region" aria-label="Collection contents" tabindex="0"}',
                     "| # | Title | Summary | Last Modified |",
                     "|--:|---|---|---:|",
                     *table_rows,
@@ -926,7 +906,7 @@ def _stage_notes_and_collections(
     (collections_dir / "index.qmd").write_text(
         "---\n"
         'title: "collections"\n'
-        'subtitle: "study paths based on existing notes and projects"\n'
+        'subtitle: "Study paths based on existing notes and projects"\n'
         "page-layout: full\n"
         "body-classes: kb-section-index\n"
         "listing:\n"
@@ -996,7 +976,7 @@ def _stage_project(
     )
     (proj_stage_dir / "index.qmd").write_text(prepared_qmd, encoding="utf-8")
 
-    # Copy optional thumbnail into stage_dir/thumbnails/ so the grid hub always finds it
+    # Copy the optional thumbnail into stage_dir/thumbnails/ for the portal listings.
     if project.presentation.thumbnail:
         thumb_src = proj_src_dir / project.presentation.thumbnail
         if thumb_src.is_file():
@@ -1014,7 +994,7 @@ def _write_hub_files(
     project_listing_entries: list[dict[str, Any]],
     project_thumbnails: dict[str, str | None],
 ) -> None:
-    # Projects tab listing (projects/index.qmd) — horizontal cards with thumbnail on left
+    # Projects tab listing (projects/index.qmd) — summaries with optional thumbnails
     projects_dir = stage_dir / "projects"
     projects_dir.mkdir(parents=True, exist_ok=True)
     (projects_dir / "projects.yaml").write_text(
@@ -1025,7 +1005,7 @@ def _write_hub_files(
     (projects_dir / "index.qmd").write_text(
         "---\n"
         'title: "projects"\n'
-        'subtitle: "reproducible computational experiments, models, and mathematical explorations"\n'
+        'subtitle: "Reproducible computational experiments, models, and mathematical explorations"\n'
         "page-layout: full\n"
         "body-classes: kb-section-index\n"
         "listing:\n"
@@ -1042,7 +1022,7 @@ def _write_hub_files(
         encoding="utf-8",
     )
 
-    # Home page (index.qmd) with instant search bar + example chips + Featured Projects & Notes
+    # Home page (index.qmd) with instant search and curated entries.
     (stage_dir / "index.qmd").write_text(
         build_home_qmd(repo, project_thumbnails),
         encoding="utf-8",
@@ -1126,7 +1106,7 @@ def render_project_showcase(
     for nav_stub in (stage_dir / "index.qmd", stage_dir / "projects" / "index.qmd"):
         if not nav_stub.is_file():
             nav_stub.parent.mkdir(parents=True, exist_ok=True)
-            nav_stub.write_text("---\ntitle: Projects\n---\n", encoding="utf-8")
+            nav_stub.write_text("---\ntitle: projects\n---\n", encoding="utf-8")
 
     _invoke_quarto(stage_dir, target=f"projects/{project.id}/index.qmd", quiet=quiet)
 

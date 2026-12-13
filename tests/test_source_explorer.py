@@ -101,17 +101,22 @@ def test_notebooks_are_tagged_for_cell_rendering_and_labels_say_projects(tmp_pat
     assert nb_file.content is not None
 
     html_text = render_source_explorer_html(proj, files)
-    assert '<link rel="icon" href="../../assets/brand.svg" type="image/svg+xml" />' in html_text
+    assert '<link rel="icon" href="../../assets/brand-light.svg" type="image/svg+xml" />' in html_text
     assert "All Projects" in html_text
     assert "Back to Project" in html_text
     assert "function renderNotebook" in html_text
-    assert ':root[data-theme="light"]' in html_text
+    assert "color-scheme: light;" in html_text
+    assert ':root[data-theme="dark"]' in html_text
     assert 'id="themeToggleBtn"' in html_text
+    assert 'aria-label="Switch to dark mode"' in html_text
     assert "kb-color-scheme" in html_text
     assert "quarto-color-scheme" in html_text
     assert 'placeholder="Filter files..."' in html_text
     assert "treeMeta" not in html_text
     assert "public file(s)" not in html_text
+    assert 'id="copyStatus" class="copy-status" role="status"' in html_text
+    assert 'copyStatus.textContent = "Copied!"' in html_text
+    assert "copyBtn.textContent =" not in html_text
 
 
 def test_source_explorer_html_safely_embeds_json_with_script_close(tmp_path: Path) -> None:

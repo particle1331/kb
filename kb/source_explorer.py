@@ -347,63 +347,36 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>__TITLE__ - Source Explorer</title>
-  <link rel="icon" href="../../assets/brand.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="../../assets/fonts/fonts.css" />
+  <link rel="icon" href="../../assets/brand-light.svg" type="image/svg+xml" />
   <script>
   (function () {
     try {
       const kb = window.localStorage.getItem("kb-color-scheme");
       const q = window.localStorage.getItem("quarto-color-scheme");
-      if (kb === "light" || (!kb && q === "default")) {
-        document.documentElement.dataset.theme = "light";
+      if (kb === "dark" || (kb !== "light" && q === "alternate")) {
+        document.documentElement.dataset.theme = "dark";
       }
     } catch (e) {}
   })();
   </script>
   <style>
     :root {
-      --bg: #0d1117;
-      --bg-subtle: #161b22;
-      --bg-hover: #21262d;
-      --bg-active: rgba(233, 84, 32, 0.16);
-      --inset: #010409;
-      --border: #30363d;
-      --border-strong: #484f58;
-      --text: #e6edf3;
-      --text-strong: #f0f6fc;
-      --muted: #8b949e;
-      --dim: #6e7681;
-      --accent: #e95420;
-      --link: #58a6ff;
-      --link-hover: #79c0ff;
-      --code-fg: #f28c63;
-      --err-bg: rgba(207, 123, 106, 0.12);
-      --err-fg: #e29587;
-      --tok-kw: #d3869b;
-      --tok-str: #b8bb66;
-      --tok-com: #7c776c;
-      --tok-num: #d9a45b;
-      --tok-key: #8ab4b0;
-      --line-hl: rgba(233, 84, 32, 0.16);
-      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-      --sans: "Mona Sans VF", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Backtick Fix", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
-    }
-    :root[data-theme="light"] {
+      color-scheme: light;
       --bg: #ffffff;
-      --bg-subtle: #f6f8fa;
-      --bg-hover: #eaeef2;
+      --bg-subtle: #f7f7f7;
+      --bg-hover: #eeeeee;
       --bg-active: rgba(233, 84, 32, 0.12);
-      --inset: #f6f8fa;
-      --border: #d0d7de;
-      --border-strong: #8c959f;
-      --text: #1f2328;
-      --text-strong: #0d1117;
-      --muted: #57606a;
-      --dim: #6e7781;
-      --accent: #e95420;
-      --link: #0969da;
-      --link-hover: #0550ae;
-      --code-fg: #b83b12;
+      --inset: #f7f7f7;
+      --border: #dedede;
+      --border-strong: #878787;
+      --text: #333333;
+      --text-strong: #232323;
+      --muted: #626262;
+      --dim: #6b6b6b;
+      --link: #245fa8;
+      --link-hover: #174575;
+      --accent-text: #b83b12;
+      --code-fg: #435063;
       --err-bg: rgba(207, 34, 46, 0.08);
       --err-fg: #cf222e;
       --tok-kw: #cf222e;
@@ -411,7 +384,33 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       --tok-com: #6e7781;
       --tok-num: #0550ae;
       --tok-key: #116329;
-      --line-hl: rgba(233, 84, 32, 0.12);
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #171a1e;
+      --bg-subtle: #20242a;
+      --bg-hover: #2b3037;
+      --bg-active: rgba(233, 84, 32, 0.16);
+      --inset: #20242a;
+      --border: #373c43;
+      --border-strong: #878a92;
+      --text: #dce0e4;
+      --text-strong: #f0f1f2;
+      --muted: #a9b0b8;
+      --dim: #a4a6ac;
+      --link: #8bb9ec;
+      --link-hover: #b7d6f9;
+      --accent-text: #ff9c73;
+      --code-fg: #c3cdda;
+      --err-bg: rgba(207, 123, 106, 0.12);
+      --err-fg: #e29587;
+      --tok-kw: #e09bad;
+      --tok-str: #c5c985;
+      --tok-com: #a4a6ac;
+      --tok-num: #e2b476;
+      --tok-key: #9bc9c5;
     }
     * { box-sizing: border-box; }
     html, body {
@@ -427,6 +426,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       display: flex;
       flex-direction: column;
       height: 100vh;
+      height: 100dvh;
     }
     header {
       display: flex;
@@ -435,7 +435,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       gap: 12px;
       padding: 10px 16px;
       border-bottom: 1px solid var(--border);
-      background: var(--bg-subtle);
+      background: var(--bg);
       flex-shrink: 0;
     }
     .header-left {
@@ -447,20 +447,15 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .brand {
       font-family: var(--sans);
       font-weight: 500;
-      font-size: 14px;
+      font-size: 16px;
       color: var(--text-strong);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .badge {
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 2px;
-      border: 1px solid var(--border);
-      background: var(--inset);
+    .header-note {
+      font-size: 12px;
       color: var(--muted);
-      font-family: var(--mono);
       white-space: nowrap;
     }
     .header-links {
@@ -472,11 +467,10 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       flex-shrink: 0;
     }
     .header-links a {
-      color: var(--muted);
+      color: var(--link);
       text-decoration: none;
-      text-transform: lowercase;
     }
-    .header-links a:hover { color: var(--accent); text-decoration: none; }
+    .header-links a:is(:hover, :focus-visible) { color: var(--link-hover); text-decoration: underline; }
     .theme-toggle {
       display: inline-flex;
       align-items: center;
@@ -495,7 +489,10 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .theme-toggle:focus-visible {
       color: var(--text-strong);
       background: var(--bg-hover);
-      outline: none;
+    }
+    .theme-toggle:focus-visible {
+      outline: 2px solid var(--link);
+      outline-offset: 2px;
     }
     .theme-toggle svg {
       width: 16px;
@@ -526,15 +523,15 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       padding: 6px 10px;
       font-family: var(--sans);
       font-size: 12.5px;
-      border: 1px solid var(--border);
-      border-radius: 3px;
-      background: var(--inset);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      background: var(--bg);
       color: var(--text);
-      outline: none;
     }
     .tree-controls input::placeholder { color: var(--dim); }
     .tree-controls input:focus {
-      border-color: var(--accent);
+      outline: 2px solid var(--link);
+      outline-offset: 1px;
     }
     .tree {
       flex: 1;
@@ -579,8 +576,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .tree-file:hover { background: var(--bg-hover); }
     .tree-file.active {
       background: var(--bg-active);
-      color: var(--accent);
-      font-weight: 500;
+      color: var(--accent-text);
     }
     .caret {
       display: inline-block;
@@ -602,7 +598,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       gap: 12px;
       padding: 8px 16px;
       border-bottom: 1px solid var(--border);
-      background: var(--bg-subtle);
+      background: var(--bg);
       flex-shrink: 0;
     }
     .filepath {
@@ -623,18 +619,34 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       color: var(--muted);
       flex-shrink: 0;
     }
+    .copy-control {
+      position: relative;
+    }
+    .copy-status {
+      position: absolute;
+      z-index: 1;
+      top: calc(100% + 8px);
+      right: 0;
+      padding: 3px 7px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--bg);
+      color: var(--text);
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .copy-status:empty { opacity: 0; }
     button.copy-btn {
       padding: 4px 10px;
-      font-family: var(--mono);
+      font-family: var(--sans);
       font-size: 12px;
-      text-transform: lowercase;
       border: 1px solid var(--border-strong);
-      border-radius: 3px;
-      background: var(--inset);
+      border-radius: 4px;
+      background: var(--bg);
       color: var(--text);
       cursor: pointer;
     }
-    button.copy-btn:hover { background: var(--accent); border-color: var(--border-strong); color: #ffffff; }
+    button.copy-btn:is(:hover, :focus-visible) { background: var(--bg-hover); color: var(--link); }
     .mode-toggle {
       position: relative;
       display: inline-flex;
@@ -649,9 +661,9 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .mode-toggle[hidden] { display: none; }
     .mode-toggle:hover { color: var(--text); }
     .mode-toggle-icon {
-      font-family: var(--sans);
-      font-size: 14px;
-      line-height: 1;
+      display: block;
+      width: 16px;
+      height: 16px;
     }
     .mode-toggle input {
       position: absolute;
@@ -681,15 +693,15 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       transition: transform 140ms ease, background 140ms ease;
     }
     .mode-toggle input:checked + .toggle-track {
-      background: var(--accent);
-      border-color: var(--accent);
+      background: var(--link);
+      border-color: var(--link);
     }
     .mode-toggle input:checked + .toggle-track::after {
       transform: translateX(14px);
-      background: #ffffff;
+      background: var(--bg);
     }
     .mode-toggle input:focus-visible + .toggle-track {
-      outline: 2px solid var(--accent);
+      outline: 2px solid var(--link);
       outline-offset: 2px;
     }
     .viewer {
@@ -705,7 +717,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       line-height: 1.55;
       tab-size: 4;
     }
-    .code-table tr.highlighted td { background: var(--line-hl); }
+    .code-table tr.highlighted td { background: var(--bg-active); }
     .code-table td.ln {
       width: 1%;
       min-width: 48px;
@@ -717,7 +729,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       vertical-align: top;
       cursor: pointer;
     }
-    .code-table td.ln:hover { color: var(--accent); }
+    .code-table td.ln:hover { color: var(--link); }
     .code-table td.code {
       padding: 0 16px;
       white-space: pre;
@@ -807,14 +819,14 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .md-preview {
       max-width: 880px;
       padding: 24px 32px 48px;
-      font-size: 14.5px;
+      font-size: 15px;
       line-height: 1.65;
       color: var(--text);
     }
     .md-preview > :first-child { margin-top: 0; }
     .md-preview h1, .md-preview h2, .md-preview h3, .md-preview h4, .md-preview h5, .md-preview h6 {
       margin: 1.35em 0 0.55em;
-      font-weight: 600;
+      font-weight: 500;
       line-height: 1.3;
       color: var(--text-strong);
     }
@@ -832,7 +844,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .md-preview p { margin: 0.7em 0; }
     .md-preview a, .nb-md a {
       color: var(--link);
-      text-decoration: none;
+      text-underline-offset: 0.14em;
     }
     .md-preview a:hover, .nb-md a:hover {
       color: var(--link-hover);
@@ -907,9 +919,18 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-weight: 600;
     }
     @media (max-width: 760px) {
+      header { flex-direction: column; align-items: stretch; gap: 4px; }
+      .header-left { flex-wrap: wrap; gap: 2px 10px; }
+      .brand { white-space: normal; }
+      .header-links { flex-wrap: wrap; gap: 10px; }
       .workspace { flex-direction: column; }
-      aside { width: 100%; max-width: 100%; max-height: 36vh; border-right: none; border-bottom: 1px solid var(--border); }
+      aside { width: 100%; max-width: 100%; max-height: 30dvh; border-right: none; border-bottom: 1px solid var(--border); }
       .md-preview { padding: 16px 18px 36px; }
+    }
+    @media (max-width: 480px) {
+      .file-bar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+      .file-actions { justify-content: flex-end; }
+      .file-actions #fileStats { margin-right: auto; }
     }
   </style>
 </head>
@@ -917,21 +938,20 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="app">
     <header>
       <div class="header-left">
-        <span class="brand">__TITLE__</span>
-        <span class="badge">project:__PROJECT_ID__</span>
-        <span class="badge">public files only</span>
+        <span class="brand" title="project:__PROJECT_ID__">__TITLE__</span>
+        <span class="header-note">Public files only</span>
       </div>
       <div class="header-links">
         <a href="index.html">Back to Project</a>
         <a href="../index.html">All Projects</a>
         <a href="../../index.html">Home</a>
-        <button id="themeToggleBtn" class="theme-toggle" type="button" aria-label="Switch to light mode" title="Switch to light mode"></button>
+        <button id="themeToggleBtn" class="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"></button>
       </div>
     </header>
     <div class="workspace">
       <aside>
         <div class="tree-controls">
-          <input id="filterInput" type="search" placeholder="Filter files..." autocomplete="off" />
+          <input id="filterInput" type="search" aria-label="Filter files" placeholder="Filter files..." autocomplete="off" />
         </div>
         <nav id="fileTree" class="tree" aria-label="Project public files"></nav>
       </aside>
@@ -941,11 +961,17 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="file-actions">
             <span id="fileStats"></span>
             <label id="previewToggle" class="mode-toggle" title="Toggle preview" hidden>
-              <span class="mode-toggle-icon" aria-hidden="true">&#x1F441;&#xFE0E;</span>
+              <svg class="mode-toggle-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
+                <circle cx="12" cy="12" r="2.5" />
+              </svg>
               <input id="previewToggleInput" type="checkbox" role="switch" aria-label="Preview" />
               <span class="toggle-track" aria-hidden="true"></span>
             </label>
-            <button id="copyBtn" class="copy-btn" type="button" hidden>Copy</button>
+            <div class="copy-control">
+              <button id="copyBtn" class="copy-btn" type="button" hidden>Copy</button>
+              <span id="copyStatus" class="copy-status" role="status"></span>
+            </div>
           </div>
         </div>
         <div id="viewer" class="viewer">
@@ -969,6 +995,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     const previewToggle = document.getElementById("previewToggle");
     const previewToggleInput = document.getElementById("previewToggleInput");
     const copyBtn = document.getElementById("copyBtn");
+    const copyStatus = document.getElementById("copyStatus");
     const viewerEl = document.getElementById("viewer");
 
     let activePath = null;
@@ -1606,13 +1633,15 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (targetPath) selectFile(targetPath, lineNum, true);
     });
 
+    let copyTimer;
     copyBtn.addEventListener("click", () => {
       const f = byPath.get(activePath);
       if (!f || !f.content) return;
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(f.content).then(() => {
-          copyBtn.textContent = "Copied!";
-          setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+          copyStatus.textContent = "Copied!";
+          clearTimeout(copyTimer);
+          copyTimer = setTimeout(() => { copyStatus.textContent = ""; }, 1400);
         });
       }
     });
@@ -1645,16 +1674,15 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     function applyTheme(mode, persist) {
       const isLight = mode === "light";
       if (isLight) {
-        document.documentElement.dataset.theme = "light";
-      } else {
         delete document.documentElement.dataset.theme;
+      } else {
+        document.documentElement.dataset.theme = "dark";
       }
       if (themeToggleBtn) {
         const label = isLight ? "Switch to dark mode" : "Switch to light mode";
         themeToggleBtn.innerHTML = isLight ? MOON_SVG : SUN_SVG;
         themeToggleBtn.setAttribute("title", label);
         themeToggleBtn.setAttribute("aria-label", label);
-        themeToggleBtn.setAttribute("aria-pressed", String(isLight));
       }
       if (persist) {
         try {
@@ -1664,11 +1692,11 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark", false);
+    applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light", false);
 
     if (themeToggleBtn) {
       themeToggleBtn.addEventListener("click", () => {
-        const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+        const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
         applyTheme(next, true);
       });
     }
@@ -1678,7 +1706,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       try {
         const kb = window.localStorage.getItem("kb-color-scheme");
         const q = window.localStorage.getItem("quarto-color-scheme");
-        const mode = (kb === "light" || (!kb && q === "default")) ? "light" : "dark";
+        const mode = (kb === "dark" || (kb !== "light" && q === "alternate")) ? "dark" : "light";
         applyTheme(mode, false);
       } catch (e) {}
     });

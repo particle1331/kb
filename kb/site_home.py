@@ -1,4 +1,4 @@
-"""Generate the Home page (index.qmd) with an offline search hero and featured cards."""
+"""Generate the Home page with an offline search and a compact reading index."""
 
 from __future__ import annotations
 
@@ -15,679 +15,276 @@ _STRIP_MD_RE = re.compile(r"[`*_#>\[\]()$]+")
 
 _HOME_BLOCK_TEMPLATE = r"""```{=html}
 <style>
-  .kb-frame {
-    position: relative;
-    max-width: 1040px;
-    margin: 1.25rem auto 2.5rem;
-    padding: 1.5rem 1.75rem 2.25rem;
-  }
-  /* Subtle corner registration ticks inspired by retro drafting sheets */
-  .kb-frame::before,
-  .kb-frame::after,
-  .kb-frame-inner::before,
-  .kb-frame-inner::after {
-    content: "";
-    position: absolute;
-    width: 9px;
-    height: 9px;
-    pointer-events: none;
-  }
-  .kb-frame::before {
-    top: 0; left: 0;
-    border-top: 1px solid var(--kb-border-strong, #484f58);
-    border-left: 1px solid var(--kb-border-strong, #484f58);
-  }
-  .kb-frame::after {
-    top: 0; right: 0;
-    border-top: 1px solid var(--kb-border-strong, #484f58);
-    border-right: 1px solid var(--kb-border-strong, #484f58);
-  }
-  .kb-frame-inner::before {
-    bottom: 0; left: 0;
-    border-bottom: 1px solid var(--kb-border-strong, #484f58);
-    border-left: 1px solid var(--kb-border-strong, #484f58);
-  }
-  .kb-frame-inner::after {
-    bottom: 0; right: 0;
-    border-bottom: 1px solid var(--kb-border-strong, #484f58);
-    border-right: 1px solid var(--kb-border-strong, #484f58);
-  }
-
-  /* Compact editorial masthead */
-  .kb-masthead {
-    margin: 0 0 1.5rem;
-    text-align: left;
+  .kb-home {
+    margin: 0 auto 4rem;
   }
   .kb-masthead-title {
-    display: flex;
-    align-items: center;
-    gap: 0.65rem;
     margin: 0;
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 1.9rem;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-    line-height: 1.2;
-    color: var(--kb-fg-strong, #f0f6fc);
-  }
-  .kb-masthead-mark {
-    display: inline-block;
-    width: 11px;
-    height: 13px;
-    color: var(--kb-accent, #e95420);
-    flex-shrink: 0;
+    font-size: clamp(1.85rem, 4vw, 2.4rem);
+    line-height: 1.18;
   }
   .kb-masthead-desc {
-    margin: 0.5rem 0 0;
-    max-width: 90ch;
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.86rem;
-    line-height: 1.55;
-    color: var(--kb-muted, #8b949e);
+    max-width: 70ch;
+    margin: -0.35rem 0 1.25rem;
+    color: var(--kb-muted);
   }
   .kb-masthead-desc p {
-    margin: 0;
-  }
-  .kb-masthead-desc p + p {
-    margin-top: 0.45rem;
-  }
-  .kb-masthead-desc a.footnote-ref {
-    color: var(--kb-fg-strong, #f0f6fc);
-    text-decoration: none;
-  }
-  .kb-masthead-desc a.footnote-ref:hover {
-    text-decoration: underline;
+    margin: 0 0 0.5rem;
   }
   section#footnotes.footnotes {
-    max-width: 1040px;
+    max-width: var(--kb-page-width);
     margin: 0 auto 2rem;
-    padding: 0 1.75rem;
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.8rem;
-    color: var(--kb-muted, #8b949e);
+    color: var(--kb-muted);
+    font-size: 0.9rem;
   }
   section#footnotes.footnotes hr {
-    border-top: 1px dashed var(--kb-border, #30363d);
+    border-top: 1px solid var(--kb-border);
     opacity: 1;
-    margin-bottom: 0.75rem;
-  }
-  section#footnotes.footnotes ol {
-    padding-left: 1.25rem;
-    margin-bottom: 0;
-  }
-  section#footnotes.footnotes p {
-    margin-bottom: 0.35rem;
-  }
-  section#footnotes.footnotes a {
-    color: var(--kb-fg-strong, #f0f6fc);
   }
 
-  /* Balanced top command toolbar */
   .kb-hero {
-    margin: 0 0 2.1rem;
-    text-align: left;
+    margin-bottom: 2rem;
   }
   .kb-toolbar {
     display: flex;
-    align-items: stretch;
-    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem 1rem;
   }
   .kb-search-box {
-    flex: 1 1 auto;
-    min-width: 240px;
+    flex: 1 1 23rem;
+    min-width: 0;
     display: flex;
     align-items: center;
-    gap: 10px;
-    background: var(--kb-inset, #010409);
-    border: 1px solid var(--kb-border-strong, #484f58);
-    border-radius: var(--kb-radius, 3px);
-    padding: 6px 10px 6px 12px;
-    transition: border-color 0.12s ease, background-color 0.12s ease;
+    gap: 0.7rem;
+    background: var(--kb-bg);
+    border: 1px solid var(--kb-border-strong);
+    border-radius: var(--kb-radius);
+    padding: 0.25rem 0.65rem 0.25rem 0.8rem;
+    color: var(--kb-muted);
   }
   .kb-search-box:focus-within {
-    border-color: var(--kb-accent, #e95420);
-    background: var(--kb-inset, #010409);
-  }
-  .kb-search-prompt {
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.94rem;
-    color: var(--kb-dim, #6e7681);
-    user-select: none;
-    line-height: 1;
-  }
-  .kb-search-box:focus-within .kb-search-prompt {
-    color: var(--kb-accent, #e95420);
+    border-color: var(--kb-muted);
   }
   .kb-search-box input {
     flex: 1;
+    min-width: 0;
     border: none;
     outline: none;
-    font-family: var(--kb-sans);
-    font-size: 0.9rem;
+    font: inherit;
+    font-size: 0.92rem;
     background: transparent;
-    color: var(--kb-fg-strong, #f0f6fc);
-    padding: 3px 0;
+    color: var(--kb-fg);
+    padding: 0.3rem 0;
   }
   .kb-search-box input::placeholder {
-    color: var(--kb-dim, #6e7681);
+    color: var(--kb-muted);
+    opacity: 1;
   }
-  .kb-clear-btn {
-    border: 1px solid var(--kb-border-strong, #484f58);
-    background: var(--kb-surface, #161b22);
-    color: var(--kb-muted, #8b949e);
-    border-radius: var(--kb-radius-xs, 2px);
-    padding: 2px 8px;
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.78rem;
+  .kb-search-box input::-webkit-search-cancel-button {
+    display: none;
+  }
+  .kb-clear-btn,
+  .kb-kind-btn,
+  .kb-chip {
+    border: 0;
+    background: transparent;
+    color: var(--kb-link);
+    font: inherit;
     cursor: pointer;
   }
-  .kb-clear-btn:hover {
-    border-color: var(--kb-border-strong, #484f58);
-    color: var(--kb-fg-strong, #f0f6fc);
+  .kb-clear-btn {
+    font-size: 0.82rem;
+    padding: 0.22rem 0.35rem;
+  }
+  /* Reserve space for Clear so typing cannot change the input's width. */
+  .kb-clear-btn[hidden] {
+    display: inline-block !important;
+    visibility: hidden;
   }
   .kb-filter-row {
     display: flex;
-    align-items: stretch;
-    flex: 0 0 auto;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
+    gap: 0 0.8rem;
   }
   .kb-kind-btn {
-    border: 1px solid var(--kb-border-strong, #484f58);
-    margin-left: -1px;
-    background: var(--kb-bg, #0d1117);
-    color: var(--kb-muted, #8b949e);
-    border-radius: 0;
-    padding: 0 11px;
-    font-family: var(--kb-sans);
-    font-size: 0.78rem;
-    line-height: 1.3;
-    letter-spacing: 0.01em;
+    color: var(--kb-muted);
+    border-bottom: 1px solid transparent;
+    padding: 0.38rem 0;
+    font-size: 0.85rem;
     white-space: nowrap;
-    cursor: pointer;
-    transition: border-color 0.1s ease, color 0.1s ease, background-color 0.1s ease;
-  }
-  .kb-kind-btn:first-child {
-    margin-left: 0;
-    border-radius: var(--kb-radius, 3px) 0 0 var(--kb-radius, 3px);
-  }
-  .kb-kind-btn:last-child {
-    border-radius: 0 var(--kb-radius, 3px) var(--kb-radius, 3px) 0;
   }
   .kb-kind-btn:hover {
-    position: relative;
-    z-index: 1;
-    border-color: var(--kb-border-strong, #484f58);
-    color: var(--kb-fg-strong, #f0f6fc);
-    background: var(--kb-surface, #161b22);
+    color: var(--kb-link);
   }
   .kb-kind-btn.active {
-    position: relative;
-    z-index: 2;
-    background: var(--kb-accent, #e95420);
-    color: #ffffff;
-    border-color: var(--kb-accent, #e95420);
-  }
-  .kb-kind-btn.active:hover {
-    border-color: var(--kb-border-strong, #484f58);
+    color: var(--kb-accent-text);
+    border-bottom-color: var(--kb-accent);
   }
   .kb-examples {
     display: flex;
-    justify-content: flex-start;
-    align-items: center;
+    align-items: baseline;
     flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 0.65rem;
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.78rem;
-    color: var(--kb-dim, #6e7681);
+    gap: 0 0.85rem;
+    margin-top: 0.5rem;
+    font-size: 0.82rem;
+    color: var(--kb-muted);
   }
   .kb-chip {
-    border: 1px dashed var(--kb-border-dashed, #3d444d);
-    background: transparent;
-    color: var(--kb-muted, #8b949e);
-    border-radius: var(--kb-radius-xs, 2px);
-    padding: 1px 8px;
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.72rem;
-    line-height: 1.45;
-    cursor: pointer;
-    transition: background-color 0.1s ease, border-color 0.1s ease, color 0.1s ease;
+    padding: 0.15rem 0;
+    text-align: left;
+    overflow-wrap: anywhere;
   }
-  .kb-chip:hover {
-    background: var(--kb-accent-soft, rgba(233, 84, 32, 0.14));
-    border-style: solid;
-    border-color: var(--kb-border-strong, #484f58);
-    color: var(--kb-accent-hi, #f27a4d);
+  .kb-chip:hover,
+  .kb-clear-btn:hover {
+    text-decoration: underline;
   }
 
-  /* Inline search results */
-  .kb-results {
-    margin: 0 0 1.5rem;
-    text-align: left;
-  }
   .kb-results-meta {
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.8rem;
-    color: var(--kb-muted, #8b949e);
-    margin-bottom: 0.85rem;
-  }
-  .kb-result-item {
-    display: block;
-    text-decoration: none;
-    color: inherit;
-    border: 1px solid var(--kb-border, #30363d);
-    border-radius: var(--kb-radius-md, 4px);
-    padding: 13px 16px;
-    margin-bottom: 10px;
-    background: var(--kb-inset, #010409);
-    transition: border-color 0.1s ease, background-color 0.1s ease;
-  }
-  .kb-result-item:hover {
-    border-color: var(--kb-border-strong, #484f58);
-    background: var(--kb-surface, #161b22);
-    text-decoration: none;
+    font-size: 0.875rem;
+    color: var(--kb-muted);
+    margin-bottom: 0.55rem;
+    overflow-wrap: anywhere;
   }
   .kb-result-top {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
-    justify-content: space-between;
-    gap: 10px;
+    gap: 0.2rem 0.85rem;
   }
-  .kb-result-title {
-    font-weight: 600;
-    font-size: 0.98rem;
-    letter-spacing: -0.015em;
-    color: var(--kb-fg-strong, #f0f6fc);
-  }
-  .kb-badge {
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.7rem;
-    font-weight: 400;
-    text-transform: lowercase;
-    letter-spacing: 0.02em;
-    padding: 1px 6px;
-    border-radius: var(--kb-radius-xs, 2px);
-    border: 1px solid var(--kb-border-strong, #484f58);
-    background: var(--kb-inset, #010409);
-    color: var(--kb-muted, #8b949e);
-    white-space: nowrap;
-  }
-  .kb-badge.note {
-    border-color: var(--kb-badge-note-border, #3d444d);
-    color: var(--kb-badge-note-fg, #b1bac4);
-  }
-  .kb-badge.project {
-    border-color: var(--kb-badge-project-border, #484f58);
-    color: var(--kb-badge-project-fg, #8b949e);
-  }
-  .kb-badge.collection {
-    border-color: var(--kb-badge-collection-border, #484f58);
-    color: var(--kb-badge-collection-fg, #e6edf3);
+  .kb-result-kind {
+    font-size: 0.8rem;
+    color: var(--kb-muted);
   }
   .kb-result-summary {
-    margin: 5px 0 8px;
-    font-size: 0.86rem;
-    color: var(--kb-muted, #8b949e);
-    line-height: 1.5;
+    margin: 0.2rem 0;
+    font-size: 0.94rem;
+    color: var(--kb-fg);
   }
 
-  .kb-note-main .kb-tags,
-  .kb-project-mini-body .kb-tags {
-    margin-top: 4px;
-  }
-
-  /* Section chrome: framed boxes with top-right inverted tab */
-  .kb-section {
-    margin: 0;
-  }
-  #kbFeatured > .kb-section + .kb-lower-grid,
-  #kbFeatured > .kb-section + .kb-section {
+  .kb-section + .kb-section {
     margin-top: 2rem;
   }
   .kb-section-head {
     display: flex;
-    align-items: flex-end;
-    justify-content: flex-end;
-    margin-bottom: 0;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.25rem 1rem;
+    border-bottom: 1px solid var(--kb-border);
+    padding-bottom: 0.5rem;
+  }
+  .kb-section-head h2 {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font-size: 1.35rem;
+    font-weight: 500;
   }
   .kb-section-head a {
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.75rem;
-    font-weight: 600;
-    line-height: 1.3;
-    letter-spacing: 0.01em;
-    text-transform: lowercase;
-    color: var(--kb-invert-fg, #0d1117);
-    background: var(--kb-invert-bg, #f0f6fc);
-    padding: 3px 10px 2px;
-    border-radius: 0;
-    text-decoration: none;
-    white-space: nowrap;
-    transition: color 0.1s ease, background-color 0.1s ease;
+    font-size: 0.875rem;
   }
-  .kb-section-head a:hover,
-  .kb-section-head a:focus-visible {
-    color: #ffffff;
-    background: var(--kb-accent, #e95420);
-    text-decoration: none;
+  .kb-home .kb-project-card:first-child,
+  .kb-home .kb-col-card:first-child {
+    border-top: 0;
   }
-  .kb-section-body {
-    border: 3px solid var(--kb-invert-bg, #f0f6fc);
-    border-radius: 0;
-    padding: 0;
-    overflow: hidden;
-    background: var(--kb-inset, #010409);
-    transition: border-color 0.1s ease;
-  }
-  .kb-section-head:has(a:hover) + .kb-section-body,
-  .kb-section-head:has(a:focus-visible) + .kb-section-body {
-    border-color: var(--kb-accent, #e95420);
+  @media (min-width: 768px) {
+    .kb-home .kb-collection-list > .kb-col-card:nth-child(2) {
+      border-top: 0;
+    }
   }
 
-  /* 1) Projects: horizontal featured showcase + optional 2-col secondary grid */
-  .kb-feature {
-    display: grid;
-    grid-template-columns: minmax(260px, 44%) minmax(0, 1fr);
-    gap: 20px;
-    align-items: stretch;
-    padding: 20px 24px;
-    border: none;
-    border-radius: 0;
-    overflow: hidden;
-    background: var(--kb-inset, #010409);
-    text-decoration: none;
-    color: inherit;
-    transition: background-color 0.14s ease;
-  }
-  .kb-feature.kb-feature--no-thumb {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .kb-feature:hover {
-    background: var(--kb-surface, #161b22);
-    text-decoration: none;
-  }
-  .kb-feature-media {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--kb-inset, #010409);
-    border: 1px solid var(--kb-border, #30363d);
-    border-radius: var(--kb-radius, 3px);
-    padding: 8px;
-    overflow: hidden;
-  }
-  .kb-feature-thumb {
-    width: 100%;
-    height: 200px;
-    object-fit: contain;
-    display: block;
-    background: #ffffff;
-  }
-  .kb-feature-body {
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    min-width: 0;
-  }
-  .kb-feature-title {
-    font-family: var(--kb-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-    font-weight: 600;
-    font-size: 1.24rem;
-    line-height: 1.28;
-    letter-spacing: -0.02em;
-    color: var(--kb-fg-strong, #f0f6fc);
-  }
-  .kb-feature-desc {
-    font-size: 0.9rem;
-    color: var(--kb-muted, #8b949e);
-    line-height: 1.58;
-    flex: 1;
-  }
-  .kb-feature-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding-top: 8px;
-    margin-top: 4px;
-    flex-wrap: wrap;
-  }
-  .kb-project-subgrid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-    gap: 2px;
-    margin-top: 0;
-    border-top: 2px solid var(--kb-border, #30363d);
-    background: var(--kb-border, #30363d);
-  }
-  .kb-project-mini {
-    display: flex;
-    align-items: stretch;
-    gap: 14px;
-    padding: 14px 16px;
-    border: none;
-    border-radius: 0;
-    overflow: hidden;
-    background: var(--kb-inset, #010409);
-    text-decoration: none;
-    color: inherit;
-    transition: background-color 0.12s ease;
-  }
-  .kb-project-mini:hover {
-    background: var(--kb-surface, #161b22);
-    text-decoration: none;
-  }
-  .kb-project-mini-media {
-    width: 144px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--kb-inset, #010409);
-    border: 1px solid var(--kb-border, #30363d);
-    border-radius: var(--kb-radius, 3px);
-    padding: 6px;
-    overflow: hidden;
-  }
-  .kb-project-mini-thumb {
-    width: 100%;
-    height: 92px;
-    object-fit: contain;
-    display: block;
-    background: #ffffff;
-  }
-  .kb-project-mini-body {
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-    flex: 1;
-  }
-  .kb-project-mini-title {
-    font-weight: 600;
-    font-size: 0.96rem;
-    letter-spacing: -0.01em;
-    color: var(--kb-fg-strong, #f0f6fc);
-  }
-  .kb-project-mini-desc {
-    font-size: 0.83rem;
-    color: var(--kb-muted, #8b949e);
-    line-height: 1.48;
-    flex: 1;
-  }
-
-  /* 2) Lower asymmetric editorial band: Notes index + Collections paths */
-  .kb-lower-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
-    gap: 28px;
-    align-items: stretch;
-  }
-  .kb-lower-grid > .kb-section {
-    display: flex;
-    flex-direction: column;
-  }
-  .kb-lower-grid > .kb-section > .kb-section-body {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-  }
-  .kb-lower-grid.kb-lower-grid--single {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  /* Notes: compact hairline-separated research index */
   .kb-note-list {
-    display: flex;
-    flex-direction: column;
-    flex: 1;
+    --kb-timeline-date-width: 7.5rem;
+    list-style: none;
+    padding: 0;
+    margin: 0.7rem 0 0;
   }
   .kb-note-row {
     display: grid;
-    grid-template-columns: 78px minmax(0, 1fr);
-    gap: 12px;
-    align-items: start;
-    align-content: center;
-    flex: 1;
-    padding: 14px 16px;
-    border-bottom: 1.5px solid var(--kb-border, #30363d);
-    text-decoration: none;
+    grid-template-columns: var(--kb-timeline-date-width) minmax(0, 1fr);
     color: inherit;
-    transition: background-color 0.1s ease;
-  }
-  .kb-note-row:last-child {
-    border-bottom: none;
   }
   .kb-note-row:hover {
-    background: var(--kb-surface, #161b22);
+    color: inherit;
     text-decoration: none;
   }
-  .kb-note-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
-  }
-  .kb-note-topic {
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.74rem;
-    text-transform: lowercase;
-    color: var(--kb-muted, #8b949e);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .kb-note-row:hover .kb-row-title {
+    text-decoration: underline;
   }
   .kb-note-date {
-    font-family: var(--kb-mono, ui-monospace, monospace);
-    font-size: 0.66rem;
-    color: var(--kb-dim, #6e7681);
-    white-space: nowrap;
+    padding-top: 0.76rem;
+    color: var(--kb-muted);
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
   }
   .kb-note-main {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
+    position: relative;
+    border-left: 1px solid var(--kb-border);
+    padding: 0.55rem 0 0.65rem 1.15rem;
   }
-  .kb-note-title {
-    font-weight: 600;
-    font-size: 0.97rem;
-    letter-spacing: -0.01em;
-    color: var(--kb-fg-strong, #f0f6fc);
-  }
-  .kb-note-row:hover .kb-note-title {
-    color: var(--kb-fg-strong, #f0f6fc);
+  .kb-note-main::before {
+    content: "";
+    position: absolute;
+    top: 1.13rem;
+    left: -3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--kb-border-strong);
   }
   .kb-note-desc {
-    font-size: 0.84rem;
-    color: var(--kb-muted, #8b949e);
-    line-height: 1.5;
+    margin: 0.18rem 0 0;
+    font-size: 0.94rem;
   }
-  /* Collections: flush list layout overrides for the shared .kb-col-card component */
-  .kb-collection-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    flex: 1;
+  .kb-note-main .kb-tags {
+    margin-top: 0.22rem;
   }
-  .kb-collection-list .kb-col-card {
-    flex: 1;
-    border: none;
-    border-bottom: 2px solid var(--kb-border, #30363d);
-  }
-  .kb-collection-list .kb-col-card:last-child {
-    border-bottom: none;
-  }
-  .kb-collection-list .kb-col-card:hover {
-    border-bottom-color: var(--kb-border, #30363d);
-  }
-  @media (max-width: 860px) {
-    .kb-toolbar {
-      flex-direction: column;
-    }
-    .kb-filter-row {
-      flex-wrap: wrap;
-    }
-    .kb-kind-btn {
-      padding: 4px 10px;
-    }
-    .kb-feature {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 16px;
-      padding: 18px 20px;
-    }
-    .kb-lower-grid {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 28px;
-    }
-  }
-  @media (max-width: 640px) {
-    .kb-frame {
-      padding: 1rem 0.75rem 1.25rem;
-    }
-    section#footnotes.footnotes {
-      padding: 0 0.75rem;
-    }
+  @media (max-width: 575.98px) {
     .kb-note-row {
       grid-template-columns: minmax(0, 1fr);
-      gap: 4px 10px;
+      position: relative;
+      border-left: 1px solid var(--kb-border);
+      padding: 0.55rem 0 0.7rem 0.9rem;
     }
-    .kb-note-meta {
-      grid-column: 1 / -1;
+    .kb-note-date,
+    .kb-note-main {
+      padding: 0;
+      border: 0;
+    }
+    .kb-note-main::before {
+      top: 0.55rem;
+      left: calc(-0.9rem - 3px);
     }
   }
 </style>
 ```
 
-:::::: {.kb-frame}
-::::: {.kb-frame-inner}
+:::::: {.kb-home}
 __MASTHEAD_BLOCK__
 
 ```{=html}
-<section class="kb-hero">
+<section class="kb-hero" aria-label="Search Atlas">
   <div class="kb-toolbar">
     <div class="kb-search-box">
-      <span class="kb-search-prompt" aria-hidden="true">?</span>
-      <input id="kbSearchInput" type="search" placeholder="search notes, projects, collections, or #tags..." autocomplete="off" autofocus />
-      <button id="kbClearBtn" class="kb-clear-btn" type="button" hidden>clear</button>
+      <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <circle cx="10.5" cy="10.5" r="6.5"></circle><path d="M16 16l4.5 4.5"></path>
+      </svg>
+      <input id="kbSearchInput" type="search" aria-label="Search notes, projects, collections, or tags" placeholder="Search the knowledge base…" autocomplete="off" autofocus />
+      <button id="kbClearBtn" class="kb-clear-btn" type="button" hidden>Clear</button>
     </div>
     <div class="kb-filter-row" role="group" aria-label="Filter by type">
-      <button class="kb-kind-btn active" data-kind="all" type="button">all (__TOTAL_COUNT__)</button>
-      <button class="kb-kind-btn" data-kind="note" type="button">notes (__NOTES_COUNT__)</button>
-      <button class="kb-kind-btn" data-kind="project" type="button">projects (__PROJECTS_COUNT__)</button>
-      <button class="kb-kind-btn" data-kind="collection" type="button">collections (__COLLECTIONS_COUNT__)</button>
+      <button class="kb-kind-btn active" data-kind="all" type="button" aria-pressed="true">All (__TOTAL_COUNT__)</button>
+      <button class="kb-kind-btn" data-kind="note" type="button" aria-pressed="false">Notes (__NOTES_COUNT__)</button>
+      <button class="kb-kind-btn" data-kind="project" type="button" aria-pressed="false">Projects (__PROJECTS_COUNT__)</button>
+      <button class="kb-kind-btn" data-kind="collection" type="button" aria-pressed="false">Collections (__COLLECTIONS_COUNT__)</button>
     </div>
   </div>
-  <div class="kb-examples">
-    <span>try:</span>
-    __EXAMPLE_CHIPS__
-  </div>
+  __EXAMPLES__
 </section>
 
-<section id="kbResultsSection" class="kb-results" hidden>
-  <div id="kbResultsMeta" class="kb-results-meta"></div>
+<section id="kbResultsSection" aria-label="Search results" hidden>
+  <div id="kbResultsMeta" class="kb-results-meta" role="status"></div>
   <div id="kbResultsList"></div>
 </section>
 
@@ -695,7 +292,6 @@ __MASTHEAD_BLOCK__
   __FEATURED_SECTIONS__
 </div>
 ```
-:::::
 ::::::
 
 ```{=html}
@@ -712,7 +308,7 @@ __MASTHEAD_BLOCK__
   const kindBtns = Array.from(document.querySelectorAll(".kb-kind-btn"));
   const chips = Array.from(document.querySelectorAll(".kb-chip"));
 
-  const kindLabel = { note: "note", project: "project", collection: "collection" };
+  const kindLabel = { note: "Note", project: "Project", collection: "Collection" };
   const kindPlural = { note: "notes", project: "projects", collection: "collections" };
 
   let selectedKind = "all";
@@ -769,6 +365,7 @@ __MASTHEAD_BLOCK__
 
     if (!raw && selectedKind === "all") {
       resultsSec.hidden = true;
+      resultsList.replaceChildren();
       featured.hidden = false;
       return;
     }
@@ -789,19 +386,19 @@ __MASTHEAD_BLOCK__
       (selectedKind !== "all" ? " in " + (kindPlural[selectedKind] || selectedKind) : "");
 
     if (!matches.length) {
-      resultsList.innerHTML = '<div class="kb-results-meta">no matching notes, projects, or collections.</div>';
+      resultsList.innerHTML = '<div class="kb-results-meta">No matching notes, projects, or collections.</div>';
       return;
     }
 
     resultsList.innerHTML = matches.map(({ item }) => {
       const tagsHtml = (item.tags || []).map((t) => '<span class="kb-tag">' + escapeHtml(t) + '</span>').join("");
       const displayKind = kindLabel[item.kind] || item.kind;
-      const subBadge = item.subtype && item.subtype !== item.kind ? " &middot; " + escapeHtml(item.subtype) : "";
+      const subtype = item.subtype && item.subtype !== item.kind ? " &middot; " + escapeHtml(item.subtype) : "";
       return (
-        '<a class="kb-result-item" href="' + escapeHtml(item.href) + '">' +
+        '<a class="kb-result-item kb-entry-row" href="' + escapeHtml(item.href) + '">' +
           '<div class="kb-result-top">' +
-            '<span class="kb-result-title">' + escapeHtml(item.title) + '</span>' +
-            '<span class="kb-badge ' + escapeHtml(item.kind) + '">' + escapeHtml(displayKind) + subBadge + '</span>' +
+            '<span class="kb-row-title">' + escapeHtml(item.title) + '</span>' +
+            '<span class="kb-result-kind">' + escapeHtml(displayKind) + subtype + '</span>' +
           '</div>' +
           (item.summary ? '<div class="kb-result-summary">' + escapeHtml(item.summary) + '</div>' : '') +
           (tagsHtml ? '<div class="kb-tags">' + tagsHtml + '</div>' : '') +
@@ -810,33 +407,36 @@ __MASTHEAD_BLOCK__
     }).join("");
   }
 
+  function selectKind(kind) {
+    selectedKind = kind;
+    kindBtns.forEach((btn) => {
+      const active = btn.dataset.kind === kind;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    runSearch();
+  }
+
   input.addEventListener("input", runSearch);
   input.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
     if (ev.key === "Enter") {
       const first = resultsList.querySelector("a.kb-result-item");
       if (first) window.location.href = first.getAttribute("href");
     } else if (ev.key === "Escape") {
       input.value = "";
-      selectedKind = "all";
-      kindBtns.forEach((b) => b.classList.toggle("active", b.dataset.kind === "all"));
-      runSearch();
+      selectKind("all");
     }
   });
 
   clearBtn.addEventListener("click", () => {
     input.value = "";
-    selectedKind = "all";
-    kindBtns.forEach((b) => b.classList.toggle("active", b.dataset.kind === "all"));
-    runSearch();
+    selectKind("all");
     input.focus();
   });
 
   kindBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      selectedKind = btn.dataset.kind || "all";
-      kindBtns.forEach((b) => b.classList.toggle("active", b === btn));
-      runSearch();
-    });
+    btn.addEventListener("click", () => selectKind(btn.dataset.kind || "all"));
   });
 
   chips.forEach((chip) => {
@@ -858,11 +458,11 @@ def _compact_plain_text(markdown_text: str, limit: int = 800) -> str:
     return collapsed[:limit]
 
 
-def _render_tag_pills(tags: tuple[str, ...]) -> str:
+def _render_tags(tags: tuple[str, ...]) -> str:
     if not tags:
         return ""
-    pills = "".join(f'<span class="kb-tag">{html.escape(t)}</span>' for t in tags[:5])
-    return f'<div class="kb-tags">{pills}</div>'
+    labels = "".join(f'<span class="kb-tag">{html.escape(t)}</span>' for t in tags[:5])
+    return f'<div class="kb-tags">{labels}</div>'
 
 
 def _select_home_projects(repo: RepositoryData, limit: int = 3) -> list[Project]:
@@ -915,16 +515,65 @@ def _select_home_notes(repo: RepositoryData, limit: int = 4) -> list[Note]:
     return ordered[:limit]
 
 
+def _render_section(kind: str, heading: str, body: str) -> str:
+    return (
+        f'<section class="kb-section" aria-labelledby="kb-home-{kind}">'
+        '<div class="kb-section-head">'
+        f'<h2 id="kb-home-{kind}">{heading}</h2>'
+        f'<a href="{kind}/index.html">All {kind} &rarr;</a>'
+        f"</div>{body}</section>"
+    )
+
+
+def _render_home_note(note: Note) -> str:
+    updated_date = note.updated or note.created
+    date_html = (
+        f'<time class="kb-note-date" datetime="{html.escape(updated_date)}">{html.escape(updated_date)}</time>'
+        if updated_date
+        else '<span class="kb-note-date" aria-hidden="true">—</span>'
+    )
+    summary_html = (
+        f'<div class="kb-note-desc">{html.escape(note.summary)}</div>' if note.summary else ""
+    )
+    topic = html.escape(note.topic or "note")
+    tags = "".join(f'<span class="kb-tag">{html.escape(t)}</span>' for t in note.tags[:5])
+    return (
+        '<li>'
+        f'<a class="kb-note-row" href="notes/{html.escape(note.id)}/index.html">'
+        f'{date_html}<div class="kb-note-main">'
+        f'<span class="kb-row-title">{html.escape(note.title)}</span>'
+        f'{summary_html}<div class="kb-tags"><span class="kb-topic">{topic}</span>{tags}</div>'
+        '</div></a></li>'
+    )
+
+
+def _render_home_project(project: Project, thumbnail: str | None, *, lead: bool) -> str:
+    media = (
+        f'<img class="kb-project-thumb" src="{html.escape(thumbnail)}" alt="" loading="lazy">'
+        if thumbnail
+        else ""
+    )
+    title_class = "kb-row-title kb-project-lead" if lead else "kb-row-title"
+    return (
+        f'<a class="kb-project-card kb-entry-row" href="projects/{html.escape(project.id)}/index.html">'
+        '<div class="kb-project-body">'
+        f'<span class="{title_class}">{html.escape(project.title)}</span>'
+        f'<div class="kb-project-desc">{html.escape(project.summary)}</div>'
+        f"{_render_tags(project.tags)}</div>{media}</a>"
+    )
+
+
 def build_home_qmd(
     repo: RepositoryData,
     project_thumbnails: dict[str, str | None],
 ) -> str:
-    """Build the Home index.qmd with offline instant search, example chips, and featured cards."""
+    """Build the Home index.qmd with offline instant search and curated entries."""
     search_records: list[dict[str, Any]] = []
     tag_counts: dict[str, int] = {}
+    presentable_projects = [p for p in repo.projects if p.presentation is not None]
 
     for note in repo.notes:
-        note_tags = list(dict.fromkeys([*( [note.topic] if note.topic else [] ), *note.tags]))
+        note_tags = list(dict.fromkeys((note.topic, *note.tags) if note.topic else note.tags))
         for t in note_tags:
             tag_counts[t] = tag_counts.get(t, 0) + 1
         search_records.append(
@@ -940,9 +589,7 @@ def build_home_qmd(
             }
         )
 
-    for proj in repo.projects:
-        if proj.presentation is None:
-            continue
+    for proj in presentable_projects:
         for t in proj.tags:
             tag_counts[t] = tag_counts.get(t, 0) + 1
         search_records.append(
@@ -980,126 +627,37 @@ def build_home_qmd(
             }
         )
 
-    # Auto-build example queries from real entities & top tags
-    examples: list[str] = []
-    if repo.notes:
-        examples.append(repo.notes[0].id)
-    if len(repo.notes) > 1:
-        examples.append(repo.notes[1].id)
+    examples = [note.id for note in repo.notes[:2]]
     sorted_tags = [t for t, _ in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
     if sorted_tags:
         examples.append(f"#{sorted_tags[0]}")
     if len(sorted_tags) >= 2:
         examples.append(f"#{sorted_tags[0]} #{sorted_tags[-1]}")
-    examples = list(dict.fromkeys(examples))[:4]
     chips_html = "".join(
         f'<button class="kb-chip" type="button" data-query="{html.escape(q)}">{html.escape(q)}</button>'
-        for q in examples
+        for q in dict.fromkeys(examples)
     )
+    examples_html = f'<div class="kb-examples"><span>Try:</span>{chips_html}</div>' if chips_html else ""
 
     sections: list[str] = []
-    note_titles = {n.id: n.title for n in repo.notes}
-    project_titles = {p.id: p.title for p in repo.projects}
-
-    # 1) Featured Projects: lead horizontal showcase + compact secondary grid
-    presentable_projects = [p for p in repo.projects if p.presentation is not None]
-    home_projects = _select_home_projects(repo, limit=3)
-    if home_projects:
-        lead = home_projects[0]
-        lead_thumb = project_thumbnails.get(lead.id)
-        lead_media = (
-            '<div class="kb-feature-media">'
-            f'<img class="kb-feature-thumb" src="{html.escape(lead_thumb)}" alt="{html.escape(lead.title)}" />'
-            "</div>"
-            if lead_thumb
-            else ""
-        )
-        lead_cls = "kb-feature" if lead_thumb else "kb-feature kb-feature--no-thumb"
-
-        lead_html = (
-            f'<a class="{lead_cls}" href="projects/{html.escape(lead.id)}/index.html">'
-            f"{lead_media}"
-            '<div class="kb-feature-body">'
-            f'<div class="kb-feature-title">{html.escape(lead.title)}</div>'
-            f'<div class="kb-feature-desc">{html.escape(lead.summary)}</div>'
-            '<div class="kb-feature-foot">'
-            f"{_render_tag_pills(lead.tags)}"
-            "</div>"
-            "</div></a>"
-        )
-
-        extra_html = ""
-        if len(home_projects) > 1:
-            mini_cards: list[str] = []
-            for proj in home_projects[1:3]:
-                thumb = project_thumbnails.get(proj.id)
-                thumb_html = (
-                    '<div class="kb-project-mini-media">'
-                    f'<img class="kb-project-mini-thumb" src="{html.escape(thumb)}" alt="{html.escape(proj.title)}" />'
-                    "</div>"
-                    if thumb
-                    else ""
-                )
-                mini_cards.append(
-                    f'<a class="kb-project-mini" href="projects/{html.escape(proj.id)}/index.html">'
-                    f"{thumb_html}"
-                    '<div class="kb-project-mini-body">'
-                    f'<div class="kb-project-mini-title">{html.escape(proj.title)}</div>'
-                    f'<div class="kb-project-mini-desc">{html.escape(proj.summary)}</div>'
-                    f"{_render_tag_pills(proj.tags)}"
-                    "</div></a>"
-                )
-            extra_html = f'<div class="kb-project-subgrid">{"".join(mini_cards)}</div>'
-
-        sections.append(
-            '<section class="kb-section" aria-label="projects">'
-            '<div class="kb-section-head">'
-            '<a href="projects/index.html">all projects &rarr;</a></div>'
-            f'<div class="kb-section-body">{lead_html}{extra_html}</div>'
-            "</section>"
-        )
-
-    # 2) Lower asymmetric band: latest Notes (left) + curated Collections (right)
-    lower_columns: list[str] = []
-
-    home_notes = _select_home_notes(repo, limit=4)
+    home_notes = _select_home_notes(repo)
     if home_notes:
-        rows: list[str] = []
-        for note in home_notes:
-            topic_label = note.topic or "note"
-            updated_date = note.updated or note.created
-            rows.append(
-                f'<a class="kb-note-row" href="notes/{html.escape(note.id)}/index.html">'
-                '<div class="kb-note-meta">'
-                f'<span class="kb-note-topic">{html.escape(topic_label)}</span>'
-                + (
-                    f'<span class="kb-note-date">{html.escape(updated_date)}</span>'
-                    if updated_date
-                    else ""
-                )
-                + "</div>"
-                '<div class="kb-note-main">'
-                f'<div class="kb-note-title">{html.escape(note.title)}</div>'
-                + (
-                    f'<div class="kb-note-desc">{html.escape(note.summary)}</div>'
-                    if note.summary
-                    else ""
-                )
-                + f"{_render_tag_pills(note.tags)}"
-                "</div>"
-                "</a>"
-            )
-        lower_columns.append(
-            '<section class="kb-section" aria-label="notes">'
-            '<div class="kb-section-head">'
-            '<a href="notes/index.html">all notes &rarr;</a></div>'
-            f'<div class="kb-section-body"><div class="kb-note-list">{"".join(rows)}</div></div>'
-            "</section>"
-        )
+        rows = "".join(_render_home_note(note) for note in home_notes)
+        sections.append(_render_section("notes", "Recent notes", f'<ol class="kb-note-list">{rows}</ol>'))
 
-    home_collections = _select_home_collections(repo, limit=2)
+    home_projects = _select_home_projects(repo)
+    if home_projects:
+        rows = "".join(
+            _render_home_project(project, project_thumbnails.get(project.id), lead=idx == 0)
+            for idx, project in enumerate(home_projects)
+        )
+        sections.append(_render_section("projects", "Selected projects", rows))
+
+    home_collections = _select_home_collections(repo)
     if home_collections:
-        collection_cards = [
+        note_titles = {n.id: n.title for n in repo.notes}
+        project_titles = {p.id: p.title for p in repo.projects}
+        rows = "".join(
             render_collection_card_html(
                 col,
                 note_titles,
@@ -1107,35 +665,19 @@ def build_home_qmd(
                 href=f"collections/{col.id}/index.html",
             )
             for col in home_collections
-        ]
-        lower_columns.append(
-            '<section class="kb-section" aria-label="collections">'
-            '<div class="kb-section-head">'
-            '<a href="collections/index.html">all collections &rarr;</a></div>'
-            f'<div class="kb-section-body"><div class="kb-collection-list">{"".join(collection_cards)}</div></div>'
-            "</section>"
+        )
+        sections.append(
+            _render_section("collections", "Collections", f'<div class="kb-collection-list">{rows}</div>')
         )
 
-    if lower_columns:
-        lower_cls = "kb-lower-grid" if len(lower_columns) == 2 else "kb-lower-grid kb-lower-grid--single"
-        sections.append(f'<div class="{lower_cls}">{"".join(lower_columns)}</div>')
-
     site_title = repo.site.title if repo.site is not None else "atlas"
-    home_title = (repo.site.home.title if repo.site is not None and repo.site.home.title else site_title)
+    home_title = repo.site.home.title if repo.site is not None and repo.site.home.title else site_title
     home_desc = repo.site.home.description if repo.site is not None else ""
     desc_block = f"\n\n::: {{.kb-masthead-desc}}\n{home_desc}\n:::" if home_desc else ""
     masthead_block = (
-        ':::: {.kb-masthead role="banner"}\n'
         "```{=html}\n"
-        '<div class="kb-masthead-title" role="heading" aria-level="1">'
-        '<svg class="kb-masthead-mark" viewBox="0 0 10.4 12" aria-hidden="true">'
-        '<polygon points="5.2,0 10.4,3 10.4,9 5.2,12 0,9 0,3" fill="currentColor"/>'
-        "</svg>"
-        f"<span>{html.escape(home_title)}</span>"
-        "</div>\n"
-        "```"
-        f"{desc_block}\n"
-        "::::"
+        f'<h1 class="kb-masthead-title">{html.escape(home_title)}</h1>\n'
+        f"```{desc_block}"
     )
 
     body_block = (
@@ -1144,7 +686,7 @@ def build_home_qmd(
         .replace("__NOTES_COUNT__", str(len(repo.notes)))
         .replace("__PROJECTS_COUNT__", str(len(presentable_projects)))
         .replace("__COLLECTIONS_COUNT__", str(len(repo.collections)))
-        .replace("__EXAMPLE_CHIPS__", chips_html)
+        .replace("__EXAMPLES__", examples_html)
         .replace("__FEATURED_SECTIONS__", "\n".join(sections))
         .replace("__SEARCH_JSON__", _safe_json_for_script_tag(search_records))
     )
@@ -1154,6 +696,7 @@ def build_home_qmd(
         'title: ""\n'
         f'pagetitle: "{home_title.replace(chr(34), chr(39))}"\n'
         "page-layout: full\n"
+        "body-classes: kb-home-page\n"
         "toc: false\n"
         "---\n\n"
         f"{body_block}"

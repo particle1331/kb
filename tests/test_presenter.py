@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -204,9 +205,7 @@ def test_home_curation_uses_site_yaml_and_latest_notes(tmp_path: Path) -> None:
 
     # site.yaml drives home masthead title, native Markdown description (outside raw HTML), and pagetitle
     assert 'pagetitle: "atlas knowledge base"' in qmd
-    assert '<svg class="kb-masthead-mark"' in qmd
-    assert "<polygon " in qmd
-    assert "<span>atlas knowledge base</span>" in qmd
+    assert "kb-masthead-title" in qmd
     assert (
         "::: {.kb-masthead-desc}\n"
         "connected personal knowledge base[^fn]\n\n"
@@ -214,12 +213,9 @@ def test_home_curation_uses_site_yaml_and_latest_notes(tmp_path: Path) -> None:
         ":::"
     ) in qmd
 
-    # site.yaml puts beta-lab first as the featured hero, followed by alpha-lab
+    # site.yaml puts beta-lab first, followed by alpha-lab.
     assert qmd.index("projects/beta-lab/index.html") < qmd.index("projects/alpha-lab/index.html")
-    assert '<div class="kb-feature-title">Beta Lab</div>' in qmd
-    assert "kb-feature-eyebrow" not in qmd
-    assert ">featured<" not in qmd
-    assert "kb-feature-dot" not in qmd
+    assert "Beta Lab" in qmd
 
     # site.yaml puts second-col first, and backfills first-col into the 2nd collection slot
     assert qmd.index("collections/second-col/index.html") < qmd.index("collections/first-col/index.html")
@@ -227,14 +223,8 @@ def test_home_curation_uses_site_yaml_and_latest_notes(tmp_path: Path) -> None:
     # Home notes are ordered latest-first by updated/created date
     assert qmd.index("notes/newest/index.html") < qmd.index("notes/mid/index.html")
     assert qmd.index("notes/mid/index.html") < qmd.index("notes/older/index.html")
-    assert '<span class="kb-note-date">2026-12-10</span>' in qmd
-    assert '<span class="kb-note-date">2026-06-15</span>' in qmd
-    assert "kb-collection-count" not in qmd
-    assert '<div class="kb-section-body">' in qmd
-    assert "kb-section-leader" not in qmd
-    assert 'aria-label="projects"' in qmd
-    assert 'aria-label="notes"' in qmd
-    assert 'aria-label="collections"' in qmd
+    assert 'datetime="2026-12-10"' in qmd
+    assert 'datetime="2026-06-15"' in qmd
 
 
 @pytest.mark.skipif(not HAS_QUARTO, reason="Quarto CLI not installed")
@@ -259,7 +249,7 @@ def test_quarto_single_project_stale_cache_and_all_grid(
     stale_res = render_project_showcase(root, "alpha-lab", auto_run=False, open_browser=False, quiet=True)
     assert any("cache is stale" in w for w in stale_res.warnings)
 
-    # Render full portal: Home search + Notes tab + Projects grid + Collections tab + rendered notes
+    # Render the full portal, including Home search, listings, and individual notes.
     hub_res = render_all_showcases(root, auto_run=False, open_browser=False, quiet=True)
     assert hub_res.rendered_projects == ["alpha-lab"]
     assert hub_res.placeholder_projects == ["beta-lab"]
@@ -276,21 +266,23 @@ def test_quarto_single_project_stale_cache_and_all_grid(
     assert "kb-color-scheme" in hub_html
     assert "kb-masthead-title" in hub_html
     assert "atlas" in hub_html
-    assert ">collections<" in hub_html
+    for label in ("notes", "projects", "collections"):
+        assert f'<span class="menu-text">{label}</span>' in hub_html
+    assert "<h2" in hub_html and "Recent notes" in hub_html
     assert 'class="kb-badge project"' not in hub_html
     assert "Alpha Lab" in hub_html
     assert "Beta Lab" in hub_html
     assert "Singular Value Decomposition" in hub_html
     assert (root / "build/site/assets/brand.svg").is_file()
     assert (root / "build/site/assets/brand-light.svg").is_file()
-    assert (root / "build/site/projects/index.html").is_file()
-    assert (root / "build/site/notes/index.html").is_file()
+    for label in ("notes", "projects", "collections"):
+        listing_html = (root / f"build/site/{label}/index.html").read_text(encoding="utf-8")
+        assert re.search(rf"<h1\b[^>]*>{label}</h1>", listing_html)
     assert (root / "build/site/notes/svd/index.html").is_file()
     eigen_html = (root / "build/site/notes/eigenvalues/index.html").read_text(encoding="utf-8")
     assert "EIGEN_SAVED_OUTPUT_OK" in eigen_html
     assert "../svd/index.html" in eigen_html
     assert "Math" in eigen_html  # topic-grouped sidebar section
-    assert (root / "build/site/collections/index.html").is_file()
     assert (root / "build/site/thumbnails/alpha-lab.svg").is_file()
     assert (root / "build/site/projects/beta-lab/index.html").is_file()
 
@@ -356,7 +348,7 @@ def test_collection_page_renders_overview_and_markdown_table(tmp_path: Path) -> 
     assert "open &rarr;" not in staged_template
 
 
-def test_site_scaffold_configures_dark_and_light_themes(tmp_path: Path) -> None:
+def test_site_scaffold_configures_light_default_and_dark_option(tmp_path: Path) -> None:
     root = _make_showcase_repo(tmp_path)
     repo = load_repository(root)
     stage_dir = root / "build/quarto-stage"
@@ -364,15 +356,19 @@ def test_site_scaffold_configures_dark_and_light_themes(tmp_path: Path) -> None:
 
     assert (stage_dir / "lofi-dark.scss").is_file()
     assert (stage_dir / "lofi-light.scss").is_file()
-    assert (stage_dir / "assets/brand.svg").is_file()
-    assert (stage_dir / "assets/brand-light.svg").is_file()
+    for filename in ("brand.svg", "brand-light.svg"):
+        logo = (stage_dir / "assets" / filename).read_text(encoding="utf-8")
+        assert logo.count("<polygon ") == 9
+        assert logo.count("<polyline ") == 4
+        assert 'fill="#e95420"' in logo
     assert (stage_dir / "assets/theme-sync.html").is_file()
 
     cfg = yaml.safe_load((stage_dir / "_quarto.yml").read_text(encoding="utf-8"))
     theme = cfg["format"]["html"]["theme"]
-    assert list(theme.keys()) == ["dark", "light"]
+    assert list(theme.keys()) == ["light", "dark"]
     assert theme["dark"] == ["darkly", "lofi-dark.scss"]
     assert theme["light"] == ["flatly", "lofi-light.scss"]
+    assert cfg["format"]["html"]["respect-user-color-scheme"] is False
     assert cfg["website"]["search"] is False
     assert cfg["website"]["navbar"]["logo"] == {
         "light": "assets/brand-light.svg",
@@ -398,20 +394,8 @@ def test_site_scaffold_configures_dark_and_light_themes(tmp_path: Path) -> None:
         "body.docked.kb-sidebar-collapsed .page-columns.page-layout-full > main.content.column-body"
         in light_scss
     )
-    assert "--kb-link: #58a6ff;" in dark_scss
-    assert "--kb-link: #0969da;" in light_scss
-    assert "color: var(--kb-link) !important;" in dark_scss
-    assert ".kb-notes-table tbody td.kb-nt-desc" in dark_scss
-    assert "#title-block-header .subtitle,\n#title-block-header .description {\n  font-family: var(--kb-sans);" in dark_scss
-    assert "body.kb-section-index #title-block-header .subtitle,\nbody.kb-section-index #title-block-header .description {\n  font-family: var(--kb-mono);" in dark_scss
-    assert "#quarto-margin-sidebar .quarto-margin-footer" in dark_scss
-    assert ".quarto-grid-item .card-title {\n  order: 1;\n  color: var(--kb-fg-strong);\n  font-family: var(--kb-sans);\n  font-weight: 600;\n  font-size: 1.02rem;\n  line-height: 1.32;\n  letter-spacing: -0.01em;\n  margin-bottom: 0.55rem;\n}" in dark_scss
-    assert ".kb-col-card {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding: 16px 18px;\n  background: var(--kb-inset);\n  border: 1px solid var(--kb-border);\n  border-radius: 0;" in dark_scss
-    assert "border-left: 3px solid var(--kb-border-strong);" not in dark_scss
-    assert "border-top: 1px dashed var(--kb-surface-2);" in dark_scss
 
-
-def test_project_source_button_uses_margin_footer_and_sharp_home_collection_cards(
+def test_project_source_button_uses_margin_footer(
     tmp_path: Path,
 ) -> None:
     root = _make_showcase_repo(tmp_path)
@@ -436,22 +420,6 @@ def test_project_source_button_uses_margin_footer_and_sharp_home_collection_card
     ph_fm = yaml.safe_load(ph_fm_part)
     assert "Browse source files" in ph_fm["margin-footer"]
     assert "Browse source files" not in ph_body_part
-
-    home_qmd = build_home_qmd(repo, {})
-    assert ".kb-masthead {\n    margin: 0 0 1.5rem;\n    text-align: left;\n  }" in home_qmd
-    assert "border-bottom: 1.5px solid var(--kb-border, #30363d);" in home_qmd
-    assert (
-        ".kb-collection-list .kb-col-card {\n"
-        "    flex: 1;\n"
-        "    border: none;\n"
-        "    border-bottom: 2px solid var(--kb-border, #30363d);\n"
-        "  }"
-    ) in home_qmd
-    assert ".kb-collection-card" not in home_qmd
-    assert ".kb-section-body {\n    border: 3px solid var(--kb-invert-bg, #f0f6fc);\n    border-radius: 0;\n    padding: 0;" in home_qmd
-    assert "<h2>projects</h2>" not in home_qmd
-    assert "<h2>notes</h2>" not in home_qmd
-    assert "<h2>collections</h2>" not in home_qmd
 
 
 def test_entry_pages_emit_wikilink_meta_excluding_site_pages(tmp_path: Path) -> None:
@@ -512,12 +480,9 @@ def test_entry_pages_emit_wikilink_meta_excluding_site_pages(tmp_path: Path) -> 
     assert ".navbar .quarto-navbar-tools .kb-wikilink-badge" in dark_scss
     assert ".navbar .quarto-navbar-tools .kb-wikilink-status" in dark_scss
     assert ".navbar .quarto-navbar-tools .kb-wikilink-badge" in light_scss
-    badge_rule = dark_scss.split(".navbar .quarto-navbar-tools .kb-wikilink-badge {", 1)[1].split("}", 1)[0]
-    assert "user-select: none;" in badge_rule
-    assert "user-select: all;" not in badge_rule
 
 
-def test_importance_hexes_rendering_and_horizontal_projects_and_three_col_collections(
+def test_collection_importance_and_shared_listing_markup(
     tmp_path: Path,
 ) -> None:
     # Verify all 6 fill states (half-hex steps) + empty fallback
@@ -528,11 +493,10 @@ def test_importance_hexes_rendering_and_horizontal_projects_and_three_col_collec
         svg = render_importance_hexes_svg(level)
         assert f'data-importance="{level}"' in svg
         assert f'aria-label="Importance {level} of 6"' in svg
-        assert svg.count('stroke="#000000"') == 3
-        expected_orange = (level + 1) // 2  # full hexes + optional half-hex overlay
-        expected_white = 3 - (level // 2)   # empty hexes + optional half-hex white base
-        assert svg.count('fill="#e95420"') == expected_orange
-        assert svg.count('fill="#ffffff"') == expected_white
+        assert svg.count('fill="none" stroke="#000000"') == 3
+        assert svg.count('fill="#ffffff"') == 3 - level // 2
+        fills = re.findall(r'<polygon points="([^"]+)" fill="#e95420"/>', svg)
+        assert [len(points.split()) for points in fills] == [6] * (level // 2) + [4] * (level % 2)
 
     root = _make_showcase_repo(tmp_path)
     _write(
@@ -565,6 +529,7 @@ def test_importance_hexes_rendering_and_horizontal_projects_and_three_col_collec
 
     # Home page renders importance hexes for col-one and omits for col-two
     home_qmd = (stage_dir / "index.qmd").read_text(encoding="utf-8")
+    assert '<div class="kb-collection-list">' in home_qmd
     assert 'data-importance="1"' in home_qmd
     assert home_qmd.count('class="kb-importance"') == 1
 
@@ -574,26 +539,25 @@ def test_importance_hexes_rendering_and_horizontal_projects_and_three_col_collec
     assert by_title["Col One"]["importance"] == 1
     assert "importance" not in by_title["Col Two"]
     col_ejs = (stage_dir / "collections/collections.ejs").read_text(encoding="utf-8")
-    assert '<a class="kb-col-card" <%= metadataAttrs(item) %> href="<%- item.path %>"><%= _cardsByPath[item.path] || "" %></a>' in col_ejs
+    assert '<div class="list kb-collection-list">' in col_ejs
+    assert '<%= metadataAttrs(item) %> href="<%- item.path %>"><%= _cardsByPath[item.path] || "" %></a>' in col_ejs
     assert "_hexPolys" not in col_ejs
     marker = "const _cardsByPath = "
     json_line = next(line for line in col_ejs.splitlines() if line.startswith(marker))
     cards_by_path = json.loads(json_line.removeprefix(marker).removesuffix(";"))
     assert "kb-importance-hexes" in cards_by_path["col-one/index.html"]
-    assert 'stroke="#000000"' in cards_by_path["col-one/index.html"]
+    assert 'aria-label="Importance 1 of 6"' in cards_by_path["col-one/index.html"]
+    assert '<ol class="kb-col-steps" role="list"><li class="kb-col-step">' in cards_by_path["col-one/index.html"]
     assert "kb-importance-hexes" not in cards_by_path["col-two/index.html"]
     # Home and Collections share the exact same inner card markup
     assert cards_by_path["col-one/index.html"] in home_qmd
     assert cards_by_path["col-two/index.html"] in home_qmd
 
-    # Projects listing uses horizontal projects.ejs template with left thumbnail
+    # Projects listing uses the custom template, retains filters, and renders optional thumbnails.
     proj_index = (stage_dir / "projects/index.qmd").read_text(encoding="utf-8")
     assert "template: projects.ejs" in proj_index
-    assert "type: grid" not in proj_index
+    assert "filter-ui: true" in proj_index
+    assert "sort-ui: [title, date]" in proj_index
     proj_ejs = (stage_dir / "projects/projects.ejs").read_text(encoding="utf-8")
     assert "kb-project-card" in proj_ejs
-    assert "kb-project-media" in proj_ejs
-
-    dark_scss = (stage_dir / "lofi-dark.scss").read_text(encoding="utf-8")
-    assert "grid-template-columns: 280px minmax(0, 1fr);" in dark_scss
-    assert "grid-template-columns: repeat(3, minmax(0, 1fr));" in dark_scss
+    assert 'src="<%- item.image %>"' in proj_ejs

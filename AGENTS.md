@@ -19,7 +19,7 @@ Atlas is a local-first personal knowledge base built for efficient reading, writ
 - `notes/<topic>/*.ipynb` and `notes/<topic>/*.qmd` — Standalone Quarto notes strictly **one subfolder deep** under `notes/<topic>/` (no root-level notes, no nested subfolders). Both `.ipynb` (default via `kb new note <topic>/<id>`, with YAML frontmatter in cell 0 as a `raw` cell) and `.qmd` (`--qmd`) are supported. Folder `<topic>` (lowercase kebab-case) automatically derives the note's `topic` in `build/index.db` and groups the docked Notes sidebar. Static note images live under `notes/assets/`.
 - `collections/<id>.yaml` — Ordered study paths / collections referencing `note:<id>` and/or `project:<id>`.
 - `projects/<id>/` — Self-contained computational project (detailed format below).
-- `site.yaml` — Optional portal configuration specifying site `title` (navbar wordmark & default title), Home masthead (`home.title`, `home.description`), ordered `home.projects` (1st = featured showcase, next 2 = secondary row), and `home.collections` (top 2); Home notes automatically show the 4 latest by `updated`/`created`.
+- `site.yaml` — Optional portal configuration specifying site `title` (navbar wordmark & default title), Home masthead (`home.title`, `home.description`), ordered `home.projects` (top 3), and `home.collections` (top 2); Home notes automatically show the 4 latest by `updated`/`created`.
 - `references.bib` — Shared BibTeX bibliography.
 - `kb/` — Core Python CLI, validator, SQLite FTS5/graph indexer, runner, Quarto presenter, static source explorer, and read-only MCP server.
 - `build/` — Gitignored derived artifacts (`build/index.db` and `build/site/` static portal with Home search, Notes with topic-grouped sidebar, Projects, Collections, and per-project `source.html`).
@@ -49,7 +49,7 @@ projects/<id>/
   - Optional metadata: `status` (`idea | active | paused | archived`), `tags` (kebab-case list), `notes` (list of note IDs), `references` (BibTeX citekeys).
   - `stages:` — Named DAG stages with `cmd` (argv list), optional `description`, `depends_on` (stage names), `inputs` (files or directories like `src/<pkg>/`), and `outputs` (declared artifacts under `outputs/`).
     - **Hybrid caching:** Stages declaring `inputs:` use content-addressed SHA-256 caching on `kb run` (`--force` re-runs). Stages omitting `inputs:` always run on `kb run`. In both cases `kb show` reuses cached `outputs/` without re-running computation.
-  - `presentation:` — `entry` (default `report.qmd`), `requires_stages` (list of stage names whose declared outputs must exist before rendering), `format` (`html`), and optional `thumbnail` (e.g. `outputs/figures/spectrum.svg` shown on the Projects grid card).
+  - `presentation:` — `entry` (default `report.qmd`), `requires_stages` (list of stage names whose declared outputs must exist before rendering), `format` (`html`), and optional `thumbnail` (e.g. `outputs/figures/spectrum.svg` shown beside the project summary).
   - `test:` — Optional override (`cmd: ["pytest"]` by default).
 - **`README.md` vs. `report.qmd`:**
   - `README.md` documents the **engineering/operational view**: pipeline stages, inputs/outputs, caching behavior, directory structure, exploratory notebooks, and `kb` CLI commands. It is also the default landing file in the project's static Source Explorer (`source.html`).

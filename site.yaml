@@ -3,8 +3,8 @@ title: atlas
 home:
   title: atlas knowledge base
   projects:
-    - svd-exploration          # 1st = featured showcase card
-    - tridiagonal-qr-bench     # 2nd & 3rd = secondary project row
+    - svd-exploration
+    - tridiagonal-qr-bench
     - wilkinson-shift-study
   collections:
     - linear-algebra-foundations
