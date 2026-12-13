@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Sequence
 
 from kb import __version__
+from kb.dump import DumpError, capture_dump, develop_dump, list_dumps, open_in_vscode, select_dump
 from kb.indexer import build_index
 from kb.loader import load_repository
 from kb.mcp_server import serve_stdio
@@ -163,6 +164,37 @@ def _cmd_new(root: Path, args: argparse.Namespace) -> int:
         return 1
 
     print(f"Created {args.entity} '{args.id}' at {paths.rel(created)}")
+    return 0
+
+
+def _cmd_dump(root: Path, args: argparse.Namespace) -> int:
+    try:
+        if args.dump_action == "ls":
+            rows = list_dumps(root)
+            if not rows:
+                print("No dumps yet. Run `kb dump` to start one.")
+            for entry, preview in rows:
+                print(f"{entry.id}  {entry.created:%Y-%m-%d %H:%M} UTC  {preview}")
+            return 0
+
+        if args.dump_action == "develop":
+            entry = select_dump(root, args.id)
+            print(f"Developing {entry.id} ({entry.path.relative_to(root)})…", flush=True)
+            path = develop_dump(root, entry)
+            print(f"Proposal saved at {path.relative_to(root)}. No notes or collections changed.")
+            print("After reviewing it, ask your Atlas agent to apply the approved proposal.")
+        else:
+            entry = capture_dump(root)
+            path = entry.path
+            print(f"Created dump {entry.id} at {path.relative_to(root)}")
+    except (DumpError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        open_in_vscode(path)
+    except (DumpError, OSError) as exc:
+        print(f"Could not open VS Code: {exc} Open this file manually: {path}", file=sys.stderr)
     return 0
 
 
@@ -810,6 +842,16 @@ def build_parser() -> argparse.ArgumentParser:
     new_project.add_argument("--title", default=None, help="Human-readable title.")
     new_project.add_argument("--summary", default=None, help="Short project summary.")
 
+    dump_p = subparsers.add_parser(
+        "dump",
+        help="Open a blank scratch notebook in VS Code, or develop and list dumps.",
+        description="With no subcommand, create and open a blank notebook in VS Code.",
+    )
+    dump_sub = dump_p.add_subparsers(dest="dump_action")
+    develop_p = dump_sub.add_parser("develop", help="Draft a read-only proposal from a saved dump.")
+    develop_p.add_argument("id", nargs="?", help="Short dump ID (defaults to the latest non-empty dump).")
+    dump_sub.add_parser("ls", help="List recent dumps with IDs and previews.")
+
     return parser
 
 
@@ -850,6 +892,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return serve_stdio(root, auto_index=args.auto_index)
     if args.command == "new":
         return _cmd_new(root, args)
+    if args.command == "dump":
+        return _cmd_dump(root, args)
 
     parser.error(f"Unknown command: {args.command}")
     return 2

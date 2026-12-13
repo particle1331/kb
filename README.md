@@ -22,6 +22,7 @@ atlas/
 ├── collections/           # Ordered study paths / collections (YAML manifests)
 ├── projects/              # Self-contained computational projects + report.qmd
 ├── tests/                 # Automated tests for `kb`
+├── .atlas/dumps/          # Local, gitignored scratch notebooks and proposals
 └── build/                 # Gitignored derived index & rendered HTML showcases
 ```
 
@@ -99,6 +100,30 @@ uv run kb new note math/spectral-theorem --qmd
 uv run kb new collection numerical-optimization
 uv run kb new project svd-exploration
 ```
+
+### Capture and develop a rough thought
+
+```bash
+uv run kb dump                # Open a blank Markdown notebook in VS Code
+uv run kb dump develop        # Develop the newest non-empty saved dump
+uv run kb dump ls             # See recent dumps with short IDs and previews
+uv run kb dump develop <id>   # Develop an earlier dump
+```
+
+Write and save without choosing a title, topic, or tags. Capture and listing
+stay local; set up the VS Code `code` command on your PATH and install its
+Jupyter extension to open notebooks. If VS Code can't open, the file is still
+saved and the CLI prints its path.
+
+Development uses OpenCode V2 and the repository's read-only `atlas-dump`
+agent. It sends the dump and relevant Atlas context to the configured model.
+The result opens in VS Code as a Markdown proposal: a new note, an addition to
+an existing note, or one next step. It can suggest tags, links, and a spot in a
+collection without changing any of them. To file it, review it, then ask your
+usual Atlas agent to **apply the approved proposal** at the path printed by
+the command. The scratch notebook stays untouched and is not indexed or built.
+
+### Tests
 
 Run tests:
 

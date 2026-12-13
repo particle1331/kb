@@ -227,3 +227,6 @@ projects/*/outputs/
 projects/*/data/raw/
 projects/*/.quarto/
 projects/*/_freeze/
+
+# Local capture inbox (not derived; back up separately if needed)
+/.atlas/dumps/
