@@ -1,0 +1,46 @@
+id: agent-execution-and-evaluation
+title: Agent Execution Models and Evaluation
+description: Separate policy behavior from the harness and measure one change at a time.
+overview: |
+  Work with a local dataset summary, a deterministic mock policy and an
+  independent verifier before adding an LLM.
+
+  By the end, trace a bounded agent loop, reject invalid actions, and measure a
+  harness change without conflating it with model quality. For a transfer check,
+  design a verifier for a grouped count on unfamiliar data that includes missing values.
+
+  Later in AG201, compare a specialized data-analysis harness with a generic
+  baseline using typed dataset tools, bounded execution and statistical checks.
+  In AG303, change one component from development failures. Freeze the model,
+  budget and evaluation criteria; use held-out tasks to measure transfer, not
+  to pick changes. Keep prompt, memory, tool, harness and weight changes distinct.
+status: active
+tags: [agents, evaluation]
+start: agent-policy-and-harness
+lessons:
+  - id: agent-policy-and-harness
+    title: Can a harness change outcomes with the same policy?
+    objective: Trace a deterministic summary task, change one observation, and predict whether the verifier will pass.
+    minutes: 20
+  - id: minimal-loop
+    title: What belongs in the execution loop?
+    objective: Represent observations and actions explicitly, trace one tool call and return a final answer.
+  - id: action-validation
+    title: What happens when a policy proposes an invalid action?
+    objective: Validate tool names and typed arguments before dispatch, then test rejection without executing the action.
+  - id: termination-and-budgets
+    title: When must a run stop rather than retry?
+    objective: Bound steps and time, and produce a distinct outcome for timeout, exhausted budget and success.
+  - id: trajectory-logging
+    title: What would let you reproduce a failure?
+    objective: Record state transitions, action results and budget consumption; replay one failure with a mock policy.
+  - id: deterministic-checks
+    title: What should success mean independently of the agent?
+    objective: Use a computed expected result and cases that expose plausible-but-wrong answers.
+  - id: controlled-harness-comparison
+    title: Is a better harness actually better?
+    objective: Run a paired comparison at equal budgets, summarize failure types and check the chosen change on held-out datasets.
+items:
+  - ref: note:agent-policy-and-harness
+    lesson: agent-policy-and-harness
+    note: Hold the policy fixed and change only the observation returned by the dataset tool.

@@ -1,0 +1,9 @@
+id: cpuinfer
+title: CPUInfer
+summary: Follow a scalar CPU inference baseline and test a bottleneck prediction with small, verified C++ experiments.
+status: active
+language: C++
+tags: [inference, performance, systems]
+notes: [attention-scaling, wall-and-cpu-time]
+presentation: {entry: report.qmd}
+test: false

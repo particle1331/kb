@@ -1,0 +1,19 @@
+---
+title: "Stock Exchange"
+toc: true
+---
+
+## Deterministic matching
+
+A price-time book matches at the best eligible price first and uses arrival
+order among orders resting at the same price. Partial fills and cancellations
+change both an order's remaining quantity and the aggregate quantity at its
+price level. A replay of the same ordered inputs should reproduce both the
+event sequence and the final book.
+
+## Latency under bursts
+
+A fast matcher does not guarantee a short time from ingress to match.
+Queueing delay can dominate under bursty arrival. A bounded handoff makes
+overload explicit: any latency measurement should be paired with eligibility
+rules for admission, as well as counts of orders admitted and rejected.

@@ -13,7 +13,7 @@ from uuid import uuid4
 DUMP_DIR = Path(".atlas/dumps")
 # Explicit selection prevents OpenCode from substituting a different provider.
 # Keep in sync with .opencode/agents/atlas-dump.md.
-_DEVELOP_MODEL = "openai/gpt-6-luna#medium"
+_DEVELOP_MODEL = "openai/gpt-6.2-sol#high"
 _STAMP = "%Y%m%dT%H%M%S%fZ"
 _FILENAME = re.compile(r"(\d{8}T\d{12}Z)-([a-f0-9]{8})\.ipynb")
 _RECENT_LIMIT = 10

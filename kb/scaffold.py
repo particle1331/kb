@@ -6,6 +6,8 @@ import datetime
 import json
 from pathlib import Path
 
+import yaml
+
 from kb.loader import load_repository
 from kb.paths import RepoPaths
 from kb.schemas import (
@@ -241,10 +243,14 @@ def create_project(
     *,
     title: str | None = None,
     summary: str | None = None,
+    roadmap: bool = False,
+    language: str | None = None,
 ) -> Path:
-    """Scaffold a new computational project directory with manifest, package, test, and report."""
+    """Scaffold either a guided project or the existing Python experiment template."""
     if not is_valid_slug(project_id):
         raise ScaffoldError(f"Invalid project id '{project_id}': must be lowercase kebab-case.")
+    if language is not None and (not roadmap or not language.strip()):
+        raise ScaffoldError("--language requires --roadmap and a non-empty language label.")
 
     paths = RepoPaths(root.resolve())
     repo = load_repository(paths.root)
@@ -260,8 +266,50 @@ def create_project(
     resolved_summary = (
         summary.strip()
         if summary and summary.strip()
-        else f"Computational exploration and experiments for {resolved_title}."
+        else (
+            f"Guided engineering study of {resolved_title}." if roadmap
+            else f"Computational exploration and experiments for {resolved_title}."
+        )
     )
+    if roadmap:
+        milestones = project_dir / "milestones"
+        milestones.mkdir(parents=True)
+        manifest = {
+            "id": project_id, "title": resolved_title, "summary": resolved_summary, "status": "idea",
+            **({"language": language.strip()} if language is not None else {}),
+            "presentation": {"entry": "report.qmd"},
+            "test": False,
+        }
+        (project_dir / "project.yaml").write_text(
+            yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding="utf-8",
+        )
+        (project_dir / "roadmap.yaml").write_text(
+            "milestones:\n"
+            "  - id: architecture\n"
+            "    title: Trace one example through the system\n"
+            "    mode: study\n"
+            "    objective: Identify the components, inputs and outputs of one operation.\n",
+            encoding="utf-8",
+        )
+        (milestones / "architecture.md").write_text(
+            "Choose a small input and trace it through the reference implementation. "
+            "Draw the boundaries between components before looking at how each component works.\n",
+            encoding="utf-8",
+        )
+        (project_dir / "README.md").write_text(
+            f"# {resolved_title}\n\n"
+            "Edit `roadmap.yaml` and the matching files under `milestones/` to plan study, "
+            "reconstruction, and extensions. This project starts without executable stages or tests.\n\n"
+            f"- `kb show {project_id} --no-open`\n"
+            f"- `kb learn next --project {project_id}`\n",
+            encoding="utf-8",
+        )
+        title_yaml = yaml.safe_dump({"title": resolved_title}, allow_unicode=True)
+        (project_dir / "report.qmd").write_text(
+            f"---\n{title_yaml}toc: true\n---\n\n## Overview\n\n{resolved_summary}\n",
+            encoding="utf-8",
+        )
+        return project_dir
     pkg = _slug_to_pkg(project_id)
 
     src_pkg_dir = project_dir / "src" / pkg
@@ -343,9 +391,9 @@ def create_project(
         "- `report.qmd` — self-contained technical report.\n\n"
         "## Commands\n\n"
         "```bash\n"
-        f"uv run kb run {project_id}\n"
-        f"uv run kb test {project_id}\n"
-        f"uv run kb show {project_id}\n"
+        f"kb run {project_id}\n"
+        f"kb test {project_id}\n"
+        f"kb show {project_id}\n"
         "```\n",
         encoding="utf-8",
     )

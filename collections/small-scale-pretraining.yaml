@@ -1,0 +1,36 @@
+id: small-scale-pretraining
+title: Small-Scale Pretraining
+description: Measure how data, compute, and source-task knowledge affect generalization under a controlled budget.
+overview: |
+  Use the training loop from [[collection:neural-computation|ML101]] and the
+  tuning and uncertainty controls from [[collection:training-dynamics|ML105]].
+  Here the experimental variables are data, model size, and compute, not the
+  optimizer itself. [[alchemy-a1-basics|A1 P2]] is the scaling lab;
+  [[alchemy-a5-model-capacity|A5 P1]] in ML104 supplies a parameter- and
+  compute-budget comparison. [[alchemy-a6-generalization|The Atlas A6 lab]]
+  isolates sample efficiency and transfer on synthetic tabular data.
+  Language-model adaptation methods such as SFT and LoRA remain separate (ML202).
+status: active
+tags: [deep-learning, language-models, generalization]
+start: scaling-and-extrapolation
+lessons:
+  - id: scaling-and-extrapolation
+    title: Can a short run predict loss at a larger budget?
+    objective: "A1 P2: fit a loss curve on small budgets, reserve a longer run unseen, and compare its error against a simple extrapolation baseline. State where changing the training recipe would invalidate the fit."
+    minutes: 20
+  - id: data-versus-compute
+    title: Is another pass over the same data equivalent to more unique tokens?
+    objective: Design a paired experiment at fixed processed tokens with different numbers of unique training examples. Predict the loss gap on a shared held-out split without changing model size or the LR schedule.
+    minutes: 20
+  - id: regularization-with-limited-data
+    title: How much regularization helps when target data is scarce?
+    objective: "Atlas A6: fit a zero-centered regularized baseline at two sample counts. Select regularization on validation data, then compare paired errors on untouched test examples."
+    minutes: 20
+  - id: transfer-under-source-shift
+    title: When does source-task knowledge stop helping?
+    objective: "Atlas A6: compare a related and shifted prior against the zero-centered baseline. Keep target examples and the source-data budget fixed, then predict the result at an unseen source-task gap."
+    minutes: 20
+items:
+  - ref: note:alchemy-a6-generalization
+    lesson: regularization-with-limited-data
+    note: The CPU snippet runs both lessons; make separate predictions for sample count and source-task mismatch.

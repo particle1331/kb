@@ -1,0 +1,19 @@
+---
+title: "AI Coding Agent"
+toc: true
+---
+
+## Policy and harness
+
+A policy proposes an action from the history it sees. The harness validates the
+proposal, decides whether to dispatch it, records the observation, and decides
+when the run ends. A final answer is not itself evidence that a run succeeded:
+an independent checker can catch answers based on an incomplete observation.
+
+## A controlled comparison
+
+A scripted policy and a tiny in-memory text workspace make it possible to
+replay the same decisions without model sampling or external side effects.
+The engineering question is whether changing one observation contract reduces
+incorrect definitive answers without sacrificing correct ones. To answer it,
+hold the tasks, policy, checker, and execution budget fixed.

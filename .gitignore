@@ -230,3 +230,8 @@ projects/*/_freeze/
 
 # Local capture inbox (not derived; back up separately if needed)
 /.atlas/dumps/
+/.atlas/youtube-transcripts/
+/.atlas/upstream/
+
+# Private learning history (not derived; back up separately)
+/learning/sessions/

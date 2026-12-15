@@ -1,0 +1,9 @@
+id: tab-completion
+title: Tab Completion
+summary: Reconstruct a deterministic inline completion loop and test when structural context improves suggestions under a fixed budget.
+status: active
+language: TypeScript
+tags: [autocomplete, context-engineering]
+notes: [wall-and-cpu-time]
+presentation: {entry: report.qmd}
+test: false

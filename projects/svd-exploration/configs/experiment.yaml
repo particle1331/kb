@@ -1,7 +1,0 @@
-seed: 42
-rows: 10
-cols: 8
-low_rank_true_rank: 3
-noise_std: 0.02
-decay_ratio: 0.55
-hilbert_size: 6

@@ -1,0 +1,84 @@
+---
+id: attention-scaling
+title: Why divide attention logits by the square root of d?
+status: active
+summary: Derive the variance of a query–key dot product and test what scaling does to softmax entropy.
+tags: [attention, transformers, probability]
+created: 2026-12-15
+updated: 2026-12-15
+---
+
+## Predict
+
+Draw one query and 16 keys independently from $\mathcal N(0,I_d)$. Compute
+16 dot products. As $d$ increases from 16 to 256, what happens to
+(1) the variance of a dot product and (2) the entropy of the 16-way softmax?
+Predict both with and without dividing each logit by $\sqrt d$.
+
+**Shape check:** for $Q\in\mathbb R^{n_q\times d}$ and
+$K\in\mathbb R^{n_k\times d}$, which axis of $QK^\top$ should each query
+normalize over?
+
+## Derive
+
+Write $Z=q^\top k=\sum_{i=1}^d q_i k_i$. Assume all query and key
+coordinates are mutually independent, centered and have unit variance. Then
+
+$$
+\mathbb E[q_i k_i]=0,\qquad
+\operatorname{Var}(q_i k_i)=\mathbb E[q_i^2]\mathbb E[k_i^2]=1.
+$$
+
+The cross terms have zero covariance, so $\operatorname{Var}(Z)=d$ and
+$\operatorname{Var}(Z/\sqrt d)=1$. Gaussian coordinates are not needed for
+this result, but the moment and covariance assumptions matter. Learned queries
+and keys need not satisfy them. Unit variance here is a baseline, not a
+guarantee about a trained network.
+
+Softmax operates across keys:
+$p_j=\exp(z_j)/\sum_{\ell=1}^{n_k}\exp(z_\ell)$ for one row of logits.
+Larger typical gaps between logits can concentrate probability on fewer
+keys. Scaling controls their order of magnitude rather than targeting a
+fixed entropy.
+
+**Short stopping point:** Explain the origin of $\sqrt d$ from memory.
+Leave a prediction for the experiment before checking the numbers.
+
+## Measure
+
+Run this Python snippet (NumPy, no model or GPU). Each row is a fresh query
+and 16 fresh keys. Estimate marginal logit variance and mean row entropy
+in nats. Compare the paired raw and scaled logits for each width.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(7)
+trials, n_keys = 1024, 16
+
+for d in (16, 64, 256):
+    q = rng.standard_normal((trials, d))
+    k = rng.standard_normal((trials, n_keys, d))
+    logits = np.einsum("td,tkd->tk", q, k)
+    for label, z in (("raw", logits), ("scaled", logits / np.sqrt(d))):
+        shifted = z - z.max(axis=1, keepdims=True)
+        log_p = shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
+        entropy = -(np.exp(log_p) * log_p).sum(axis=1)
+        print(d, label, z.var().round(2), entropy.mean().round(3))
+```
+
+Use $0\le H\le \log 16$ to sanity-check the entropy. A row shares a query
+across keys; don't treat the 16 logits as independent replicates when
+reporting uncertainty. Repeat whole rows instead.
+
+## Transfer
+
+Change each key coordinate's variance to four, leaving the query unchanged.
+Predict the new scaled variance and how you would change the denominator to
+recover unit variance. Test your change. What breaks in the argument if
+coordinate products are correlated?
+
+**Next:** Implement a causal mask and verify that changing a future token
+leaves earlier outputs unchanged.
+
+**Reading:** *Attention Is All You Need*, §3.2.1 [@vaswani2017attention].

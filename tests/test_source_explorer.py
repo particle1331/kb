@@ -2,6 +2,7 @@ import json
 import re
 from pathlib import Path
 
+from kb.guide import GUIDE_CSS, GUIDE_JS, GUIDE_MARKUP
 from kb.loader import load_repository
 from kb.presenter import link_public_project_files
 from kb.source_explorer import (
@@ -117,6 +118,21 @@ def test_notebooks_are_tagged_for_cell_rendering_and_labels_say_projects(tmp_pat
     assert 'id="copyStatus" class="copy-status" role="status"' in html_text
     assert 'copyStatus.textContent = "Copied!"' in html_text
     assert "copyBtn.textContent =" not in html_text
+
+
+def test_source_explorer_embeds_shared_guide_with_theme_anchor(tmp_path: Path) -> None:
+    root = _make_repo(tmp_path)
+    project = load_repository(root).projects[0]
+    out_file = root / "build/site/projects/demo/source.html"
+    write_project_source_explorer(root, project, out_file)
+
+    head, body = out_file.read_text(encoding="utf-8").split("<body>", 1)
+    assert head.count(GUIDE_CSS) == 1
+    assert body.count(GUIDE_MARKUP) == 1
+    assert body.count(GUIDE_JS) == 1
+    anchor = re.search(r'<button id="themeToggleBtn"[^>]*\sdata-kb-guide-anchor\b', body)
+    assert anchor is not None
+    assert anchor.start() < body.index(GUIDE_MARKUP) < body.index(GUIDE_JS)
 
 
 def test_source_explorer_html_safely_embeds_json_with_script_close(tmp_path: Path) -> None:

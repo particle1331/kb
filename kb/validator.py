@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from kb.loader import RepositoryData
+from kb.learning import load_sessions
+from kb.loader import RepositoryData, parse_frontmatter
 from kb.schemas import (
     COLLECTION_IMPORTANCE_MAX,
     COLLECTION_IMPORTANCE_MIN,
@@ -49,9 +50,78 @@ def _find_cycle(graph: dict[str, list[str]]) -> list[str] | None:
     return None
 
 
+def validate_learning_paths(repo: RepositoryData) -> list[Diagnostic]:
+    """Check learning structure without requiring unrelated notes or projects to validate."""
+    diagnostics: list[Diagnostic] = []
+
+    def error(path: str, code: str, message: str) -> None:
+        diagnostics.append(Diagnostic(level="error", code=code, path=path, message=message))
+
+    collections = {collection.id: collection for collection in repo.collections}
+    for collection in repo.collections:
+        lesson_ids: set[str] = set()
+        path = collection.file_path
+        for lesson in collection.lessons:
+            if not is_valid_slug(lesson.id):
+                error(path, "invalid-id", f"Lesson id '{lesson.id}' must be lowercase kebab-case.")
+            if lesson.id in lesson_ids:
+                error(path, "duplicate-lesson", f"Duplicate lesson id '{lesson.id}'.")
+            lesson_ids.add(lesson.id)
+        if collection.start is not None and collection.start not in lesson_ids:
+            error(path, "invalid-lesson-start", f"Start lesson '{collection.start}' does not exist in this collection.")
+        placements: dict[str, str | None] = {}
+        for item in collection.items:
+            if item.lesson is not None and item.lesson not in lesson_ids:
+                error(path, "broken-lesson-ref", f"Item '{item.ref}' names unknown lesson '{item.lesson}'.")
+            if item.urn in placements and placements[item.urn] != item.lesson:
+                error(path, "conflicting-material-placement",
+                      f"Assign '{item.urn}' to one lesson or to further material; link it from other lessons in prose.")
+            placements[item.urn] = item.lesson
+
+    if repo.curriculum is None:
+        return diagnostics
+    path = repo.curriculum.file_path
+    seen_schools: set[str] = set()
+    seen_courses: set[str] = set()
+    seen_codes: set[str] = set()
+    for school in repo.curriculum.schools:
+        if not is_valid_slug(school.id):
+            error(path, "invalid-id", f"School id '{school.id}' must be lowercase kebab-case.")
+        if school.id in seen_schools:
+            error(path, "duplicate-school", f"Duplicate school id '{school.id}'.")
+        seen_schools.add(school.id)
+
+        authored_ids = {course.id for course in school.courses if not course.is_outline}
+        if school.start is not None and school.start not in authored_ids:
+            error(path, "invalid-course-start", f"School '{school.id}' start '{school.start}' must name an authored course in this school.")
+        for course in school.courses:
+            if not is_valid_slug(course.id):
+                error(path, "invalid-id", f"Course id '{course.id}' must be lowercase kebab-case.")
+            if course.id in seen_courses:
+                error(path, "duplicate-course", f"Duplicate course id '{course.id}'.")
+            seen_courses.add(course.id)
+            code = course.code.casefold()
+            if code in seen_codes:
+                error(path, "duplicate-course-code", f"Duplicate course code '{course.code}'.")
+            seen_codes.add(code)
+
+            collection = collections.get(course.id)
+            if course.is_outline and collection is not None:
+                error(path, "conflicting-course-outline", f"Course '{course.id}' already has a collection; remove its outline title and question.")
+            elif not course.is_outline and collection is None:
+                error(path, "broken-course-ref", f"Course '{course.id}' does not have a collection manifest.")
+            elif collection is not None and Path(collection.file_path).stem != course.id:
+                error(path, "course-file-mismatch", f"Course '{course.id}' must match the collection manifest filename ({collection.file_path}).")
+
+    return diagnostics
+
+
 def validate_repository(repo: RepositoryData) -> list[Diagnostic]:
     """Run all schema and cross-reference validations and return sorted diagnostics."""
     diagnostics: list[Diagnostic] = list(repo.diagnostics)
+    diagnostics.extend(validate_learning_paths(repo))
+    _, session_diagnostics = load_sessions(repo)
+    diagnostics.extend(session_diagnostics)
 
     note_by_id: dict[str, str] = {}
     collection_by_id: dict[str, str] = {}
@@ -261,6 +331,20 @@ def validate_repository(repo: RepositoryData) -> list[Diagnostic]:
         "project": project_by_id,
     }
 
+    def validate_prose(body: str, path: str, *, code_override: str | None = None, context: str = "") -> None:
+        def error(code: str, message: str) -> None:
+            diagnostics.append(Diagnostic(level="error", code=code_override or code, path=path, message=context + message))
+
+        for link in extract_wikilinks(body):
+            bucket = entity_lookup.get(link.kind)
+            if bucket is None:
+                error("invalid-wikilink-kind", f"Wikilink '{link.raw}' uses unknown entity kind '{link.kind}'.")
+            elif link.target_id not in bucket:
+                error("broken-wikilink", f"Wikilink '{link.raw}' targets nonexistent {link.kind} '{link.target_id}'.")
+        for citekey in extract_citations(body):
+            if citekey not in repo.references:
+                error("missing-reference", f"Citation '@{citekey}' was not found in references.bib.")
+
     # 2. Note relationships, inline wikilinks, and citations
     prereq_graph: dict[str, list[str]] = {}
     for note in repo.notes:
@@ -368,44 +452,53 @@ def validate_repository(repo: RepositoryData) -> list[Diagnostic]:
                 )
             seen_urns.add(item.urn)
 
-        prose_parts = [p for p in (col.overview, *(it.note for it in col.items)) if p]
+        prose_parts = [
+            p for p in (col.overview, *(lesson.objective for lesson in col.lessons), *(it.note for it in col.items))
+            if p
+        ]
         if prose_parts:
-            col_prose = "\n\n".join(prose_parts)
-            for link in extract_wikilinks(col_prose):
-                bucket = entity_lookup.get(link.kind)
-                if bucket is None:
-                    diagnostics.append(
-                        Diagnostic(
-                            level="error",
-                            code="invalid-wikilink-kind",
-                            path=col.file_path,
-                            message=f"Wikilink '{link.raw}' uses unknown entity kind '{link.kind}'.",
-                        )
-                    )
-                elif link.target_id not in bucket:
-                    diagnostics.append(
-                        Diagnostic(
-                            level="error",
-                            code="broken-wikilink",
-                            path=col.file_path,
-                            message=f"Wikilink '{link.raw}' targets nonexistent {link.kind} '{link.target_id}'.",
-                        )
-                    )
-            seen_missing_cites: set[str] = set()
-            for citekey in extract_citations(col_prose):
-                if citekey not in repo.references and citekey not in seen_missing_cites:
-                    seen_missing_cites.add(citekey)
-                    diagnostics.append(
-                        Diagnostic(
-                            level="error",
-                            code="missing-reference",
-                            path=col.file_path,
-                            message=f"Citation '@{citekey}' was not found in references.bib.",
-                        )
-                    )
+            validate_prose("\n\n".join(prose_parts), col.file_path)
 
-    # 4. Project links, stages DAG, and presentation checks
+    # 4. Project links, roadmaps, stages DAG, and presentation checks
+    authored_course_ids = {
+        course.id
+        for school in (repo.curriculum.schools if repo.curriculum else ())
+        for course in school.courses
+        if not course.is_outline and is_valid_slug(course.id)
+    }
+    authored_lessons = {
+        f"{col.id}/{lesson.id}"
+        for col in repo.collections if col.id in authored_course_ids
+        for lesson in col.lessons if is_valid_slug(lesson.id)
+    }
     for proj in repo.projects:
+        if proj.roadmap is not None:
+            roadmap_path = f"{proj.dir_path}/roadmap.yaml"
+            seen_milestones: set[str] = set()
+
+            def roadmap_error(message: str) -> None:
+                diagnostics.append(Diagnostic(
+                    level="error", code="invalid-project-roadmap", path=roadmap_path, message=message,
+                ))
+
+            for milestone in proj.roadmap.milestones:
+                if milestone.id in seen_milestones:
+                    roadmap_error(f"Duplicate milestone id '{milestone.id}'.")
+                for dep in milestone.depends_on:
+                    if dep not in seen_milestones or dep == milestone.id:
+                        roadmap_error(f"Milestone '{milestone.id}' must depend only on earlier milestones (got '{dep}').")
+                seen_milestones.add(milestone.id)
+                if milestone.lesson is not None and milestone.lesson not in authored_lessons:
+                    roadmap_error(
+                        f"Milestone '{milestone.id}' lesson '{milestone.lesson}' must name an authored "
+                        "curriculum lesson as course-id/lesson-id."
+                    )
+                validate_prose(
+                    milestone.objective, roadmap_path, code_override="invalid-project-roadmap",
+                    context=f"Milestone '{milestone.id}' objective: ",
+                )
+                validate_prose(milestone.body, milestone.file_path, code_override="invalid-project-roadmap")
+
         for note_id in proj.notes:
             if note_id not in note_by_id:
                 diagnostics.append(
@@ -483,6 +576,19 @@ def validate_repository(repo: RepositoryData) -> list[Diagnostic]:
                         message=f"Presentation entry '{proj.presentation.entry}' does not exist in {proj.dir_path}.",
                     )
                 )
+            else:
+                try:
+                    resolved = entry_path.resolve()
+                    rel_path = resolved.relative_to(repo.paths.root).as_posix()
+                    text = resolved.read_text(encoding="utf-8")
+                    _, body, err = parse_frontmatter(text)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    diagnostics.append(Diagnostic(
+                        level="error", code="invalid-presentation-entry", path=proj.file_path,
+                        message=f"Cannot read presentation entry '{proj.presentation.entry}': {exc}",
+                    ))
+                else:
+                    validate_prose(text if err else body, rel_path)
 
     # 5. Optional site.yaml home curation checks
     if repo.site is not None:

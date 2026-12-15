@@ -105,7 +105,7 @@ def test_dump_develop_selects_saved_dump_and_opens_proposal(
         if argv[0] == "opencode":
             selected = notebooks[expected - 1].relative_to(tmp_path).as_posix()
             assert argv[:-1] == [
-                "opencode", "run", "--agent", "atlas-dump", "--model", "openai/gpt-6-luna#medium",
+                "opencode", "run", "--agent", "atlas-dump", "--model", "openai/gpt-6.2-sol#high",
                 "--format", "json", "--file", selected,
             ]
             assert selected in argv[-1]

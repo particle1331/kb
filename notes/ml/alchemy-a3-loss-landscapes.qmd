@@ -1,0 +1,48 @@
+---
+id: alchemy-a3-loss-landscapes
+title: "Alchemy A3: Loss landscapes"
+status: active
+summary: Use model interpolation to distinguish a good pair of endpoints from a low-loss path between them.
+tags: [deep-learning, optimization, experiment-design]
+created: 2026-12-15
+---
+
+**Stanford CS 312 materials:** [Assignment PDF](https://deep-learning-alchemy.github.io/assets/assignments/a3_optimization2.pdf) · [Starter code (`a3_release`)](https://github.com/deep-learning-alchemy/assignments/tree/a3_release)
+
+## P1 · Mode connectivity
+
+Read `p1_mode_connectivity.py`. In 20 minutes, sketch validation loss on the
+straight line between two final checkpoints that forked from the same prefix.
+Predict how an earlier fork changes the barrier and name a result that would
+make you revise your explanation.
+
+Start with the shared-prefix experiment. Fork matching models and optimizer
+states, vary batch order, and evaluate both endpoints and a grid of
+interpolated weights on the same held-out tokens. Report the largest loss
+above the worse endpoint along the measured line and the interpolation grid
+resolution. If comparing fork times, match the end-of-training budget.
+A barrier on a straight line does not rule out a low-loss curved path.
+
+As a transfer check, compare averaging endpoint predictions with averaging
+weights on the same validation set.
+
+## P2 · Schedules in the river valley
+
+Use `p2_river_valley.py`. Predict whether a temporary LR dip changes
+validation loss only during the dip or leaves an effect after rewarmup.
+Match data order and token count, use the uninterrupted schedule as a
+control, and check recovery before interpreting the temporary improvement.
+If testing evaluation-only weight averaging, keep it out of the training
+update to separate the two interventions.
+
+## P3 and P4 · Stability and the Hessian
+
+Start with the [[optimizer-to-curvature|two-mode quadratic]], then inspect
+`p3_edge_of_stability.py`. Compare full- and minibatch traces and record
+which sharpness quantity you measured. In P4 (`p4_inside_the_hessian.py`),
+choose either a parameter rescaling or a projected-gradient comparison.
+For a rescaling, check loss at the same checkpoint before continuing
+training: a changed curvature measurement doesn't on its own establish
+a changed predictor. The released Hessian checkpoints may require course
+access; do not make them necessary for the initial quadratic or schedule
+predictions.

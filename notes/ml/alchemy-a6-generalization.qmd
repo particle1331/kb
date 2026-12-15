@@ -1,0 +1,97 @@
+---
+id: alchemy-a6-generalization
+title: "Alchemy A6: Data-efficient generalization (Atlas lab)"
+status: active
+summary: Measure when a related prior helps a small target dataset, and what changes when the prior is wrong.
+tags: [deep-learning, generalization, experiment-design]
+created: 2026-12-15
+---
+
+This Atlas substitute for Assignment 6 uses synthetic tabular regression
+instead of DNA. It isolates two of the assignment's questions: how to use
+regularization when target data is scarce, and when knowledge from a source
+task helps a target task. No data download or GPU is needed.
+
+## 20-minute start
+
+Consider a target model with 16 features and only 8 training examples. Predict
+the test-error ranking for three priors: zero weights, weights from a related
+task, and weights from a shifted task. Predict how the gaps change with 128
+examples. State what you expect to happen to the fitted regularization
+strength and why.
+
+## Investigation
+
+For each target sample count, fit models at several strengths $\lambda$ by
+minimizing mean squared training error plus $\lambda\|w-w_0\|_2^2$.
+Select $\lambda$ by validation MSE **for each prior** and report MSE on
+independent test data. The source data budget is fixed, so this measures
+*target* sample efficiency, not total data efficiency. Target training
+sets are nested; validation and test sets are shared across priors within a
+seed for a paired comparison.
+
+Run this snippet with NumPy (available via `uv run python` in Atlas):
+
+```python
+import numpy as np
+
+d = 16
+sizes = (8, 32, 128)
+strengths = np.logspace(-4, 2, 19)
+priors = ("zero", "related", "shifted")
+
+
+def draw(rng, w, n):
+    x = rng.normal(size=(n, d))
+    return x, x @ w + rng.normal(size=n)
+
+
+def mse(x, y, w):
+    return np.mean((x @ w - y) ** 2)
+
+
+results = {n: [] for n in sizes}
+for seed in range(12):
+    rng = np.random.default_rng(seed)
+    target = rng.normal(size=d) / np.sqrt(d)
+    offset = rng.normal(size=d) / np.sqrt(d)
+    centers = [np.zeros(d)]
+    for gap in (0.15, 2.0):
+        xs, ys = draw(rng, target + gap * offset, 512)
+        centers.append(np.linalg.lstsq(xs, ys, rcond=None)[0])
+
+    xall, yall = draw(rng, target, max(sizes))
+    xv, yv = draw(rng, target, 16)
+    xt, yt = draw(rng, target, 1024)
+    for n in sizes:
+        x, y = xall[:n], yall[:n]
+        gram, cross = x.T @ x / n, x.T @ y / n
+        row = []
+        for center in centers:
+            fits = [
+                np.linalg.solve(gram + lam * np.eye(d), cross + lam * center)
+                for lam in strengths
+            ]
+            best = np.argmin([mse(xv, yv, w) for w in fits])
+            row.append((mse(xt, yt, fits[best]), strengths[best]))
+        results[n].append(row)
+
+for n, rows in results.items():
+    errors, chosen = np.moveaxis(np.asarray(rows), -1, 0)
+    for j, prior in enumerate(priors):
+        delta = errors[:, j] - errors[:, 0]
+        se = delta.std(ddof=1) / np.sqrt(len(rows))
+        print(f"n={n:3} {prior:7} MSE={errors[:, j].mean():.3f} "
+              f"vs zero={delta.mean():+.3f} (SE {se:.3f}) "
+              f"median lambda={np.median(chosen[:, j]):.4g}")
+```
+
+The source-task relationship is simulated by perturbing the target coefficient
+vector; the source fits do not see target training, validation, or test
+examples. Report the size of the paired test-error gaps, not just the ranking.
+The uncertainty here is across independent tasks and dataset draws, not
+training seeds on one fixed dataset.
+
+**Transfer:** Before rerunning, pick an unseen source-task gap and predict
+whether it beats the zero prior at one fixed target sample count. Use fresh
+seeds to check the prediction.

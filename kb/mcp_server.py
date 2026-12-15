@@ -100,7 +100,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "identifier": {
                     "type": "string",
-                    "description": "Entity slug (e.g. 'svd') or canonical URN (e.g. 'note:svd', 'project:svd-exploration').",
+                    "description": "Entity slug (e.g. 'attention-scaling') or canonical URN (e.g. 'note:attention-scaling').",
                 },
                 "include_body": {
                     "type": "boolean",
@@ -113,13 +113,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_collection",
-        "description": "Retrieve an ordered collection manifest with resolved titles, summaries, and item annotations.",
+        "description": (
+            "Retrieve an ordered collection manifest with resolved titles, summaries, and item annotations. "
+            "Includes any school and course code, suggested start, and ordered lessons with objectives and materials."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "collection_id": {
                     "type": "string",
-                    "description": "Collection ID or URN (e.g. 'linear-algebra-foundations').",
+                    "description": "Collection ID or URN (e.g. 'transformer-architecture').",
                 },
             },
             "required": ["collection_id"],

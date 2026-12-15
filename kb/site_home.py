@@ -267,14 +267,14 @@ __MASTHEAD_BLOCK__
       <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
         <circle cx="10.5" cy="10.5" r="6.5"></circle><path d="M16 16l4.5 4.5"></path>
       </svg>
-      <input id="kbSearchInput" type="search" aria-label="Search notes, projects, collections, or tags" placeholder="Search the knowledge base…" autocomplete="off" autofocus />
+      <input id="kbSearchInput" type="search" aria-label="Search notes, projects, __COLLECTIONS_LABEL__, or tags" placeholder="Search the knowledge base…" autocomplete="off" autofocus />
       <button id="kbClearBtn" class="kb-clear-btn" type="button" hidden>Clear</button>
     </div>
     <div class="kb-filter-row" role="group" aria-label="Filter by type">
       <button class="kb-kind-btn active" data-kind="all" type="button" aria-pressed="true">all (__TOTAL_COUNT__)</button>
       <button class="kb-kind-btn" data-kind="note" type="button" aria-pressed="false">notes (__NOTES_COUNT__)</button>
       <button class="kb-kind-btn" data-kind="project" type="button" aria-pressed="false">projects (__PROJECTS_COUNT__)</button>
-      <button class="kb-kind-btn" data-kind="collection" type="button" aria-pressed="false">collections (__COLLECTIONS_COUNT__)</button>
+      <button class="kb-kind-btn" data-kind="collection" type="button" aria-pressed="false">__COLLECTIONS_LABEL__ (__COLLECTIONS_COUNT__)</button>
     </div>
   </div>
   __EXAMPLES__
@@ -286,6 +286,7 @@ __MASTHEAD_BLOCK__
 </section>
 
 <div id="kbFeatured">
+  __LEARNING_HOME__
   __FEATURED_SECTIONS__
 </div>
 ```
@@ -306,7 +307,7 @@ __MASTHEAD_BLOCK__
   const chips = Array.from(document.querySelectorAll(".kb-chip"));
 
   const kindLabel = { note: "Note", project: "Project", collection: "Collection" };
-  const kindPlural = { note: "notes", project: "projects", collection: "collections" };
+  const kindPlural = { note: "notes", project: "projects", collection: "__COLLECTIONS_LABEL__" };
 
   let selectedKind = "all";
 
@@ -323,6 +324,7 @@ __MASTHEAD_BLOCK__
     let score = 0;
     const title = item.title.toLowerCase();
     const id = item.id.toLowerCase();
+    const code = (item.code || "").toLowerCase();
     const summary = (item.summary || "").toLowerCase();
     const body = (item.text || "").toLowerCase();
     const tags = (item.tags || []).map((t) => t.toLowerCase());
@@ -338,7 +340,7 @@ __MASTHEAD_BLOCK__
         matched = true;
       }
       if (!isTag) {
-        if (title.includes(tok) || id.includes(tok)) {
+        if (title.includes(tok) || id.includes(tok) || code.includes(tok)) {
           score += 10;
           matched = true;
         }
@@ -383,13 +385,13 @@ __MASTHEAD_BLOCK__
       (selectedKind !== "all" ? " in " + (kindPlural[selectedKind] || selectedKind) : "");
 
     if (!matches.length) {
-      resultsList.innerHTML = '<div class="kb-results-meta">No matching notes, projects, or collections.</div>';
+      resultsList.innerHTML = '<div class="kb-results-meta">No matching entries.</div>';
       return;
     }
 
     resultsList.innerHTML = matches.map(({ item }) => {
       const tagsHtml = (item.tags || []).map((t) => '<span class="kb-tag">' + escapeHtml(t) + '</span>').join("");
-      const displayKind = kindLabel[item.kind] || item.kind;
+      const displayKind = item.code ? "Course · " + item.code : (kindLabel[item.kind] || item.kind);
       const subtype = item.subtype && item.subtype !== item.kind ? " &middot; " + escapeHtml(item.subtype) : "";
       return (
         '<a class="kb-result-item kb-entry-row" href="' + escapeHtml(item.href) + '">' +
@@ -512,12 +514,15 @@ def _select_home_notes(repo: RepositoryData, limit: int = 4) -> list[Note]:
     return ordered[:limit]
 
 
-def _render_section(kind: str, heading: str, body: str) -> str:
+def _render_section(
+    kind: str, heading: str, body: str, *, href: str | None = None, link_label: str | None = None,
+) -> str:
+    target = href or f"{kind}/index.html"
     return (
         f'<section class="kb-section" aria-labelledby="kb-home-{kind}">'
         '<div class="kb-section-head">'
         f'<h2 id="kb-home-{kind}">{heading}</h2>'
-        f'<a href="{kind}/index.html">All {kind} &rarr;</a>'
+        f'<a href="{target}">{link_label or f"All {kind}"} &rarr;</a>'
         f"</div>{body}</section>"
     )
 
@@ -563,11 +568,20 @@ def _render_home_project(project: Project, thumbnail: str | None, *, lead: bool)
 def build_home_qmd(
     repo: RepositoryData,
     project_thumbnails: dict[str, str | None],
+    *,
+    learning_html: str = "",
 ) -> str:
     """Build the Home index.qmd with offline instant search and curated entries."""
     search_records: list[dict[str, Any]] = []
     tag_counts: dict[str, int] = {}
     presentable_projects = [p for p in repo.projects if p.presentation is not None]
+    has_curriculum = repo.curriculum is not None
+    course_codes = {
+        entry.id: entry.code
+        for school in repo.curriculum.schools
+        for entry in school.courses
+        if not entry.is_outline
+    } if repo.curriculum is not None else {}
 
     for note in repo.notes:
         note_tags = list(dict.fromkeys((note.topic, *note.tags) if note.topic else note.tags))
@@ -605,24 +619,24 @@ def build_home_qmd(
     for col in repo.collections:
         for t in col.tags:
             tag_counts[t] = tag_counts.get(t, 0) + 1
-        search_records.append(
-            {
-                "kind": "collection",
-                "subtype": f"{len(col.items)} items",
-                "id": col.id,
-                "title": col.title,
-                "summary": col.description,
-                "tags": list(col.tags),
-                "href": f"collections/{col.id}/index.html",
-                "text": " ".join(
-                    [
-                        col.description,
-                        _compact_plain_text(col.overview),
-                        *(it.target_id for it in col.items),
-                    ]
-                ).strip(),
-            }
-        )
+        text_parts = [col.description, _compact_plain_text(col.overview), *(it.target_id for it in col.items)]
+        record: dict[str, Any] = {
+            "kind": "collection",
+            "subtype": f"{len(col.items)} items",
+            "id": col.id,
+            "title": col.title,
+            "summary": col.description,
+            "tags": list(col.tags),
+            "href": f"collections/{col.id}/index.html",
+        }
+        if code := course_codes.get(col.id):
+            record["code"] = code
+            count = len(col.lessons)
+            if count:
+                record["subtype"] = f"{count} {'lesson' if count == 1 else 'lessons'}"
+            text_parts.extend(f"{lesson.title} {lesson.objective}" for lesson in col.lessons)
+        record["text"] = " ".join(text_parts).strip()
+        search_records.append(record)
 
     examples = [note.id for note in repo.notes[:2]]
     sorted_tags = [t for t, _ in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
@@ -660,11 +674,19 @@ def build_home_qmd(
                 note_titles,
                 project_titles,
                 href=f"collections/{col.id}/index.html",
+                course_code=course_codes.get(col.id, ""),
+                show_importance=not has_curriculum,
             )
             for col in home_collections
         )
         sections.append(
-            _render_section("collections", "Awesome collections", f'<div class="kb-collection-list">{rows}</div>')
+            _render_section(
+                "collections",
+                "Courses and reading paths" if has_curriculum else "Awesome collections",
+                f'<div class="kb-collection-list">{rows}</div>',
+                href="curriculum/index.html" if has_curriculum else None,
+                link_label="View curriculum" if has_curriculum else None,
+            )
         )
 
     site_title = repo.site.title if repo.site is not None else "atlas"
@@ -683,9 +705,11 @@ def build_home_qmd(
         .replace("__NOTES_COUNT__", str(len(repo.notes)))
         .replace("__PROJECTS_COUNT__", str(len(presentable_projects)))
         .replace("__COLLECTIONS_COUNT__", str(len(repo.collections)))
+        .replace("__COLLECTIONS_LABEL__", "courses and paths" if has_curriculum else "collections")
         .replace("__EXAMPLES__", examples_html)
         .replace("__FEATURED_SECTIONS__", "\n".join(sections))
         .replace("__SEARCH_JSON__", _safe_json_for_script_tag(search_records))
+        .replace("__LEARNING_HOME__", learning_html)
     )
 
     return (

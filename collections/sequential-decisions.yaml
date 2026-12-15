@@ -1,0 +1,22 @@
+id: sequential-decisions
+title: Sequential Decisions
+description: Compare exploration in a bandit with decisions that change what you can do next.
+overview: |
+  Start with a bandit, then draw a tiny grid and follow two routes through it.
+  This is optional play, not a prerequisite for Machine Intelligence or
+  family Game AI.
+status: active
+tags: [game-ai, reinforcement-learning]
+start: bandits
+lessons:
+  - id: bandits
+    title: When is it worth trying an uncertain action?
+    objective: Compare greedy and epsilon-greedy choices on the same two-armed bandit; notice that neither action changes the next set of choices.
+  - id: states-and-bellman-backups
+    title: What changes when today's action changes tomorrow's state?
+    objective: Draw a two-step decision tree where the smaller immediate reward wins, then back up one discounted value from the successor states.
+  - id: coinloop-reward-trace
+    title: "A7 P4 · Can you win on points without reaching the goal?"
+    objective: Trace competing routes and tally both scores with [[coinloop-rl-bridge]], then predict which behavior training on the proxy will favor before looking at the solver in [[alchemy-a7-policy-gradients|Alchemy A7]].
+    minutes: 20
+items: []

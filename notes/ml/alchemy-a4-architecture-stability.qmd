@@ -1,0 +1,41 @@
+---
+id: alchemy-a4-architecture-stability
+title: "Alchemy A4: Stability across depth and time"
+status: active
+summary: Diagnose signal propagation separately from whether a model happens to train at one learning rate.
+tags: [deep-learning, transformers, experiment-design]
+created: 2026-12-15
+---
+
+**Stanford CS 312 materials:** [Assignment PDF](https://deep-learning-alchemy.github.io/assets/assignments/a4_architecture1.pdf) · [Starter code (`a4_release`)](https://github.com/deep-learning-alchemy/assignments/tree/a4_release)
+
+## P1 · Transformer depth
+
+Trace the [[decoder-residual-stream|decoder residual stream]] first. Use
+`experiments/a4_stability/p1_transformer_depth.py` and the supplied P1 LR
+grid. Predict what removing a skip or moving a normalization does to
+activation and gradient RMS. In 20 minutes, sketch the expected depth
+profiles and choose a checkpoint and a scalar loss for your probe.
+
+Compare finite losses and divergence across the LR grid, and profile paired
+inputs at an early checkpoint and, where available, a final checkpoint. A
+variant that fails at a single LR may simply need retuning.
+
+## P2 and P4 · Recurrence as a time-axis comparison
+
+Use `p2_rnn_depth.py` for the supplied recurrent reference runs. In an
+unrolled recurrence, distinguish the index of a stacked layer from the
+number of sequence steps back to a hidden state. Predict how the gradient of
+one late-position loss changes with that distance. Use `p4_recurrent_updates.py`
+to compare a gated update with one ablation. Hold the recurrent width, context,
+and LR grid constant. P4 requires new runs; start with one paired short run.
+
+## P3 · Residual mixing across blocks
+
+Use `p3_attention_residuals.py` to compare a fixed residual mix with a
+learned mix. Identify which earlier states each variant can read; draw the
+identity paths and label the extra parameters before running anything. Keep
+the block count and training-token budget fixed, then compare held-out loss
+and activation/gradient profiles. This part has no supplied sweep; it sets up
+[[alchemy-a5-model-capacity|A5]]'s distinction between more parameters and
+more applications of a block.

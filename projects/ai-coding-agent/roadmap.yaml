@@ -1,0 +1,37 @@
+repositories:
+  - title: AI Coding Agent tutorial source
+    url: https://github.com/RivaanRanawat/ai-coding-agent
+    commit: 94fd06ebbb3aca8963efd7a5baf9250005ca7d91
+videos:
+  - title: How Claude Code Works (By Building It)
+    url: https://www.youtube.com/watch?v=3GjE_YAs03s
+milestones:
+  - id: trace-one-run
+    title: Trace one policy decision at a time
+    mode: study
+    objective: Label policy, harness, tool, and verifier responsibilities on a hand-traced run.
+    lesson: agent-execution-and-evaluation/agent-policy-and-harness
+  - id: reconstruct-loop
+    title: Reconstruct the smallest useful loop
+    mode: reconstruct
+    objective: Replay a deterministic read-and-answer task with explicit observations and actions.
+    depends_on: [trace-one-run]
+    lesson: agent-execution-and-evaluation/minimal-loop
+  - id: reject-invalid-actions
+    title: Reject invalid actions before dispatch
+    mode: reconstruct
+    objective: Make invalid proposals observable without running a tool or mutating the fixture.
+    depends_on: [reconstruct-loop]
+    lesson: agent-execution-and-evaluation/action-validation
+  - id: stop-and-replay
+    title: Distinguish stop reasons and replay a failure
+    mode: reconstruct
+    objective: Bound decisions and elapsed time, then reproduce a failure from a trace.
+    depends_on: [reject-invalid-actions]
+    lesson: agent-execution-and-evaluation/termination-and-budgets
+  - id: compare-observation-contracts
+    title: Compare what the tool tells the policy
+    mode: extend
+    objective: Use an independent verifier to compare two observation contracts at equal budgets on held-out fixtures.
+    depends_on: [stop-and-replay]
+    lesson: agent-execution-and-evaluation/controlled-harness-comparison

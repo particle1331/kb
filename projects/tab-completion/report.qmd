@@ -1,0 +1,18 @@
+---
+title: "Tab Completion"
+toc: true
+---
+
+## A versioned prediction
+
+Inline completion proposes an edit against the document and cursor position the
+provider saw when the request began. The result can arrive after the editor has
+moved on. A fast suggestion for the wrong snapshot is still wrong, so
+cancellation and validation at delivery time matter alongside model latency.
+
+## Context under a budget
+
+Nearby text is cheap to collect but may omit the signature of an imported
+function. Structural context can bring that information into a fixed budget,
+at the cost of collection time and of displacing other useful text. A useful
+comparison measures both edit correctness and the cost of gathering context.

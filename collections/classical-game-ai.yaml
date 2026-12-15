@@ -1,0 +1,40 @@
+id: classical-game-ai
+title: Classical Game AI
+description: Make small creatures behave in ways you can predict, test and play with.
+overview: |
+  Make a creature find food, then observe what breaks when you change the
+  speed or move the target.
+
+  Build toward creatures that choose between competing goals and react to
+  obstacles. An optional transfer challenge is to adapt one rule to a moving
+  target. There is no quiz or pace requirement.
+status: active
+tags: [game-ai, simulation]
+start: seek-and-arrive
+lessons:
+  - id: seek
+    title: How does a creature move toward a target?
+    objective: Predict the next position for fixed-speed seek and watch for an overshoot.
+  - id: seek-and-arrive
+    title: How can a creature slow down without stopping too soon?
+    objective: Compare seek and arrive at the same time step, then change the slowing radius and check your prediction.
+    minutes: 20
+  - id: flee
+    title: When should a creature move away?
+    objective: Define a distance threshold for fleeing and observe what happens near the boundary.
+  - id: obstacle-avoidance
+    title: Can local steering get a creature stuck?
+    objective: Draw an obstacle that defeats a simple steering rule and explain why it fails.
+  - id: finite-state-behavior
+    title: When should a creature switch between seeking, fleeing and resting?
+    objective: Write a transition table and add a rule that prevents rapid switching near a threshold.
+  - id: utility-scoring
+    title: What happens when two goals compete?
+    objective: Score food and safety on the same scale and find a scene that changes the chosen action.
+  - id: emergent-behavior
+    title: What changes when several creatures share a world?
+    objective: Change one local rule and compare the resulting group behavior on two maps.
+items:
+  - ref: note:seek-and-arrive
+    lesson: seek-and-arrive
+    note: Start here; the exercise includes the fixed-speed seek warm-up.

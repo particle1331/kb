@@ -1,0 +1,48 @@
+id: modern-llm-architectures
+title: Modern LLM Architectures
+description: Change one architecture mechanism and isolate its effects on capacity, optimization, and compute.
+overview: |
+  Start from the pre-norm decoder in [[collection:transformer-architecture|ML102]].
+  Use [[alchemy-a4-architecture-stability|A4 P3–P4]] for alternatives to the
+  usual residual and recurrent updates and [[alchemy-a5-model-capacity|A5]]
+  for depth/width, readout, expert routing and looping. Before changing a
+  model, name what stays fixed: stored parameters, executed FLOPs, training
+  tokens, or the tuning budget. Equalizing one does not generally equalize
+  the others. [[collection:training-dynamics|ML105]] covers diagnostics
+  when the altered model is harder to optimize.
+status: active
+tags: [deep-learning, transformers, experiment-design]
+start: residual-mixing
+lessons:
+  - id: residual-mixing
+    title: What changes if a block can read earlier residual states?
+    objective: "A4 P3: draw the identity paths for a fixed mix and a learned mix. Compare signal profiles and held-out loss with a matched token budget."
+    minutes: 20
+  - id: recurrent-state-updates
+    title: What does a recurrent gate preserve across time?
+    objective: "A4 P4: predict the effect of ablating a write or reset gate, then compare the dependence of loss on distant tokens with the same recurrent width and context."
+    minutes: 20
+  - id: depth-width-budget
+    title: Which comparison makes depth versus width interpretable?
+    objective: "A5 P1: inspect the supplied parameter-matched extremes. Predict the ranking at fixed tokens versus fixed FLOPs, and audit differences in LR search before interpreting losses."
+    minutes: 20
+  - id: readout-capacity
+    title: What can't a factorized readout represent?
+    objective: "A5 P2: derive a rank bound for a factorized head before comparing readouts. Separate the bound from a measured held-out loss difference."
+    minutes: 20
+  - id: attention-sharing-and-sparsity
+    title: Which costs move when attention shares K/V or reads fewer positions?
+    objective: Derive K/V storage for grouped-query attention and interaction count for a local attention window. Explain why the changes save different resources.
+    minutes: 20
+  - id: expert-routing
+    title: Does using more expert parameters buy better predictions?
+    objective: "A5 P3: compare two routing rules at fixed expert count and FLOP budget. Predict expert-load imbalance, then measure both load and validation loss."
+    minutes: 20
+  - id: looping-and-sharing
+    title: Are more block applications equivalent to more independent blocks?
+    objective: "A5 P4: predict what changes when the same block is applied twice versus when two blocks are independently learned. Match application count and keep an optimizer-reset control for a mid-run switch."
+    minutes: 20
+items:
+  - ref: note:alchemy-a5-model-capacity
+    lesson: depth-width-budget
+    note: Continue in the same guide for the readout, routing and looping starters.

@@ -1,0 +1,25 @@
+repositories:
+  - title: Stock Exchange tutorial source
+    url: https://github.com/RivaanRanawat/stock_exchange
+    commit: 60d52f23e40d2194afade087e1ba5766f5d0fe9c
+videos:
+  - title: "Inside a Stock Exchange: Building a Low Latency Matching Engine in C++"
+    url: https://www.youtube.com/watch?v=Yzkdjw7LorE
+  - title: "Inside a Stock Exchange: Binary Protocol, Sockets & Event Loop | Low Latency Networking in C++"
+    url: https://www.youtube.com/watch?v=45YJI87HAfc
+milestones:
+  - id: trace-price-time
+    title: Trace price-time priority
+    mode: study
+    objective: Predict trade order, residual quantities and level totals in a synthetic order sequence.
+  - id: reconstruct-limit-book
+    title: Reconstruct a single-instrument limit book
+    mode: reconstruct
+    objective: Replay limit submissions and cancels and check ordered events against a hand trace.
+    depends_on: [trace-price-time]
+  - id: bound-ingress
+    title: Measure bounded ingress under a burst
+    mode: extend
+    objective: Separate matcher service time from queueing and account for backpressure without changing match semantics.
+    depends_on: [reconstruct-limit-book]
+    lesson: performance-engineering/saturation

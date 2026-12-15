@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from kb.guide import GUIDE_CSS, GUIDE_JS, GUIDE_MARKUP
 from kb.schemas import Project
 
 MAX_INLINE_FILE_BYTES = 512 * 1024  # 512 KiB safety cap per source file
@@ -250,22 +251,34 @@ def collect_public_project_files(
 ) -> list[PublicFile]:
     """Collect all non-gitignored files inside *project* sorted by POSIX relative path."""
     root = root.resolve()
-    project_dir = (root / project.dir_path).resolve()
-    matcher = GitIgnoreMatcher(root, extra_gitignore_dirs=(project_dir,))
+    project_dir = root / project.dir_path
+    if project_dir.is_symlink():
+        return []
+    project_dir = project_dir.resolve()
+    matchers: dict[Path, GitIgnoreMatcher] = {}
 
     collected: list[PublicFile] = []
     for dirpath, dirnames, filenames in os.walk(project_dir):
         current_dir = Path(dirpath)
+        if current_dir == project_dir or (current_dir / ".gitignore").is_file():
+            ignore_dirs = tuple(
+                parent for parent in reversed((current_dir, *current_dir.parents))
+                if parent.is_relative_to(root)
+            )
+            matcher = GitIgnoreMatcher(root, extra_gitignore_dirs=ignore_dirs)
+        else:
+            matcher = matchers[current_dir.parent]
+        matchers[current_dir] = matcher
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
             dpath = current_dir / dname
-            if not matcher.is_ignored(dpath, is_dir=True):
+            if not dpath.is_symlink() and not matcher.is_ignored(dpath, is_dir=True):
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
             fpath = current_dir / fname
-            if matcher.is_ignored(fpath, is_dir=False):
+            if fpath.is_symlink() or matcher.is_ignored(fpath, is_dir=False):
                 continue
 
             rel_posix = fpath.relative_to(project_dir).as_posix()
@@ -471,6 +484,12 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       text-decoration: none;
     }
     .header-links a:is(:hover, :focus-visible) { color: var(--link-hover); text-decoration: underline; }
+    .header-tools {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      --kb-guide-control-size: 28px;
+    }
     .theme-toggle {
       display: inline-flex;
       align-items: center;
@@ -932,6 +951,7 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
       .file-actions { justify-content: flex-end; }
       .file-actions #fileStats { margin-right: auto; }
     }
+__GUIDE_CSS__
   </style>
 </head>
 <body>
@@ -945,7 +965,9 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <a href="index.html">Back to Project</a>
         <a href="../index.html">All Projects</a>
         <a href="../../index.html">Home</a>
-        <button id="themeToggleBtn" class="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"></button>
+        <div class="header-tools">
+          <button id="themeToggleBtn" data-kb-guide-anchor class="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"></button>
+        </div>
       </div>
     </header>
     <div class="workspace">
@@ -981,6 +1003,10 @@ _EXPLORER_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  __GUIDE_MARKUP__
+  <script>
+__GUIDE_JS__
+  </script>
   <script type="application/json" id="source-data">__SOURCE_JSON__</script>
   <script>
   (function () {
@@ -1744,7 +1770,10 @@ def render_source_explorer_html(
     escaped_id = html.escape(project.id)
 
     return (
-        _EXPLORER_HTML_TEMPLATE.replace("__TITLE__", escaped_title)
+        _EXPLORER_HTML_TEMPLATE.replace("__GUIDE_CSS__", GUIDE_CSS)
+        .replace("__GUIDE_MARKUP__", GUIDE_MARKUP)
+        .replace("__GUIDE_JS__", GUIDE_JS)
+        .replace("__TITLE__", escaped_title)
         .replace("__PROJECT_ID__", escaped_id)
         .replace("__SOURCE_JSON__", safe_json)
     )

@@ -33,6 +33,10 @@ class RepoPaths:
         return self.root / "site.yaml"
 
     @property
+    def curriculum_file(self) -> Path:
+        return self.root / "curriculum.yaml"
+
+    @property
     def build_dir(self) -> Path:
         return self.root / "build"
 

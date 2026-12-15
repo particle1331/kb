@@ -13,6 +13,7 @@ COLLECTION_STATUSES = frozenset({"draft", "active", "complete"})
 COLLECTION_IMPORTANCE_MIN = 1
 COLLECTION_IMPORTANCE_MAX = 6
 PROJECT_STATUSES = frozenset({"idea", "active", "paused", "archived"})
+PROJECT_MILESTONE_MODES = frozenset({"study", "reconstruct", "extend"})
 ENTITY_KINDS = frozenset({"note", "collection", "project"})
 
 # Prefixes used by Quarto cross-references (not BibTeX citations)
@@ -103,10 +104,19 @@ class CollectionItem:
     kind: str
     target_id: str
     note: str = ""
+    lesson: str | None = None
 
     @property
     def urn(self) -> str:
         return f"{self.kind}:{self.target_id}"
+
+
+@dataclass(frozen=True)
+class Lesson:
+    id: str
+    title: str
+    objective: str
+    minutes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -121,10 +131,39 @@ class Collection:
     importance: int | None = None
     tags: tuple[str, ...] = ()
     raw_metadata: dict[str, Any] = field(default_factory=dict)
+    start: str | None = None
+    lessons: tuple[Lesson, ...] = ()
 
     @property
     def urn(self) -> str:
         return f"collection:{self.id}"
+
+
+@dataclass(frozen=True)
+class CourseEntry:
+    id: str
+    code: str
+    title: str = ""
+    question: str = ""
+
+    @property
+    def is_outline(self) -> bool:
+        return bool(self.title or self.question)
+
+
+@dataclass(frozen=True)
+class School:
+    id: str
+    title: str
+    purpose: str
+    start: str | None = None
+    courses: tuple[CourseEntry, ...] = ()
+
+
+@dataclass(frozen=True)
+class Curriculum:
+    file_path: str
+    schools: tuple[School, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,6 +185,38 @@ class PresentationSpec:
 
 
 @dataclass(frozen=True)
+class ProjectMilestone:
+    id: str
+    title: str
+    mode: str
+    objective: str
+    body: str
+    file_path: str
+    depends_on: tuple[str, ...] = ()
+    lesson: str | None = None
+
+
+@dataclass(frozen=True)
+class ProjectRepository:
+    title: str
+    url: str
+    commit: str
+
+
+@dataclass(frozen=True)
+class ProjectVideo:
+    title: str
+    url: str
+
+
+@dataclass(frozen=True)
+class ProjectRoadmap:
+    milestones: tuple[ProjectMilestone, ...] = ()
+    repositories: tuple[ProjectRepository, ...] = ()
+    videos: tuple[ProjectVideo, ...] = ()
+
+
+@dataclass(frozen=True)
 class Project:
     id: str
     title: str
@@ -158,8 +229,10 @@ class Project:
     references: tuple[str, ...] = ()
     stages: dict[str, StageSpec] = field(default_factory=dict)
     presentation: PresentationSpec | None = None
-    test_cmd: tuple[str, ...] = ("pytest",)
+    test_cmd: tuple[str, ...] | None = ("pytest",)
     raw_metadata: dict[str, Any] = field(default_factory=dict)
+    language: str | None = None
+    roadmap: ProjectRoadmap | None = None
 
     @property
     def urn(self) -> str:

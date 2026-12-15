@@ -78,7 +78,7 @@ def _fetch_tags_map(conn: sqlite3.Connection, urns: Sequence[str]) -> dict[str, 
 
 
 def resolve_urn(conn: sqlite3.Connection, identifier: str) -> str:
-    """Resolve a full URN ('note:svd') or unambiguous bare slug ('svd') to a canonical URN."""
+    """Resolve a full URN or unambiguous bare slug to a canonical URN."""
     ident = identifier.strip()
     if ":" in ident:
         row = conn.execute("SELECT urn FROM entities WHERE urn = ?", (ident,)).fetchone()
@@ -377,7 +377,7 @@ def get_entity(
 
 
 def get_collection(root: Path, collection_id: str) -> dict[str, Any]:
-    """Return a collection and its ordered items with resolved metadata."""
+    """Return ordered items and any course metadata, with items grouped by lesson."""
     with contextlib.closing(_connect(root)) as conn:
         urn = collection_id if collection_id.startswith("collection:") else f"collection:{collection_id}"
         row = conn.execute(
@@ -433,7 +433,7 @@ def get_collection(root: Path, collection_id: str) -> dict[str, Any]:
             else None
         )
 
-        return {
+        collection = {
             "urn": row["urn"],
             "id": row["id"],
             "title": row["title"],
@@ -445,6 +445,26 @@ def get_collection(root: Path, collection_id: str) -> dict[str, Any]:
             "file_path": row["file_path"],
             "items": items,
         }
+        curriculum = raw_meta.get("_curriculum")
+        if isinstance(curriculum, dict):
+            for key in ("code", "school", "start"):
+                if key in curriculum:
+                    collection[key] = curriculum[key]
+
+            if lessons := curriculum.get("lessons"):
+                lesson_items: dict[str, list[dict[str, Any]]] = {
+                    lesson["id"]: [] for lesson in lessons
+                }
+                assignments = curriculum.get("lesson_by_position", {})
+                for item in items:
+                    lesson_id = assignments.get(str(item["position"]))
+                    if lesson_id in lesson_items:
+                        item["lesson"] = lesson_id
+                        lesson_items[lesson_id].append(item)
+                collection["lessons"] = [
+                    {**lesson, "items": lesson_items[lesson["id"]]} for lesson in lessons
+                ]
+        return collection
 
 
 def get_context(

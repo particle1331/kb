@@ -1,0 +1,9 @@
+id: stock-exchange
+title: Stock Exchange
+summary: Reconstruct a price-time order book and measure how bounded ingress changes behavior under synthetic bursts.
+status: active
+language: C++
+tags: [order-books, performance, systems]
+notes: [wall-and-cpu-time]
+presentation: {entry: report.qmd}
+test: false

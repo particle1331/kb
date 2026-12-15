@@ -60,26 +60,34 @@ def render_collection_card_inner_html(
     project_titles: Mapping[str, str],
     *,
     max_steps: int = 4,
+    course_code: str = "",
+    show_importance: bool = True,
 ) -> str:
     """Render a collection summary and its ordered preview for Home and the listing."""
     step_rows: list[str] = []
-    for item in col.items[:max_steps]:
-        if item.kind == "note":
-            item_title = note_titles.get(item.target_id, item.target_id)
-            kind_html = ""
-        elif item.kind == "project":
-            item_title = project_titles.get(item.target_id, item.target_id)
-            kind_html = '<span class="kb-col-step-kind">(project)</span>'
-        else:
-            item_title = item.target_id
-            kind_html = f'<span class="kb-col-step-kind">({html.escape(item.kind)})</span>'
-        step_rows.append(
-            '<li class="kb-col-step">'
-            f'{html.escape(item_title)} {kind_html}'
-            "</li>"
-        )
+    if course_code and col.lessons:
+        count, noun = len(col.lessons), "lesson"
+        step_rows = [
+            f'<li class="kb-col-step">{html.escape(lesson.title)}</li>'
+            for lesson in col.lessons[:max_steps]
+        ]
+    else:
+        count, noun = len(col.items), "item"
+        for item in col.items[:max_steps]:
+            if item.kind == "note":
+                item_title = note_titles.get(item.target_id, item.target_id)
+                kind_html = ""
+            elif item.kind == "project":
+                item_title = project_titles.get(item.target_id, item.target_id)
+                kind_html = '<span class="kb-col-step-kind">(project)</span>'
+            else:
+                item_title = item.target_id
+                kind_html = f'<span class="kb-col-step-kind">({html.escape(item.kind)})</span>'
+            step_rows.append(
+                f'<li class="kb-col-step">{html.escape(item_title)} {kind_html}</li>'
+            )
 
-    more_count = max(0, len(col.items) - max_steps)
+    more_count = max(0, count - max_steps)
     more_html = f'<span class="kb-col-more">+{more_count} more</span>' if more_count else ""
     steps_html = (
         f'<div class="kb-col-preview"><ol class="kb-col-steps" role="list">{"".join(step_rows)}</ol>{more_html}</div>'
@@ -92,16 +100,16 @@ def render_collection_card_inner_html(
         else ""
     )
     tags = "".join(f'<span class="kb-tag">{html.escape(t)}</span>' for t in col.tags)
-    count = len(col.items)
-    items_html = f'<span class="kb-col-item-count">{count} {"item" if count == 1 else "items"}</span>'
+    count_html = f'<span class="kb-col-item-count">{count} {noun}{"s" if count != 1 else ""}</span>'
+    code_html = f'<span class="kb-course-code">{html.escape(course_code)}</span> ' if course_code else ""
     return (
         '<div class="kb-col-top">'
-        f'<span class="kb-row-title listing-title">{html.escape(col.title)}</span>'
-        f"{render_importance_hexes_svg(col.importance)}"
+        f'<span class="kb-row-title listing-title">{code_html}{html.escape(col.title)}</span>'
+        f"{render_importance_hexes_svg(col.importance) if show_importance else ''}"
         "</div>"
         f"{desc_html}"
         f"{steps_html}"
-        f'<div class="kb-tags listing-categories">{items_html}{tags}</div>'
+        f'<div class="kb-tags listing-categories">{count_html}{tags}</div>'
     )
 
 
@@ -112,27 +120,35 @@ def render_collection_card_html(
     *,
     href: str,
     max_steps: int = 4,
+    course_code: str = "",
+    show_importance: bool = True,
 ) -> str:
     """Render a clickable collection row using shared markup."""
     inner = render_collection_card_inner_html(
-        col, note_titles, project_titles, max_steps=max_steps
+        col, note_titles, project_titles, max_steps=max_steps,
+        course_code=course_code, show_importance=show_importance,
     )
     return f'<a class="kb-col-card kb-entry-row" href="{html.escape(href, quote=True)}">{inner}</a>'
 
 
-def _brand_icon_svg(*, empty: str, player: str) -> str:
-    """Match the thin interior seams to the black trim around the perimeter accents."""
+def _brand_icon_svg(*, board: str, player: str) -> str:
+    """Draw orange and blue stones on a gray Hex board."""
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 26" width="34" height="26" fill="none" aria-hidden="true">
-  <g stroke="#000000" stroke-width="0.45" stroke-linejoin="miter">
-    <polygon points="5.6,2 9.4,4.2 9.4,8.6 5.6,10.8 1.8,8.6 1.8,4.2" fill="{empty}"/>
-    <polygon points="13.2,2 17,4.2 17,8.6 13.2,10.8 9.4,8.6 9.4,4.2" fill="#e95420"/>
-    <polygon points="20.8,2 24.6,4.2 24.6,8.6 20.8,10.8 17,8.6 17,4.2" fill="{player}"/>
-    <polygon points="9.4,8.6 13.2,10.8 13.2,15.2 9.4,17.4 5.6,15.2 5.6,10.8" fill="{player}"/>
-    <polygon points="17,8.6 20.8,10.8 20.8,15.2 17,17.4 13.2,15.2 13.2,10.8" fill="#e95420"/>
-    <polygon points="24.6,8.6 28.4,10.8 28.4,15.2 24.6,17.4 20.8,15.2 20.8,10.8" fill="{empty}"/>
-    <polygon points="13.2,15.2 17,17.4 17,21.8 13.2,24 9.4,21.8 9.4,17.4" fill="#e95420"/>
-    <polygon points="20.8,15.2 24.6,17.4 24.6,21.8 20.8,24 17,21.8 17,17.4" fill="{empty}"/>
-    <polygon points="28.4,15.2 32.2,17.4 32.2,21.8 28.4,24 24.6,21.8 24.6,17.4" fill="{empty}"/>
+  <g stroke="#000000" stroke-width="0.45" stroke-linejoin="miter" fill="{board}">
+    <polygon points="5.6,2 9.4,4.2 9.4,8.6 5.6,10.8 1.8,8.6 1.8,4.2"/>
+    <polygon points="13.2,2 17,4.2 17,8.6 13.2,10.8 9.4,8.6 9.4,4.2"/>
+    <polygon points="20.8,2 24.6,4.2 24.6,8.6 20.8,10.8 17,8.6 17,4.2"/>
+    <polygon points="9.4,8.6 13.2,10.8 13.2,15.2 9.4,17.4 5.6,15.2 5.6,10.8"/>
+    <polygon points="17,8.6 20.8,10.8 20.8,15.2 17,17.4 13.2,15.2 13.2,10.8"/>
+    <polygon points="24.6,8.6 28.4,10.8 28.4,15.2 24.6,17.4 20.8,15.2 20.8,10.8"/>
+    <polygon points="13.2,15.2 17,17.4 17,21.8 13.2,24 9.4,21.8 9.4,17.4"/>
+    <polygon points="20.8,15.2 24.6,17.4 24.6,21.8 20.8,24 17,21.8 17,17.4"/>
+    <polygon points="28.4,15.2 32.2,17.4 32.2,21.8 28.4,24 24.6,21.8 24.6,17.4"/>
+    <circle cx="13.2" cy="6.4" r="2.7" fill="#e95420"/>
+    <circle cx="17" cy="13" r="2.7" fill="#e95420"/>
+    <circle cx="20.8" cy="19.6" r="2.7" fill="#e95420"/>
+    <circle cx="20.8" cy="6.4" r="2.7" fill="{player}"/>
+    <circle cx="13.2" cy="19.6" r="2.7" fill="{player}"/>
   </g>
   <path stroke="#000000" stroke-width="1.5" d="
     M 1.8,4.2 L 5.6,2 9.4,4.2 13.2,2 17,4.2 20.8,2 24.6,4.2
@@ -409,8 +425,8 @@ _DARK_COLORS = {
     "code-fg": "#c3cdda",
 }
 
-BRAND_ICON_SVG = _brand_icon_svg(empty="#343b44", player=_DARK_COLORS["link"])
-BRAND_ICON_LIGHT_SVG = _brand_icon_svg(empty="#d8dee4", player=_LIGHT_COLORS["link"])
+BRAND_ICON_SVG = _brand_icon_svg(board="#3b3b3b", player=_DARK_COLORS["link"])
+BRAND_ICON_LIGHT_SVG = _brand_icon_svg(board="#dedede", player=_LIGHT_COLORS["link"])
 
 
 def _theme_scss(colors: Mapping[str, str]) -> str:
@@ -999,8 +1015,28 @@ a:hover .kb-row-title,
   border-radius: var(--kb-radius);
 }
 
-.kb-collection-list > .kb-col-card:hover {
+.kb-collection-list > a.kb-col-card:hover {
   border-color: var(--kb-border-strong);
+}
+
+.kb-course-code {
+  margin-inline-end: 0.25rem;
+  color: var(--kb-muted);
+  font-family: var(--bs-font-monospace);
+  font-size: 0.8em;
+}
+
+.kb-planned-course {
+  overflow-wrap: anywhere;
+}
+
+.kb-planned-title {
+  margin: 0;
+  font-weight: 500;
+}
+
+.kb-planned-course .kb-col-desc {
+  margin-bottom: 0;
 }
 
 .kb-col-card > .kb-tags {
@@ -1076,7 +1112,164 @@ a:hover .kb-row-title,
   }
 }
 
-/* Collection detail retains the ordered study-path table on all screen sizes. */
+/* Course and project plans put the task, resources, and progress in one row. */
+body:is(.kb-course-page, .kb-roadmap-page) main.content {
+  width: 100%;
+  max-width: 82rem;
+  justify-self: center;
+}
+
+body:is(.kb-course-page, .kb-roadmap-page) #title-block-header {
+  margin-bottom: 1rem;
+}
+
+.kb-course-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin-block: 0.75rem 1rem;
+}
+
+.kb-course-table-scroll:focus-visible {
+  outline: 2px solid var(--kb-accent);
+  outline-offset: 2px;
+}
+
+.kb-course-table {
+  width: 100%;
+  min-width: 32rem;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+.kb-course-table:has(th.kb-course-resources),
+.kb-roadmap-table {
+  min-width: 45rem;
+}
+
+.kb-course-table th,
+.kb-course-table td {
+  border-bottom: 1px solid var(--kb-border);
+  padding-inline: 0.75rem;
+}
+
+.kb-course-table th {
+  padding-block: 0.45rem;
+  color: var(--kb-muted);
+  text-align: start;
+  font-size: 0.85rem;
+  font-weight: 550;
+}
+
+.kb-course-table td {
+  padding-block: 0.9rem;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.kb-course-table tr > :not(:first-child) {
+  border-inline-start: 1px solid var(--kb-border);
+}
+
+.kb-course-table th.kb-course-lesson {
+  width: 29%;
+}
+
+.kb-course-table th.kb-course-resources {
+  width: 31%;
+}
+
+.kb-roadmap-table th.kb-roadmap-milestone {
+  width: 23%;
+}
+
+.kb-roadmap-table th.kb-roadmap-resources {
+  width: 22%;
+}
+
+.kb-roadmap-table .kb-roadmap-status {
+  width: 6.75rem;
+  text-align: center;
+}
+
+.kb-roadmap-table td.kb-roadmap-status {
+  color: var(--kb-muted);
+  font-size: 0.85rem;
+}
+
+.kb-course-table .kb-course-done {
+  width: 3.5rem;
+  padding-inline: 0.25rem;
+  text-align: center;
+}
+
+.kb-course-done img,
+.kb-roadmap-status img {
+  display: inline-block;
+  vertical-align: text-bottom;
+}
+
+.kb-course-lesson-title {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 0.6rem;
+  align-items: baseline;
+  margin: 0 0 0.35rem;
+  font-size: 1.1rem;
+  font-weight: 550;
+  line-height: 1.4;
+  scroll-margin-block-start: 6.5rem;
+}
+
+.kb-course-lesson-title a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.kb-course-lesson-title a:hover,
+.kb-course-lesson-title a:focus-visible {
+  text-decoration: underline;
+}
+
+.kb-course-lesson-number,
+.kb-course-lesson-meta,
+.kb-course-credits {
+  color: var(--kb-muted);
+  font-size: 0.8rem;
+}
+
+.kb-course-lesson-number {
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-course-table td > p,
+.kb-course-table td > ul,
+.kb-course-table td li > p,
+.kb-roadmap-handout > p {
+  margin-bottom: 0.45rem;
+}
+
+.kb-course-table td > :last-child,
+.kb-course-table td li > :last-child,
+.kb-roadmap-handout > :last-child {
+  margin-bottom: 0;
+}
+
+.kb-course-table tr:has(.kb-course-lesson-title:target) > td {
+  background-color: var(--kb-surface);
+}
+
+.kb-course-lesson-title:target a {
+  text-decoration: underline;
+}
+
+@media (max-width: 575.98px) {
+  .kb-course-table th,
+  .kb-course-table td {
+    padding-inline: 0.4rem;
+  }
+}
+
+/* Ordinary collection inventories retain their scrollable tables. */
 .kb-kind-pill {
   font-size: 0.75rem;
   color: var(--kb-muted);

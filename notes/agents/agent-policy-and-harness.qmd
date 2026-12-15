@@ -1,0 +1,82 @@
+---
+id: agent-policy-and-harness
+title: "Same agent policy, different observation"
+status: active
+summary: Isolate one tool observation in a bounded dataset-summary task and verify the result independently.
+tags: [agents, evaluation, experimentation]
+created: 2026-12-15
+updated: 2026-12-15
+---
+
+## Predict
+
+The task is to report the number of rows in a provided dataset. The policy
+asks for dataset statistics, then uses the returned `count` as the answer.
+One harness returns a count of the full dataset. The other returns a count
+of a preview and labels it as such. What will the **same policy** do with
+both observations? Which detail should a more careful policy use?
+
+## Model and trace
+
+An agent policy maps history $h_t$ to an action $a_t$. The harness decides
+which actions are permitted, how tools run, what observation $o_{t+1}$ is
+returned, and when execution ends. Here the policy is deterministic, the
+tool is read-only, and the run has at most two decisions. This isolates an
+interface issue without needing a model API.
+
+```python
+rows = ({"group": "a"}, {"group": "b"}, {"group": "a"}, {"group": None})
+
+def policy(observation):
+    if observation is None:
+        return "inspect", None
+    return "answer", observation["count"]
+
+def inspect_dataset(scope):
+    if scope == "full":
+        return {"scope": "full", "count": len(rows)}
+    if scope == "preview":
+        return {"scope": "preview", "count": len(rows[:2])}
+    raise ValueError(f"Unknown scope: {scope}")
+
+def run(scope):
+    observation = None
+    trace = []
+    for _ in range(2):
+        action, value = policy(observation)
+        trace.append((action, value))
+        if action == "answer":
+            return trace, value == len(rows)
+        if action != "inspect":
+            return trace, False
+        observation = inspect_dataset(scope)
+        trace.append(("observation", observation))
+    return trace, False
+
+for scope in ("full", "preview"):
+    print(scope, run(scope))
+```
+
+The verifier checks against the supplied rows, not against what the tool or
+policy claimed. Explain the preview failure in terms of the meaning of
+`count`, not model capability. Is the issue missing information or a policy
+incorrectly interpreting partial information? Can both be true?
+
+**Short stopping point:** Name exactly one interface change and predict which
+trace event changes. Returning an exact count and rejecting an incomplete
+answer solve different problems.
+
+## Transfer
+
+Change the task to counting rows per group. Before adding a tool, define a
+verifier and specify the treatment of missing groups. Invent a small dataset
+on which a plausible shortcut would pass, then one on which it would fail.
+
+**Next:** Add an explicit action schema that rejects unsupported operations.
+Once there are multiple datasets, keep a held-out subset for comparing a
+specialized harness or a procedure learned from failure traces. Don't optimize
+the harness on the same tasks you use to measure its improvement.
+
+**Reading:** *ReAct: Synergizing Reasoning and Acting in Language Models*,
+§2, for an example of a policy operating on interleaved actions and
+observations [@yao2023react].

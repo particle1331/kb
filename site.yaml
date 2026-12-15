@@ -2,10 +2,6 @@ title: atlas
 
 home:
   title: atlas knowledge base
-  projects:
-    - svd-exploration
-    - tridiagonal-qr-bench
-    - wilkinson-shift-study
   collections:
-    - linear-algebra-foundations
-    - numerical-linear-algebra
+    - neural-computation
+    - performance-engineering

@@ -1,0 +1,35 @@
+id: deep-rl
+title: Deep RL
+description: Use an exact gridworld reference to diagnose neural policy learning before investigating continuous control.
+overview: |
+  Start on paper with CoinLoop. Train on the tiny grid only if you want to
+  extend the comparison; the later Humanoid investigations are separate.
+status: active
+tags: [game-ai, reinforcement-learning, deep-learning]
+start: coinloop-policy-gradients
+lessons:
+  - id: coinloop-policy-gradients
+    title: How does a stochastic policy learn from one trajectory?
+    objective: Trace a sampled CoinLoop action from its probability to its return-to-go and subtract a state-value baseline to find the sign of its REINFORCE update.
+    minutes: 20
+  - id: coinloop-exact-comparison
+    title: "A7 P4 · Did the learned policies find what the exact solver found?"
+    objective: Compare proxy-trained and true-trained policies under both rewards on matched evaluation episodes. Compare against the [[collection:tabular-rl|exact proxy policy]] at the same discount and horizon, noting whether the learned policy can see time.
+  - id: neural-value-estimates
+    title: What changes when a neural network replaces a value table?
+    objective: Compare the effect of one TD update on an unvisited state with independent table entries versus a shared network. In CoinLoop, distinguish the value baseline from the separate network that chooses actions.
+  - id: humanoid-optimization
+    title: "A7 P1 · Which optimization intuitions transfer to Humanoid?"
+    objective: Pick one change in `p1_pretraining_intuitions.py` and compare fresh rollout return against environment steps rather than surrogate loss or optimizer steps.
+  - id: humanoid-off-policy
+    title: "A7 P2 · How far can PPO reuse a rollout?"
+    objective: Compute the current-to-behavior action likelihood ratio, then use `p2_off_policy.py` to compare reuse or policy lag under a fixed environment budget, logging ratio tails, update KL and evaluation return.
+  - id: humanoid-exploration
+    title: "A7 P3 · Does a more exploratory policy discover reward sooner?"
+    objective: Choose one entropy intervention in `p3_exploration.py` and compare time to discover reward and later evaluation return across seeds; track training entropy separately.
+items:
+  - ref: note:coinloop-rl-bridge
+    lesson: coinloop-policy-gradients
+  - ref: note:alchemy-a7-policy-gradients
+    lesson: coinloop-policy-gradients
+    note: Official PDF and starter code for P1–P4.

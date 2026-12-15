@@ -12,12 +12,12 @@ and instructions. Every custom agent must specify its reasoning level as
 
 | Agents | Model and reasoning |
 | --- | --- |
-| Orchestrator | `openai/gpt-6.1-sol#high` |
+| Orchestrator | `openai/gpt-6.2-sol#high` |
 | Fixer, designer, observer | `openai/gpt-6.2-sol#high` |
-| Oracle | `openai/gpt-6.2-astra#xhigh` |
+| Oracle | `openai/gpt-6.3-astra#xhigh` |
 | Librarian | `openai/gpt-6-luna#medium` |
 | Explore | `openai/gpt-6-luna-fast#low` |
-| Atlas dump developer | `openai/gpt-6-luna#medium` |
+| Atlas dump developer | `openai/gpt-6.2-sol#high` |
 
 From the repository root, inspect the configuration OpenCode actually loads:
 

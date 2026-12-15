@@ -5,6 +5,7 @@ import pytest
 
 from kb.cli import main
 from kb.indexer import build_index
+from kb.mcp_server import handle_request
 from kb.query import (
     AmbiguousEntityError,
     EntityNotFoundError,
@@ -258,6 +259,128 @@ def test_ambiguous_slug_raises_clear_error(tmp_path: Path) -> None:
         get_entity(root, "does-not-exist")
 
 
+@pytest.fixture
+def course_repo(tmp_path: Path) -> Path:
+    root = _build_fixture_repo(tmp_path)
+    legacy_stats = build_index(root)
+    _write(
+        root / "curriculum.yaml",
+        "schools:\n"
+        "  - id: mathematics\n"
+        "    title: Mathematics\n"
+        "    purpose: Connect algebra and computation.\n"
+        "    start: la-course\n"
+        "    courses:\n"
+        "      - id: la-outline\n"
+        "        code: LA101\n"
+        "        title: Future Investigations\n"
+        "        question: How can we use tensor networks?\n"
+        "      - id: la-course\n"
+        "        code: LA102\n",
+    )
+    _write(
+        root / "collections/la-course.yaml",
+        "id: la-course\n"
+        "title: Linear Algebra Foundations\n"
+        "description: Core spectral methods for scientific computing.\n"
+        "overview: An ordered study path.\n"
+        "importance: 4\n"
+        "tags: [mathematics, linear-algebra]\n"
+        "start: spectrum\n"
+        "lessons:\n"
+        "  - id: certificates\n"
+        "    title: Why are spectral gaps useful?\n"
+        "    objective: Explain a posteriori bounds.\n"
+        "  - id: spectrum\n"
+        "    title: When can a matrix be diagonalized?\n"
+        "    objective: Predict perturbation sensitivity.\n"
+        "    minutes: 20\n"
+        "items:\n"
+        "  - ref: note:eigenvalues\n"
+        "    note: Start here.\n"
+        "    lesson: spectrum\n"
+        "  - note:svd\n"
+        "  - ref: project:svd-lab\n"
+        "    lesson: spectrum\n",
+    )
+    _write(root / "learning/profile.md", "Private profile: unicorn preferences.\n")
+    _write(root / "learning/sessions/secret.md", "Private session: pterodactyl feedback.\n")
+    stats = build_index(root)
+    assert (stats.collections, stats.edges) == (legacy_stats.collections, legacy_stats.edges)
+    return root
+
+
+def test_course_index_search_and_membership(course_repo: Path) -> None:
+    urn = "collection:la-course"
+    for text in ("LA102", "Why are spectral gaps useful?", "perturbation sensitivity"):
+        assert [result["urn"] for result in search(course_repo, text)] == [urn]
+    for text in ("LA101", "tensor networks", "unicorn", "pterodactyl"):
+        assert search(course_repo, text) == []
+    with pytest.raises(EntityNotFoundError):
+        get_collection(course_repo, "la-outline")
+
+    course = get_entity(course_repo, urn, include_body=True)
+    assert course["body"] == "Core spectral methods for scientific computing.\n\nAn ordered study path."
+    assert [edge["urn"] for edge in course["outgoing"]] == ["note:eigenvalues", "note:svd", "project:svd-lab"]
+    assert get_entity(course_repo, "note:eigenvalues")["collections"] == [
+        {"urn": urn, "title": "Linear Algebra Foundations", "position": 1, "note": "Start here."},
+    ]
+
+
+def test_collection_lessons_in_cli_and_mcp(
+    course_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["--root", str(course_repo), "collection", "la-course"]
+    assert main([*args, "--json"]) == 0
+    collection = json.loads(capsys.readouterr().out)
+    assert collection["urn"] == "collection:la-course"
+    assert collection["importance"] == 4
+    assert collection["overview"] == "An ordered study path."
+    assert collection["code"] == "LA102"
+    assert collection["school"] == {
+        "id": "mathematics",
+        "title": "Mathematics",
+        "purpose": "Connect algebra and computation.",
+        "start": "la-course",
+    }
+    assert collection["start"] == "spectrum"
+    first, second = collection["lessons"]
+    assert first == {
+        "id": "certificates",
+        "title": "Why are spectral gaps useful?",
+        "objective": "Explain a posteriori bounds.",
+        "minutes": None,
+        "items": [],
+    }
+    assert (second["id"], second["minutes"]) == ("spectrum", 20)
+    items = collection["items"]
+    assert [item["urn"] for item in items] == ["note:eigenvalues", "note:svd", "project:svd-lab"]
+    assert [item.get("lesson") for item in items] == ["spectrum", None, "spectrum"]
+    assert second["items"] == [items[0], items[2]]
+
+    response = handle_request(
+        course_repo,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "get_collection", "arguments": {"collection_id": collection["urn"]}},
+        },
+    )
+    assert response is not None
+    assert response["result"]["isError"] is False
+    assert json.loads(response["result"]["content"][0]["text"]) == collection
+
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert "course: LA102 | Mathematics" in text
+    assert text.index("1. Why are spectral gaps useful?") < text.index(
+        "2. When can a matrix be diagonalized? (20 min) [suggested start]"
+    )
+    assert "Predict perturbation sensitivity." in text
+    assert "further material:\n    2. note:svd - Singular Value Decomposition" in text
+
+
 def test_cli_index_search_info_collection_context_path_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -292,7 +415,13 @@ def test_cli_index_search_info_collection_context_path_json(
     assert json.loads(capsys.readouterr().out)["urn"] == "note:svd"
 
     assert main(["--root", str(root), "collection", "la-course", "--json"]) == 0
-    assert len(json.loads(capsys.readouterr().out)["items"]) == 3
+    collection = json.loads(capsys.readouterr().out)
+    assert len(collection["items"]) == 3
+    assert {"code", "school", "start", "lessons"}.isdisjoint(collection)
+    assert main(["--root", str(root), "collection", "la-course"]) == 0
+    assert "  items:\n    1. note:eigenvalues - Eigenvalues and Eigenvectors\n       Start here." in (
+        capsys.readouterr().out
+    )
 
     assert main(["--root", str(root), "context", "svd", "--depth", "1", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["entity"]["urn"] == "note:svd"

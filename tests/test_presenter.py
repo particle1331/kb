@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from kb.cli import main
+from kb.learning import record_session
 from kb.loader import load_repository
 from kb.paths import RepoPaths
 from kb.presenter import (
@@ -142,6 +143,67 @@ def _make_showcase_repo(tmp_path: Path) -> Path:
     )
     _write(tmp_path / "projects/beta-lab/report.qmd", "# Beta Lab\n")
     return tmp_path
+
+
+def _make_curriculum_repo(tmp_path: Path) -> Path:
+    root = _make_showcase_repo(tmp_path)
+    _write(
+        root / "curriculum.yaml",
+        "schools:\n"
+        "  - id: machine-intelligence\n"
+        "    title: Machine Intelligence\n"
+        "    purpose: Understand & adapt models.\n"
+        "    start: transformer-architecture\n"
+        "    courses:\n"
+        "      - id: neural-computation\n"
+        "        code: ML101\n"
+        "        title: Neural Computation\n"
+        "        question: How do gradients flow through a computation graph?\n"
+        "      - id: transformer-architecture\n"
+        "        code: ML102\n"
+        "      - id: inference\n"
+        "        code: ML103\n"
+        "  - id: systems\n"
+        "    title: Computer Systems\n"
+        "    purpose: Measure performance.\n"
+        "    courses: []\n",
+    )
+    _write(
+        root / "collections/transformer-architecture.yaml",
+        "id: transformer-architecture\n"
+        "title: Transformer Architecture\n"
+        "description: Trace a token from embedding to prediction.\n"
+        "importance: 4\n"
+        "start: scaling\n"
+        "lessons:\n"
+        "  - id: scaling\n"
+        "    title: Why divide by √d?\n"
+        "    objective: Predict the variance of attention logits.\n"
+        "    minutes: 20\n"
+        "  - id: causality\n"
+        "    title: Which tokens can see each other?\n"
+        "    objective: Construct a causal mask.\n"
+        "items:\n"
+        "  - ref: note:svd\n"
+        "    lesson: scaling\n"
+        "  - ref: note:eigenvalues\n"
+        "  - ref: project:alpha-lab\n"
+        "    lesson: scaling\n",
+    )
+    _write(
+        root / "collections/inference.yaml",
+        "id: inference\ntitle: Inference\ndescription: Serve a small model.\n"
+        "items:\n  - ref: note:eigenvalues\n",
+    )
+    _write(
+        root / "collections/reading.yaml",
+        "id: reading\ntitle: Optional Reading\ndescription: Follow up on matrix methods.\n"
+        "importance: 2\nitems:\n  - ref: note:eigenvalues\n",
+    )
+    _write(root / "site.yaml", "home:\n  collections: [transformer-architecture, reading]\n")
+    _write(root / "learning/profile.md", "# Private profile marker\n")
+    _write(root / "learning/sessions/scratch.md", "# Private session marker\n")
+    return root
 
 
 def test_wikilink_resolution_preserves_code_and_math(tmp_path: Path) -> None:
@@ -345,7 +407,7 @@ def test_collection_page_renders_overview_and_markdown_table(tmp_path: Path) -> 
     assert "[SVD](../../notes/svd/index.html)" in staged_qmd
     assert "[Alpha Lab](../../projects/alpha-lab/index.html)" in staged_qmd
     assert "## Content" in staged_qmd
-    assert "| # | Title | Summary | Last Modified |" in staged_qmd
+    assert "| # | Title | Summary | Updated |" in staged_qmd
     # Note row falls back to note summary and has no project box
     assert (
         "| 1 | [Singular Value Decomposition](../../notes/svd/index.html) "
@@ -361,6 +423,131 @@ def test_collection_page_renders_overview_and_markdown_table(tmp_path: Path) -> 
     assert "open &rarr;" not in staged_template
 
 
+def test_curriculum_stages_school_catalog_and_course_material(tmp_path: Path) -> None:
+    root = _make_curriculum_repo(tmp_path)
+    repo = load_repository(root)
+    stage_dir = root / "build/quarto-stage"
+    _write_site_scaffold(stage_dir, RepoPaths(root), repo)
+    _stage_notes_and_collections(root, stage_dir, repo, has_bib=True)
+
+    cfg = yaml.safe_load((stage_dir / "_quarto.yml").read_text(encoding="utf-8"))
+    assert {"href": "curriculum/index.qmd", "text": "curriculum"} in cfg["website"]["navbar"]["left"]
+    collections_dir = stage_dir / "collections"
+    listing = (stage_dir / "curriculum/index.qmd").read_text(encoding="utf-8")
+    assert "by school" in listing
+    assert "## Machine Intelligence {#school-machine-intelligence}" in listing
+    assert "Understand &amp; adapt models." in listing
+    assert listing.count('href="../collections/transformer-architecture/index.html"') == 1
+    assert listing.index(">ML101<") < listing.index(">ML102<") < listing.index(">ML103<")
+    assert 'class="kb-col-card kb-entry-row kb-planned-course"' in listing
+    assert "[Board →](board.html)" in listing
+    assert "How do gradients flow through a computation graph?" in listing
+    assert "neural-computation/index" not in listing
+    assert not (collections_dir / "neural-computation").exists()
+    assert "## Computer Systems {#school-systems}" in listing and "No courses yet." in listing
+    assert "## Other reading paths" in listing and "../collections/reading/index.html" in listing
+    assert 'class="kb-importance"' not in listing
+
+    course = (collections_dir / "transformer-architecture/index.qmd").read_text(encoding="utf-8")
+    scaling, causality = course.split('id="lesson-causality"', 1)
+    empty_lesson, further = causality.split("## Further material", 1)
+    assert "[← Curriculum](../../curriculum/index.html)" in course
+    assert "page-layout: full" in course
+    assert course.count("Why divide by √d?") == 1
+    assert 'class="kb-course-table"' in course
+    assert 'id="lesson-scaling"' in scaling and "Suggested start · 20 min" in scaling
+    assert "try its task on your own or with your tutor" not in course
+    assert scaling.index('class="kb-course-task"') < scaling.index("Predict the variance of attention logits.")
+    assert 'scope="col">Resources</th>' in scaling
+    assert scaling.index("- [Singular Value Decomposition]") < scaling.index("- [Alpha Lab]")
+    assert "Construct a causal mask." in empty_lesson
+    assert "**Materials**" not in empty_lesson
+    assert "| 2 | [Eigenvalues]" in further
+    assert "[Eigenvalues]" not in scaling
+
+    partial = (collections_dir / "inference/index.qmd").read_text(encoding="utf-8")
+    assert "_No lessons yet._" in partial
+    assert "## Further material" in partial and "[Eigenvalues]" in partial
+    other = (collections_dir / "reading/index.qmd").read_text(encoding="utf-8")
+    assert "## Content" in other and "[Eigenvalues]" in other
+    note = (stage_dir / "notes/svd/index.qmd").read_text(encoding="utf-8")
+    assert "[Transformer Architecture](../../collections/transformer-architecture/index.html)" in note
+    assert "[Alpha Lab](../../projects/alpha-lab/index.html)" in note
+
+
+def test_curriculum_home_search_uses_public_authored_course_metadata(tmp_path: Path) -> None:
+    root = _make_curriculum_repo(tmp_path)
+    home = build_home_qmd(load_repository(root), {})
+    assert 'href="curriculum/index.html">View curriculum' in home
+    assert 'class="kb-course-code">ML102</span>' in home
+    assert 'class="kb-importance"' not in home
+    match = re.search(r'<script type="application/json" id="kb-search-index">(.*?)</script>', home, re.S)
+    assert match is not None
+    by_id = {entry["id"]: entry for entry in json.loads(match[1])}
+    course = by_id["transformer-architecture"]
+    assert course["kind"] == "collection"
+    assert course["code"] == "ML102"
+    assert course["href"] == "collections/transformer-architecture/index.html"
+    assert "Why divide by √d?" in course["text"]
+    assert "Predict the variance of attention logits." in course["text"]
+    assert by_id["reading"]["kind"] == "collection"
+    assert by_id["svd"]["kind"] == "note"
+    assert by_id["alpha-lab"]["kind"] == "project"
+    assert "neural-computation" not in by_id
+    assert "Private profile marker" not in home
+    assert "Private session marker" not in home
+
+
+@pytest.mark.skipif(not HAS_QUARTO, reason="Quarto CLI not installed")
+def test_quarto_curriculum_routes_and_lesson_links(tmp_path: Path) -> None:
+    root = _make_curriculum_repo(tmp_path)
+    record_session(
+        load_repository(root), "transformer-architecture/scaling",
+        phase="done", outcome="A private completion note.", next_action="Review attention masks.",
+    )
+    showcase = render_project_showcase(root, "alpha-lab", auto_run=True, quiet=True)
+    project = (root / showcase.output_html).read_text(encoding="utf-8")
+    assert '<span class="menu-text">curriculum</span>' in project
+    assert 'href="../../curriculum/index.html"' in project
+    assert "../../notes/svd/index.html" in project
+    assert (root / "build/site/projects/alpha-lab/source.html").is_file()
+
+    render_all_showcases(root, quiet=True)
+    site_dir = root / "build/site"
+    listing = (site_dir / "curriculum/index.html").read_text(encoding="utf-8")
+    assert 'href="../collections/transformer-architecture/index.html"' in listing
+    assert "neural-computation/index.html" not in listing
+    assert 'class="kb-collection-list"' in listing and "<table" not in listing
+    assert 'id="school-machine-intelligence"' in listing
+    board = (site_dir / "curriculum/board.html").read_text(encoding="utf-8")
+    assert 'href="../collections/transformer-architecture/index.html#lesson-scaling"' in board
+    assert ">← Curriculum</a>" in board
+    for page in ("index.html", "board.html"):
+        legacy = (site_dir / "collections" / page).read_text(encoding="utf-8")
+        assert f'../curriculum/{page}' in legacy
+    course = (site_dir / "collections/transformer-architecture/index.html").read_text(encoding="utf-8")
+    assert 'id="lesson-scaling"' in course
+    assert 'href="#lesson-scaling"' in course
+    lesson_table = course.split('aria-labelledby="lessons">', 1)[1].split("</table>", 1)[0]
+    assert lesson_table.count("Why divide by √d?") == 1
+    assert all(f'scope="col">{label}</th>' in lesson_table for label in ("Lesson", "Task", "Resources", "Done"))
+    assert 'scope="col">Done</th>' in course
+    assert 'href="../../curriculum/board.html' not in course
+    assert 'href="../../curriculum/index.html">← Curriculum</a>' in course
+    assert "1 of 2" in course
+    done, unfinished = course.split('id="lesson-causality"', 1)
+    assert 'src="../../assets/eo-circle-green-checkmark.svg"' in done and 'alt="Done"' in done
+    assert "eo-circle-green-checkmark.svg" not in unfinished and "Not done" in unfinished
+    assert (site_dir / "assets/eo-circle-green-checkmark.svg").is_file()
+    assert "Checkmark by Emoji One" in course
+    assert "A private completion note." not in course
+    assert "Unassessed" not in course
+    assert 'href="../../notes/svd/index.html"' in course
+    assert 'href="../../projects/alpha-lab/index.html"' in course
+    assert "Further material" in course
+    assert (site_dir / "collections/reading/index.html").is_file()
+
+
 def test_site_scaffold_configures_light_default_and_dark_option(tmp_path: Path) -> None:
     root = _make_showcase_repo(tmp_path)
     repo = load_repository(root)
@@ -369,18 +556,30 @@ def test_site_scaffold_configures_light_default_and_dark_option(tmp_path: Path) 
 
     assert (stage_dir / "lofi-dark.scss").is_file()
     assert (stage_dir / "lofi-light.scss").is_file()
-    for filename, title_blue in (("brand.svg", "#8bb9ec"), ("brand-light.svg", "#245fa8")):
+    for filename, board_gray, player_blue in (
+        ("brand.svg", "#3b3b3b", "#8bb9ec"),
+        ("brand-light.svg", "#dedede", "#245fa8"),
+    ):
         logo = (stage_dir / "assets" / filename).read_text(encoding="utf-8")
-        assert logo.count("<polygon ") == 9
-        assert logo.count("<polyline ") == 4
-        assert 'fill="#e95420"' in logo
-        assert logo.count(f'fill="{title_blue}"') == 2
-        assert re.search(rf'<polygon points="20\.8,2 [^"]+" fill="{title_blue}"/>', logo)
+        assert len(re.findall(r'<polygon points="[^"]+"/>', logo)) == 9
+        assert re.findall(r'<circle cx="([^"]+)" cy="([^"]+)" r="[^"]+" fill="([^"]+)"/>', logo) == [
+            ("13.2", "6.4", "#e95420"),
+            ("17", "13", "#e95420"),
+            ("20.8", "19.6", "#e95420"),
+            ("20.8", "6.4", player_blue),
+            ("13.2", "19.6", player_blue),
+        ]
+        assert f'fill="{board_gray}"' in logo
+        assert logo.count('fill="#e95420"') == 3
+        assert logo.count(f'fill="{player_blue}"') == 2
+        assert re.findall(r'<polyline points="(\S+ \S+) [^"]+" stroke="([^"]+)"/>', logo) == [
+            ("1.8,4.2 5.6,2", "#e95420"),
+            ("9.4,21.8 13.2,24", "#e95420"),
+            ("1.8,4.2 1.8,8.6", player_blue),
+            ("24.6,4.2 24.6,8.6", player_blue),
+        ]
         assert '<g stroke="#000000" stroke-width="0.45"' in logo
         assert '<path stroke="#000000" stroke-width="1.5"' in logo
-        assert '<g stroke-width="0.65"' in logo
-        assert logo.count('stroke="#e95420"') == 2
-        assert logo.count(f'stroke="{title_blue}"') == 2
     favicon = (stage_dir / "assets/favicon.svg").read_text(encoding="utf-8")
     assert favicon.count("<polygon ") == 2
     assert 'fill="#e95420"' in favicon
@@ -399,7 +598,9 @@ def test_site_scaffold_configures_light_default_and_dark_option(tmp_path: Path) 
         "light": "assets/brand-light.svg",
         "dark": "assets/brand.svg",
     }
-    assert cfg["format"]["html"]["include-after-body"] == [{"file": "assets/theme-sync.html"}]
+    assert cfg["format"]["html"]["include-after-body"] == [
+        {"file": "assets/theme-sync.html"}, {"file": "assets/guide.html"},
+    ]
 
     theme_sync = (stage_dir / "assets/theme-sync.html").read_text(encoding="utf-8")
     dark_scss = (stage_dir / "lofi-dark.scss").read_text(encoding="utf-8")

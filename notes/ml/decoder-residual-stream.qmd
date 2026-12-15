@@ -1,0 +1,43 @@
+---
+id: decoder-residual-stream
+title: "The decoder residual stream: from pre-norm to a stability test"
+status: active
+summary: Trace the identity path and design a probe that separates trainability from signal propagation at initialization.
+tags: [transformers, deep-learning, experiment-design]
+created: 2026-12-15
+---
+
+The course decoder has two residual additions per block:
+
+$$
+u=x+\operatorname{Attn}(\operatorname{RMSNorm}(x)),\qquad
+x'=u+\operatorname{MLP}(\operatorname{RMSNorm}(u)).
+$$
+
+Each sum preserves the shape $[B,T,D]$. Attention can mix earlier positions;
+the MLP acts separately on each position. Pre-norm normalizes what enters the
+branch, not the state that skips it. Trace both routes in the model before
+reading about variants in [[alchemy-a4-architecture-stability|Assignment 4]].
+Review [[attention-scaling|attention scaling]] if the attention branch is
+still a black box.
+
+## 15-minute prediction
+
+For one sublayer, write its input–output Jacobian in terms of the branch
+Jacobian $J_F$, with normalization included in $F$. Write it again after
+removing the skip. If every branch had singular values below one, what would
+you expect of a long product *without* the skips? Why does that argument not
+prove the corresponding product *with* skips is well-conditioned?
+
+## Bridge into A4
+
+For a small fixed batch, compare the same initialization with and without
+the skip, before the optimizer has updated either model. Log activation RMS
+and RMS of the gradient of the same scalar loss at matching layers. Keep the
+probe input, parameter values, and loss reduction fixed. Then inspect the
+released LR grid: a bad training curve might come from a poor LR even if an
+initial signal profile looks healthy. Neither measurement replaces the other.
+
+**Ready to move on:** Name a plausible initialization profile for which the
+model trains poorly at one LR but trains at another. Predict a second profile
+that would make you prioritize inspecting the architecture over retuning.

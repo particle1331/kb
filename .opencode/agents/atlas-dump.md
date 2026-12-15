@@ -1,7 +1,7 @@
 ---
 description: Develops a rough Atlas dump into a read-only note proposal for review.
 mode: primary
-model: openai/gpt-6-luna#medium
+model: openai/gpt-6.2-sol#high
 permissions:
   - action: "*"
     resource: "*"

@@ -140,6 +140,7 @@ def _insert_entity(
     metadata: dict[str, Any],
     tags: tuple[str, ...],
     updated_at: str | None,
+    fts_extra_body: str = "",
 ) -> None:
     meta_json = _json_dumps(metadata)
     content_hash = _sha256_text(f"{urn}\n{topic}\n{meta_json}\n{body}")
@@ -180,7 +181,7 @@ def _insert_entity(
     )
     conn.execute(
         "INSERT INTO entities_fts (urn, title, summary, tags, body) VALUES (?, ?, ?, ?, ?)",
-        (urn, title, summary, fts_tags, body),
+        (urn, title, summary, fts_tags, "\n\n".join(p for p in (body, fts_extra_body) if p)),
     )
 
 
@@ -307,8 +308,47 @@ def build_index(root: Path, repo: RepositoryData | None = None) -> IndexStats:
                     _insert_edge(conn, note.urn, f"ref:{citekey}", "cites")
 
             # 2. Collections
+            course_metadata: dict[str, dict[str, Any]] = {}
+            if data.curriculum is not None:
+                for school in data.curriculum.schools:
+                    school_metadata = {
+                        "id": school.id,
+                        "title": school.title,
+                        "purpose": school.purpose,
+                        "start": school.start,
+                    }
+                    for course in school.courses:
+                        if not course.is_outline:
+                            course_metadata[course.id] = {"code": course.code, "school": school_metadata}
+
             for col in data.collections:
                 col_body = "\n\n".join(p for p in (col.description, col.overview) if p)
+                curriculum_meta = dict(course_metadata.get(col.id, {}))
+                if col.start is not None:
+                    curriculum_meta["start"] = col.start
+                if col.lessons:
+                    curriculum_meta["lessons"] = [
+                        {
+                            "id": lesson.id,
+                            "title": lesson.title,
+                            "objective": lesson.objective,
+                            "minutes": lesson.minutes,
+                        }
+                        for lesson in col.lessons
+                    ]
+                    # The contains edge still owns membership; only record the lesson for its position.
+                    curriculum_meta["lesson_by_position"] = {
+                        str(pos): item.lesson
+                        for pos, item in enumerate(col.items, start=1)
+                        if item.lesson is not None
+                    }
+                fts_extra_body = "\n".join(
+                    [curriculum_meta.get("code", "")]
+                    + [f"{lesson.title}\n{lesson.objective}" for lesson in col.lessons]
+                ).strip()
+                metadata = col.raw_metadata
+                if curriculum_meta:
+                    metadata = metadata | {"_curriculum": curriculum_meta}
                 _insert_entity(
                     conn,
                     urn=col.urn,
@@ -320,9 +360,10 @@ def build_index(root: Path, repo: RepositoryData | None = None) -> IndexStats:
                     summary=col.description,
                     file_path=col.file_path,
                     body=col_body,
-                    metadata=col.raw_metadata,
+                    metadata=metadata,
                     tags=col.tags,
                     updated_at=None,
+                    fts_extra_body=fts_extra_body,
                 )
                 for pos, item in enumerate(col.items, start=1):
                     _insert_edge(
@@ -350,6 +391,15 @@ def build_index(root: Path, repo: RepositoryData | None = None) -> IndexStats:
                         except OSError:
                             report_body = ""
 
+                project_body = report_body
+                if proj.roadmap is not None:
+                    project_body = "\n\n".join([
+                        report_body or proj.summary, *(
+                            f"{item.title}\n{item.objective}\n\n{item.body}"
+                            for item in proj.roadmap.milestones
+                        ),
+                    ])
+
                 _insert_entity(
                     conn,
                     urn=proj.urn,
@@ -360,16 +410,16 @@ def build_index(root: Path, repo: RepositoryData | None = None) -> IndexStats:
                     status=proj.status,
                     summary=proj.summary,
                     file_path=proj.file_path,
-                    body=report_body or proj.summary,
+                    body=project_body or proj.summary,
                     metadata=proj.raw_metadata,
                     tags=proj.tags,
                     updated_at=None,
                 )
                 for note_id in proj.notes:
                     _insert_edge(conn, proj.urn, f"note:{note_id}", "documents")
-                for citekey in dict.fromkeys((*proj.references, *extract_citations(report_body))):
+                for citekey in dict.fromkeys((*proj.references, *extract_citations(project_body))):
                     _insert_edge(conn, proj.urn, f"ref:{citekey}", "cites")
-                for link in extract_wikilinks(report_body):
+                for link in extract_wikilinks(project_body):
                     _insert_edge(conn, proj.urn, link.urn, "links_to")
                 run_count += _ingest_project_runs(conn, proj, paths)
 

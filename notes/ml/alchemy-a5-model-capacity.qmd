@@ -1,0 +1,52 @@
+---
+id: alchemy-a5-model-capacity
+title: "Alchemy A5: Extending model capacity"
+status: active
+summary: Compare model shapes without confusing parameter count, executed compute, and tuning effort.
+tags: [deep-learning, transformers, experiment-design]
+created: 2026-12-15
+---
+
+**Stanford CS 312 materials:** [Assignment PDF](https://deep-learning-alchemy.github.io/assets/assignments/a5_capacity.pdf) · [Starter code (`a5_release`)](https://github.com/deep-learning-alchemy/assignments/tree/a5_release)
+
+## P1 · Depth and width
+
+Use the depth/width starter to identify the deep/narrow and shallow/wide
+parameter-matched baselines. Before opening their loss curves, decide which
+should win on the same number of training tokens and whether you expect the
+same ranking at matched training FLOPs. Name one reason the budgets differ
+even if parameter counts are similar. This is a 20-minute task.
+
+Start with the released depth/width runs. Look at common-LR comparisons
+as well as the best available rates. Mark missing LR cells and single-seed
+comparisons; do not give a shape credit for a larger tuning budget.
+
+## P2 · The readout bottleneck
+
+Recall the final decoder map from width $D$ to vocabulary size $V$. Calculate
+the rank bound of a factorized head with inner dimension $r$ before using
+`p2_readout.py`. Compare the same hidden states under two readouts. When you
+analyze the head's output, distinguish the algebraic logit rank bound from
+the observed change in held-out loss.
+
+## P3 · Routing through experts
+
+Use `p3_moe.py` to compare one routing rule against the same expert
+architecture with a different rule. Report stored parameters and active
+compute separately. Predict token counts across experts, then pair the
+load measurement with validation loss; balanced load alone need not mean
+good routing. Reuse the P1 budgeting discipline rather than treating a
+wider expert bank as a free intervention.
+
+## P4 · Looping and parameter sharing
+
+Use `p4_looping.py`. Separate how many unique blocks are stored from how
+many block applications are executed. For a tie/untie comparison, match the
+number of applications; account for optimizer reset in a mid-run switch.
+The depth and signal probes from
+[[alchemy-a4-architecture-stability|A4]] help interpret whether later passes
+carry useful signal.
+
+**Transfer:** For a looping model, predict the loss effect of another pass at
+inference without adding parameters. What measurement would distinguish extra
+compute from a change in what the model can represent?

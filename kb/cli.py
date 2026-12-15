@@ -6,11 +6,12 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from kb import __version__
 from kb.dump import DumpError, capture_dump, develop_dump, list_dumps, open_in_vscode, select_dump
 from kb.indexer import build_index
+from kb.learning import load_sessions, project_learning, project_progress, record_session
 from kb.loader import load_repository
 from kb.mcp_server import serve_stdio
 from kb.paths import RepoPaths, find_repo_root
@@ -36,7 +37,7 @@ from kb.runner import (
     run_project_tests,
 )
 from kb.scaffold import ScaffoldError, create_collection, create_note, create_project
-from kb.validator import validate_repository
+from kb.validator import validate_learning_paths, validate_repository
 
 
 def _cmd_check(root: Path, *, strict: bool, as_json: bool) -> int:
@@ -156,6 +157,8 @@ def _cmd_new(root: Path, args: argparse.Namespace) -> int:
                 args.id,
                 title=args.title,
                 summary=args.summary,
+                roadmap=args.roadmap,
+                language=args.language,
             )
         else:
             raise ScaffoldError(f"Unsupported entity type '{args.entity}'.")
@@ -332,19 +335,37 @@ def _cmd_collection(root: Path, args: argparse.Namespace) -> int:
         return 0
 
     print(f"{collection_data['urn']} - {collection_data['title']} [{collection_data['status']}]")
+    if collection_data.get("school"):
+        print(f"  course: {collection_data['code']} | {collection_data['school']['title']}")
     if collection_data.get("importance") is not None:
         print(f"  importance: {collection_data['importance']}/6")
     if collection_data["description"]:
         print(f"  {collection_data['description']}")
     if collection_data["tags"]:
         print(f"  tags: {', '.join(collection_data['tags'])}")
-    print("  items:")
-    if not collection_data["items"]:
-        print("    (empty)")
-    for item in collection_data["items"]:
-        print(f"    {item['position']}. {item['urn']} - {item['title']}")
-        if item["note"]:
-            print(f"       {item['note']}")
+
+    def print_items(items: list[dict[str, Any]], indent: str = "    ") -> None:
+        for item in items:
+            print(f"{indent}{item['position']}. {item['urn']} - {item['title']}")
+            if item["note"]:
+                print(f"{indent}   {item['note']}")
+
+    if lessons := collection_data.get("lessons"):
+        print("  lessons:")
+        for number, lesson in enumerate(lessons, start=1):
+            duration = f" ({lesson['minutes']} min)" if lesson["minutes"] is not None else ""
+            entry = " [suggested start]" if lesson["id"] == collection_data.get("start") else ""
+            print(f"    {number}. {lesson['title']}{duration}{entry}")
+            print(f"       {lesson['objective']}")
+            print_items(lesson["items"], indent="       ")
+        if further_items := [item for item in collection_data["items"] if "lesson" not in item]:
+            print("  further material:")
+            print_items(further_items)
+    else:
+        print("  items:")
+        if not collection_data["items"]:
+            print("    (empty)")
+        print_items(collection_data["items"])
     return 0
 
 
@@ -457,7 +478,7 @@ def _cmd_test(root: Path, args: argparse.Namespace) -> int:
         )
     else:
         if not results:
-            print("No projects found to test.")
+            print("No project test suites configured.")
             return 0
         passed_count = sum(1 for r in results if r.passed)
         for r in results:
@@ -557,6 +578,8 @@ def _cmd_show(root: Path, args: argparse.Namespace) -> int:
                 f"({len(result.rendered_projects)} ready, "
                 f"{len(result.placeholder_projects)} awaiting run)"
             )
+        elif result.placeholder_projects:
+            print(f"Rendered project roadmap (awaiting computation outputs) -> {result.output_html}")
         else:
             print(f"Rendered showcase -> {result.output_html}")
     return 0
@@ -631,6 +654,102 @@ def _cmd_build(root: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_learn(root: Path, args: argparse.Namespace) -> int:
+    repo = load_repository(root)
+    project_id = args.project if args.learn_action == "next" else (
+        args.lesson.removeprefix("project:").partition("/")[0]
+        if args.lesson.startswith("project:") else None
+    )
+    if project_id is None and repo.curriculum is None:
+        print("No curriculum found. Check curriculum.yaml with `kb check`.", file=sys.stderr)
+        return 1
+    project = None
+    if project_id is not None:
+        project = next((item for item in repo.projects if item.id == project_id), None)
+        if project is None or project.roadmap is None:
+            print(f"No roadmap found for project {project_id!r}.", file=sys.stderr)
+            return 1
+        issues = [
+            diag for diag in validate_repository(repo)
+            if diag.level == "error" and diag.path.startswith(project.dir_path + "/")
+        ]
+    else:
+        issues = [
+            diag for diag in repo.diagnostics if diag.code == "invalid-learning-field"
+        ] + validate_learning_paths(repo)
+    if issues:
+        for diag in issues:
+            print(f"{diag.path}: {diag.message}", file=sys.stderr)
+        return 1
+
+    if args.learn_action == "log":
+        try:
+            assessment = json.loads(args.assessment) if args.assessment is not None else None
+            if args.assessment is not None and not isinstance(assessment, dict):
+                raise ValueError("--assessment expects a JSON object.")
+            session = record_session(
+                repo, args.lesson, outcome=args.outcome, next_action=args.next_action,
+                phase=args.phase, minutes=args.minutes, evidence=args.evidence,
+                assessment=assessment, session_id=args.id,
+            )
+        except (ValueError, OSError) as exc:
+            print(f"Could not save session: {exc}", file=sys.stderr)
+            return 1
+        print(f"Saved {session.lesson} on {session.timestamp.date().isoformat()} ({session.id}).")
+        print(f"Next: {session.next_action}")
+        return 0
+
+    sessions, diagnostics = load_sessions(repo)
+    if diagnostics:
+        for diagnostic in diagnostics:
+            print(f"{diagnostic.path}: {diagnostic.message}", file=sys.stderr)
+        return 1
+    if project is not None:
+        assert project.roadmap is not None
+        progress = project_progress(repo, project, sessions)
+        milestone = next(
+            (item for item in project.roadmap.milestones if item.id == progress["next_milestone"]),
+            None,
+        )
+        target = f"{project.urn}/{milestone.id}" if milestone is not None else None
+        next_action = (
+            progress["milestones"][milestone.id]["next_action"] or milestone.objective
+            if milestone is not None else None
+        )
+        if args.as_json:
+            print(json.dumps({
+                "project_id": project.id, "title": project.title, **progress,
+                "target": target, "next_action": next_action,
+            }, indent=2, ensure_ascii=False))
+        elif milestone is not None:
+            print(f"{project.title}: {milestone.mode.title()} · {milestone.title}")
+            print(f"  {target}")
+            print(f"  Next: {next_action}")
+        else:
+            print(f"{project.title}: All milestones complete.")
+        return 0
+    schools = project_learning(repo, sessions)["schools"]
+    if args.school is not None:
+        schools = [school for school in schools if school["id"] == args.school]
+        if not schools:
+            print(f"Unknown school: {args.school}", file=sys.stderr)
+            return 1
+    if args.as_json:
+        print(json.dumps(schools, indent=2, ensure_ascii=False))
+    elif not schools:
+        print("No schools configured.")
+    else:
+        for school in schools:
+            lesson = school["next"]
+            if lesson is None:
+                print(f"{school['title']}: Choose a question.")
+            else:
+                print(f"{school['title']}: {lesson['course_code']} · {lesson['title']}")
+                print(f"  {lesson['course_id']}/{lesson['lesson_id']}")
+                print(f"  Next: {lesson['next_action']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kb",
@@ -700,11 +819,11 @@ def build_parser() -> argparse.ArgumentParser:
     tags_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     info_p = subparsers.add_parser("info", help="Show metadata, collections, links, and backlinks.")
-    info_p.add_argument("identifier", help="Entity ID or canonical URN (e.g., svd or note:svd).")
+    info_p.add_argument("identifier", help="Entity ID or canonical URN (e.g., attention-scaling or note:attention-scaling).")
     info_p.add_argument("--body", action="store_true", help="Include raw Markdown body.")
     info_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
-    collection_p = subparsers.add_parser("collection", help="Display an ordered collection with resolved items.")
+    collection_p = subparsers.add_parser("collection", help="Display an ordered collection with its items and lessons.")
     collection_p.add_argument("id", help="Collection ID or URN.")
     collection_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
@@ -837,10 +956,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional importance rating (integer 1 to 6).",
     )
 
-    new_project = new_sub.add_parser("project", help="Create a new computational project.")
+    new_project = new_sub.add_parser("project", help="Create a computational or guided engineering project.")
     new_project.add_argument("id", help="Stable kebab-case project ID.")
     new_project.add_argument("--title", default=None, help="Human-readable title.")
     new_project.add_argument("--summary", default=None, help="Short project summary.")
+    new_project.add_argument("--roadmap", action="store_true", help="Start with a roadmap, without a pipeline or tests.")
+    new_project.add_argument("--language", help="Language label for a guided project (requires --roadmap).")
 
     dump_p = subparsers.add_parser(
         "dump",
@@ -852,6 +973,23 @@ def build_parser() -> argparse.ArgumentParser:
     develop_p.add_argument("id", nargs="?", help="Short dump ID (defaults to the latest non-empty dump).")
     dump_sub.add_parser("ls", help="List recent dumps with IDs and previews.")
 
+    learn_p = subparsers.add_parser("learn", help="Resume or record course and project learning sessions.")
+    learn_sub = learn_p.add_subparsers(dest="learn_action", required=True)
+    learn_next = learn_sub.add_parser("next", help="Show the next action for a school or project.")
+    next_target = learn_next.add_mutually_exclusive_group()
+    next_target.add_argument("school", nargs="?", metavar="SCHOOL", help="Optional school ID.")
+    next_target.add_argument("--project", metavar="ID", help="Resume a guided project.")
+    learn_next.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    learn_log = learn_sub.add_parser("log", help="Save one real learning session to the local log.")
+    learn_log.add_argument("lesson", metavar="TARGET", help="COURSE/LESSON or project:ID/MILESTONE.")
+    learn_log.add_argument("--outcome", required=True, help="What you worked out (kept in the local log).")
+    learn_log.add_argument("--next", required=True, dest="next_action", help="Resume action shown in Atlas.")
+    learn_log.add_argument("--phase", choices=("working", "review", "done"), default="working")
+    learn_log.add_argument("--minutes", type=int, help="Optional minutes spent.")
+    learn_log.add_argument("--evidence", help="Optional note or project URN.")
+    learn_log.add_argument("--assessment", help="Optional JSON assessment object. See the README.")
+    learn_log.add_argument("--id", help="Optional stable ID for retrying the same entry.")
+
     return parser
 
 
@@ -860,6 +998,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve() if args.root else find_repo_root()
 
+    if args.command == "learn":
+        return _cmd_learn(root, args)
     if args.command == "check":
         return _cmd_check(root, strict=args.strict, as_json=args.as_json)
     if args.command == "list":

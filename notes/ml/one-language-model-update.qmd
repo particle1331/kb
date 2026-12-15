@@ -1,0 +1,52 @@
+---
+id: one-language-model-update
+title: "One language-model update on CPU"
+status: active
+summary: Predict target alignment, gradient support and weight changes in a tiny next-token training loop.
+tags: [deep-learning, pytorch, language-models]
+created: 2026-12-15
+---
+
+This is a five-symbol bigram model, not a Transformer. It isolates the
+training loop used in [[alchemy-a1-basics|CS 312 A1]]: each input ID selects
+a row of scores for the next ID, and the loss averages over scored positions.
+In a decoder, the scores instead depend on the whole allowed prefix.
+
+## Predict first
+
+For `[0, 1, 2, 1]`, which IDs select rows of the score matrix and which
+are target IDs? With all scores zero, what is the mean loss in nats? After
+one step, which rows can change? What would change if the final ID were
+different but the first three IDs stayed fixed?
+
+## Check on CPU
+
+```python
+import torch
+from torch.nn.functional import cross_entropy
+
+ids = torch.tensor([[0, 1, 2, 1]])
+weights = torch.nn.Parameter(torch.zeros(5, 5))
+optimizer = torch.optim.SGD([weights], lr=0.3)
+inputs = ids[:, :-1]
+targets = ids[:, 1:]
+
+optimizer.zero_grad()
+logits = weights[inputs]                # [batch, positions, vocabulary]
+loss = cross_entropy(logits.flatten(0, 1), targets.flatten())
+loss.backward()
+print("mean loss:", loss.item())
+print("row gradient norms:", weights.grad.norm(dim=1).tolist())
+optimizer.step()
+print("updated rows:", weights.detach().norm(dim=1).tolist())
+```
+
+**15–20 minute stopping point:** Check your predictions against these three
+outputs and explain why the last ID has no associated *input position* here
+even if that same ID appears earlier in the sequence.
+
+**Transfer:** Add a second sequence. Compare one backward pass on the
+combined batch to accumulating two backward passes before stepping. Use
+*summed* losses and divide by the total number of scored positions; then
+try unequal numbers of positions. Before changing the code, state when
+averaging the two per-sequence means would give the same gradient.

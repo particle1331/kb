@@ -1,0 +1,24 @@
+repositories:
+  - title: CPUInfer tutorial source
+    url: https://github.com/RivaanRanawat/cpuinfer
+    commit: 98112c17988ed7bb3e7f3b6a8eda72db99dc9517
+videos:
+  - title: How AI Inference Works (By Building an LLM Engine) | AI Engineering For Beginners
+    url: https://www.youtube.com/watch?v=ASsL_czEuLA
+milestones:
+  - id: map-weights-to-logits
+    title: Trace mapped weights through a scalar forward pass
+    mode: study
+    objective: Explain what gets mapped, what gets materialized, and where the next-token logits come from.
+  - id: reconstruct-causal-attention
+    title: Reconstruct one scalar attention head
+    mode: reconstruct
+    objective: Check causal masking and numerical agreement on tiny tensors before timing the kernel.
+    depends_on: [map-weights-to-logits]
+    lesson: transformer-architecture/causal-mask
+  - id: measure-reuse
+    title: Measure a weight-reuse prediction
+    mode: extend
+    objective: Compare vector and multi-row linear work with fixed weights and distinguish prediction from measurement.
+    depends_on: [reconstruct-causal-attention]
+    lesson: performance-engineering/benchmark-design

@@ -1,0 +1,55 @@
+---
+id: alchemy-a7-policy-gradients
+title: "Alchemy A7: Exotic RL and policy gradients"
+status: active
+summary: Compare a policy's training reward with held-out performance on the objective you actually care about.
+tags: [deep-learning, reinforcement-learning, experiment-design]
+created: 2026-12-15
+---
+
+**Stanford CS 312 materials:** [Assignment PDF](https://deep-learning-alchemy.github.io/assets/assignments/a7_exotic_rl.pdf) · [Starter code (`rl-alchemy`)](https://github.com/deep-learning-alchemy/rl-alchemy)
+
+## P1 · Which pretraining practices transfer to policy gradients?
+
+In the starter `reinforce.py`, locate the behavior policy that collects
+rollouts, the advantage estimate and the scalar surrogate. Use
+`experiments/p1_pretraining_intuitions.py` to choose one Humanoid intervention.
+Compare evaluation return against environment steps, not optimizer steps or
+surrogate loss. A poorer surrogate value on one batch does not by itself
+show regression on new rollouts.
+
+## P2 · Reusing trajectories and policy lag
+
+Replay a short set of actions by hand. For a single recorded action,
+compute its current-policy probability divided by its behavior-policy
+probability; predict what happens if the learner has moved far from the
+behavior policy. Then use `p2_off_policy.py` with matched environment budgets
+and measure update KL, ratio tails and held-out return. Extra gradient steps
+on the same rollout are not extra environment interactions.
+
+## P3 · Exploration by changing the policy's action distribution
+
+Use `p3_exploration.py` to pick an entropy or exploration intervention.
+Before comparing outcomes, predict whether the intervention will affect
+the early rate of discovering reward, later evaluation return, or both.
+Report variation across training seeds. Measure policy entropy during
+training separately from return under the evaluation distribution.
+
+## P4 · Proxy reward versus true return
+
+Read the CoinLoop environment and trace one episode by hand. Find a behavior
+that the proxy reward and true reward rank differently. Predict how training
+on the proxy will move both returns, then name a rollout observation that
+would falsify your account. Do this before opening the exact proxy solver.
+In 20 minutes you can do the trace without MuJoCo or training a policy.
+
+Use `p4_reward_hacking.py` to compare the two reward
+definitions while matching model, policy update, environment-step budget and
+seeds. Evaluate both returns for both policies on the same fresh episode seeds;
+report how returns vary across training seeds. Use the exact proxy solver as
+a diagnostic if the learned policy fails to find the behavior you predicted.
+
+**Boundary of the analogy:** CoinLoop gives both reward functions explicitly.
+For an LLM trained on a learned preference reward, the actual target is not
+necessarily measurable at every step. The experiment is a useful bridge to
+reward design, not an exercise in preference tuning.

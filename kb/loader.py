@@ -5,9 +5,11 @@ from __future__ import annotations
 import datetime
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -15,16 +17,27 @@ from kb.paths import RepoPaths
 from kb.schemas import (
     Collection,
     CollectionItem,
+    CourseEntry,
+    Curriculum,
     Diagnostic,
     HomeConfig,
+    Lesson,
     Note,
+    PROJECT_MILESTONE_MODES,
     PresentationSpec,
     Project,
+    ProjectMilestone,
+    ProjectRepository,
+    ProjectRoadmap,
+    ProjectVideo,
     Reference,
+    School,
     SiteConfig,
     StageSpec,
+    is_valid_slug,
     parse_ref,
 )
+from kb.source_explorer import GitIgnoreMatcher
 
 NOTE_EXTENSIONS = frozenset({".ipynb", ".qmd", ".md"})
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
@@ -43,6 +56,57 @@ class RepositoryData:
     references: dict[str, Reference] = field(default_factory=dict)
     site: SiteConfig | None = None
     diagnostics: list[Diagnostic] = field(default_factory=list)
+    curriculum: Curriculum | None = None
+
+
+def _learning_field(
+    data: dict, key: str, expected: type, location: str, path: str, diagnostics: list[Diagnostic],
+    *, optional: bool = False,
+) -> Any:
+    """Read one field from the curriculum or the learning extension of a collection."""
+    if optional and key not in data:
+        return None
+    value = data.get(key)
+    description = {str: "a non-empty string", list: "a list", int: "a positive integer"}
+    if (
+        not isinstance(value, expected)
+        or (expected is str and not value.strip())
+        or (expected is int and (isinstance(value, bool) or value <= 0))
+    ):
+        diagnostics.append(Diagnostic(
+            level="error", code="invalid-learning-field", path=path,
+            message=f"'{location}.{key}' must be {description[expected]}.",
+        ))
+        return None
+    return value.strip() if expected is str else value
+
+
+def _learning_mappings(
+    entries: list[Any], location: str, path: str, diagnostics: list[Diagnostic],
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    for idx, entry in enumerate(entries, start=1):
+        where = f"{location}[{idx}]"
+        if not isinstance(entry, dict):
+            diagnostics.append(Diagnostic(
+                level="error", code="invalid-learning-field", path=path,
+                message=f"'{where}' must be a mapping.",
+            ))
+            continue
+        yield where, entry
+
+
+def _load_lessons(meta: dict, path: str, diagnostics: list[Diagnostic]) -> tuple[Lesson, ...]:
+    raw = _learning_field(meta, "lessons", list, "collection", path, diagnostics, optional=True)
+    lessons = []
+    for where, entry in _learning_mappings(raw or [], "lessons", path, diagnostics):
+        values = [
+            _learning_field(entry, key, str, where, path, diagnostics)
+            for key in ("id", "title", "objective")
+        ]
+        minutes = _learning_field(entry, "minutes", int, where, path, diagnostics, optional=True)
+        if all(values):
+            lessons.append(Lesson(*values, minutes=minutes))
+    return tuple(lessons)
 
 
 def _normalize_scalar_date(value: Any) -> str | None:
@@ -393,6 +457,7 @@ def _load_collection(file_path: Path, paths: RepoPaths, diagnostics: list[Diagno
         )
     else:
         for idx, raw_item in enumerate(raw_items):
+            lesson = None
             if isinstance(raw_item, str):
                 ref_str = raw_item.strip()
                 note_text = ""
@@ -400,6 +465,9 @@ def _load_collection(file_path: Path, paths: RepoPaths, diagnostics: list[Diagno
                 ref_str = raw_item["ref"].strip()
                 raw_note = raw_item.get("note", "")
                 note_text = raw_note.strip() if isinstance(raw_note, str) else ""
+                lesson = _learning_field(
+                    raw_item, "lesson", str, f"items[{idx + 1}]", rel_path, diagnostics, optional=True,
+                )
             else:
                 diagnostics.append(
                     Diagnostic(
@@ -412,7 +480,9 @@ def _load_collection(file_path: Path, paths: RepoPaths, diagnostics: list[Diagno
                 continue
 
             kind, target_id = parse_ref(ref_str, default_kind="note")
-            items.append(CollectionItem(ref=ref_str, kind=kind, target_id=target_id, note=note_text))
+            items.append(CollectionItem(
+                ref=ref_str, kind=kind, target_id=target_id, note=note_text, lesson=lesson,
+            ))
 
     status = meta.get("status", "active")
     if not isinstance(status, str):
@@ -456,15 +526,171 @@ def _load_collection(file_path: Path, paths: RepoPaths, diagnostics: list[Diagno
         items=tuple(items),
         file_path=rel_path,
         raw_metadata=meta,
+        start=_learning_field(meta, "start", str, "collection", rel_path, diagnostics, optional=True),
+        lessons=_load_lessons(meta, rel_path, diagnostics),
     )
 
 
-def _load_project(file_path: Path, paths: RepoPaths, diagnostics: list[Diagnostic]) -> Project | None:
-    rel_path = paths.rel(file_path)
-    dir_rel = paths.rel(file_path.parent)
+class _ProjectYamlLoader(yaml.SafeLoader):
+    def construct_scalar(self, node: yaml.ScalarNode) -> str:
+        value = super().construct_scalar(node)
+        # YAML escapes can produce surrogates even when the source file is valid UTF-8.
+        value.encode("utf-8")
+        return value
+
+
+def _reject_symlinks(path: Path, root: Path) -> None:
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        if current.is_symlink():
+            raise OSError(f"Path must not use symlinks (found {current.relative_to(root).as_posix()}).")
+
+
+def _read_project_source(path: Path, project_dir: Path, paths: RepoPaths) -> str:
+    _reject_symlinks(path, paths.root)
+    resolved = path.resolve()
+    if not resolved.is_relative_to(project_dir.resolve()):
+        raise OSError("Path must stay within the project directory.")
+    ignore_dirs = tuple(parent for parent in reversed(path.parents) if parent.is_relative_to(paths.root))
+    if GitIgnoreMatcher(paths.root, extra_gitignore_dirs=ignore_dirs).is_ignored(resolved, is_dir=False):
+        raise OSError("Path is ignored by the project's public source policy.")
+    if not resolved.is_file():
+        raise OSError("Expected a regular file.")
+    return resolved.read_text(encoding="utf-8")
+
+
+def _is_https_url(value: str) -> bool:
+    if re.search(r'[\s\x00-\x1f\x7f\\<>"]', value):
+        return False
     try:
-        meta = yaml.safe_load(file_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
+        url = urlsplit(value)
+        return (
+            url.scheme == "https"
+            and bool(url.hostname)
+            and url.username is None
+            and (url.port is None or url.port > 0)
+        )
+    except ValueError:
+        return False
+
+
+def _load_project_roadmap(
+    project_dir: Path, paths: RepoPaths, diagnostics: list[Diagnostic],
+) -> ProjectRoadmap | None:
+    roadmap_file = project_dir / "roadmap.yaml"
+    rel_path = roadmap_file.relative_to(paths.root).as_posix()
+
+    def error(message: str, path: str = rel_path) -> None:
+        diagnostics.append(Diagnostic(level="error", code="invalid-project-roadmap", path=path, message=message))
+
+    try:
+        if not roadmap_file.is_symlink() and not roadmap_file.exists():
+            return None
+        meta = yaml.load(_read_project_source(roadmap_file, project_dir, paths), Loader=_ProjectYamlLoader)
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
+        error(f"Cannot read roadmap.yaml: {exc}")
+        return None
+    if not isinstance(meta, dict):
+        error("roadmap.yaml must be a YAML mapping.")
+        return None
+
+    def entries(key: str, *, required: bool = False) -> Iterator[tuple[str, dict]]:
+        raw = meta.get(key, [])
+        if not isinstance(raw, list) or (required and not raw):
+            error(f"'{key}' must be {'a non-empty list' if required else 'a list'}.")
+            return
+        for idx, entry in enumerate(raw, start=1):
+            where = f"{key}[{idx}]"
+            if not isinstance(entry, dict):
+                error(f"'{where}' must be a mapping.")
+            else:
+                yield where, entry
+
+    def text(entry: dict, where: str, key: str) -> str | None:
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        error(f"'{where}.{key}' must be a non-empty string.")
+        return None
+
+    def resource(entry: dict, where: str) -> tuple[str, str] | None:
+        title = text(entry, where, "title")
+        url = text(entry, where, "url")
+        if url is not None and not _is_https_url(url):
+            error(f"'{where}.url' must be an absolute HTTPS URL without credentials.")
+            return None
+        return (title, url) if title is not None and url is not None else None
+
+    repositories = []
+    for where, entry in entries("repositories"):
+        link = resource(entry, where)
+        commit = text(entry, where, "commit")
+        if commit is not None and not re.fullmatch(r"[0-9a-f]{40}", commit):
+            error(f"'{where}.commit' must be a 40-character lowercase Git SHA.")
+        elif link is not None and commit is not None:
+            repositories.append(ProjectRepository(*link, commit))
+
+    videos = []
+    for where, entry in entries("videos"):
+        link = resource(entry, where)
+        if link is not None:
+            videos.append(ProjectVideo(*link))
+
+    milestones = []
+    for where, entry in entries("milestones", required=True):
+        milestone_id = text(entry, where, "id")
+        title = text(entry, where, "title")
+        mode = text(entry, where, "mode")
+        objective = text(entry, where, "objective")
+        lesson = text(entry, where, "lesson") if "lesson" in entry else None
+        deps = entry.get("depends_on", [])
+        if not isinstance(deps, list) or not all(
+            isinstance(dep, str) and is_valid_slug(dep.strip()) for dep in deps
+        ):
+            error(f"'{where}.depends_on' must be a list of milestone IDs.")
+            deps = []
+
+        if mode is not None and mode not in PROJECT_MILESTONE_MODES:
+            allowed = ", ".join(sorted(PROJECT_MILESTONE_MODES))
+            error(f"'{where}.mode' must be one of: {allowed}.")
+        if milestone_id is None:
+            continue
+        if not is_valid_slug(milestone_id):
+            error(f"'{where}.id' must be lowercase kebab-case.")
+            continue
+
+        body_file = project_dir / "milestones" / f"{milestone_id}.md"
+        body_path = body_file.relative_to(paths.root).as_posix()
+        try:
+            body = _read_project_source(body_file, project_dir, paths)
+        except (OSError, RuntimeError, UnicodeError) as exc:
+            error(f"Cannot read milestone '{milestone_id}': {exc}", body_path)
+            continue
+        if not body.strip():
+            error("Milestone body must not be empty.", body_path)
+            continue
+        if title is not None and mode is not None and mode in PROJECT_MILESTONE_MODES and objective is not None:
+            milestones.append(ProjectMilestone(
+                id=milestone_id, title=title, mode=mode, objective=objective,
+                depends_on=tuple(dep.strip() for dep in deps), lesson=lesson,
+                body=body, file_path=body_path,
+            ))
+
+    return ProjectRoadmap(tuple(milestones), tuple(repositories), tuple(videos))
+
+
+def _load_project(file_path: Path, paths: RepoPaths, diagnostics: list[Diagnostic]) -> Project | None:
+    rel_path = file_path.relative_to(paths.root).as_posix()
+    dir_rel = file_path.parent.relative_to(paths.root).as_posix()
+    try:
+        _reject_symlinks(file_path, paths.root)
+    except OSError as exc:
+        diagnostics.append(Diagnostic(level="error", code="invalid-project-path", path=rel_path, message=str(exc)))
+        return None
+    try:
+        meta = yaml.load(file_path.read_text(encoding="utf-8"), Loader=_ProjectYamlLoader)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         diagnostics.append(
             Diagnostic(level="error", code="invalid-yaml", path=rel_path, message=f"Invalid YAML: {exc}")
         )
@@ -558,20 +784,32 @@ def _load_project(file_path: Path, paths: RepoPaths, diagnostics: list[Diagnosti
                 thumbnail=thumb.strip() if isinstance(thumb, str) and thumb.strip() else None,
             )
 
-    test_cmd: tuple[str, ...] = ("pytest",)
+    language = meta.get("language")
+    if language is not None:
+        if isinstance(language, str) and language.strip():
+            language = language.strip()
+        else:
+            diagnostics.append(Diagnostic(
+                level="error", code="invalid-field-type", path=rel_path,
+                message="Field 'language' must be a non-empty string.",
+            ))
+            language = None
+
+    test_cmd: tuple[str, ...] | None = ("pytest",)
     raw_test = meta.get("test")
-    if raw_test is not None:
-        if isinstance(raw_test, dict) and isinstance(raw_test.get("cmd"), list) and all(
-            isinstance(part, str) for part in raw_test["cmd"]
-        ):
-            test_cmd = tuple(raw_test["cmd"])
+    if raw_test is False:
+        test_cmd = None
+    elif raw_test is not None:
+        cmd = raw_test.get("cmd") if isinstance(raw_test, dict) else None
+        if isinstance(cmd, list) and cmd and all(isinstance(part, str) for part in cmd) and cmd[0].strip():
+            test_cmd = tuple(cmd)
         else:
             diagnostics.append(
                 Diagnostic(
                     level="error",
                     code="invalid-field-type",
                     path=rel_path,
-                    message="Field 'test' must be a mapping with a list of strings 'cmd'.",
+                    message="Field 'test' must be false or a mapping with a non-empty list of strings 'cmd'.",
                 )
             )
 
@@ -589,6 +827,8 @@ def _load_project(file_path: Path, paths: RepoPaths, diagnostics: list[Diagnosti
         dir_path=dir_rel,
         file_path=rel_path,
         raw_metadata=meta,
+        language=language,
+        roadmap=_load_project_roadmap(file_path.parent, paths, diagnostics),
     )
 
 
@@ -696,6 +936,48 @@ def _load_site_config(
     )
 
 
+def _load_curriculum(
+    file_path: Path, paths: RepoPaths, diagnostics: list[Diagnostic],
+) -> Curriculum | None:
+    path = paths.rel(file_path)
+    try:
+        meta = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        diagnostics.append(Diagnostic(
+            level="error", code="invalid-yaml", path=path, message=f"Invalid curriculum YAML: {exc}",
+        ))
+        return None
+    if not isinstance(meta, dict):
+        diagnostics.append(Diagnostic(
+            level="error", code="invalid-yaml", path=path, message="Curriculum must be a YAML mapping.",
+        ))
+        return None
+    raw_schools = _learning_field(meta, "schools", list, "curriculum", path, diagnostics)
+    schools = []
+    for where, entry in _learning_mappings(raw_schools or [], "schools", path, diagnostics):
+        values = [
+            _learning_field(entry, key, str, where, path, diagnostics)
+            for key in ("id", "title", "purpose")
+        ]
+        start = _learning_field(entry, "start", str, where, path, diagnostics, optional=True)
+        raw_courses = _learning_field(entry, "courses", list, where, path, diagnostics)
+        courses = []
+        for loc, raw in _learning_mappings(raw_courses or [], f"{where}.courses", path, diagnostics):
+            course_id = _learning_field(raw, "id", str, loc, path, diagnostics)
+            code = _learning_field(raw, "code", str, loc, path, diagnostics)
+            title = question = ""
+            if "title" in raw or "question" in raw:
+                title = _learning_field(raw, "title", str, loc, path, diagnostics)
+                question = _learning_field(raw, "question", str, loc, path, diagnostics)
+                if not title or not question:
+                    continue
+            if course_id and code:
+                courses.append(CourseEntry(course_id, code, title, question))
+        if all(values):
+            schools.append(School(*values, start=start, courses=tuple(courses)))
+    return Curriculum(path, tuple(schools))
+
+
 def load_repository(root: Path) -> RepositoryData:
     """Scan and parse all source artifacts in a knowledge repository."""
     paths = RepoPaths(root.resolve())
@@ -744,5 +1026,8 @@ def load_repository(root: Path) -> RepositoryData:
 
     if paths.site_config_file.is_file():
         repo.site = _load_site_config(paths.site_config_file, paths, repo.diagnostics)
+
+    if paths.curriculum_file.is_file():
+        repo.curriculum = _load_curriculum(paths.curriculum_file, paths, repo.diagnostics)
 
     return repo

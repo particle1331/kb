@@ -712,7 +712,7 @@ def run_project_tests(
     run_all: bool = False,
     quiet: bool = False,
 ) -> list[ProjectTestResult]:
-    """Run tests for one project or all projects in the repository."""
+    """Run tests for one project or all projects that have not opted out."""
     root = root.resolve()
     if run_all:
         repo = load_repository(root)
@@ -724,16 +724,24 @@ def run_project_tests(
 
     results: list[ProjectTestResult] = []
     for proj in targets:
+        cmd = proj.test_cmd
+        if cmd is None:
+            message = f"Project '{proj.id}' has tests disabled (test: false in project.yaml)."
+            if not run_all:
+                raise RunnerError(message)
+            if not quiet:
+                print(f"[SKIP] {message}")
+            continue
         project_dir = (root / proj.dir_path).resolve()
         _, is_isolated = _compute_env_hash(root, project_dir)
         argv, env = _build_subprocess_command(
             project_dir,
-            proj.test_cmd,
+            cmd,
             is_isolated_env=is_isolated,
         )
         if not quiet:
             env_label = "isolated" if is_isolated else "shared"
-            print(f"[TEST] {proj.id} ({env_label} env): {' '.join(proj.test_cmd)}")
+            print(f"[TEST] {proj.id} ({env_label} env): {' '.join(cmd)}")
 
         t0 = time.perf_counter()
         proc = subprocess.run(
@@ -755,7 +763,7 @@ def run_project_tests(
                 passed=(proc.returncode == 0),
                 returncode=proc.returncode,
                 duration_seconds=duration,
-                cmd=list(proj.test_cmd),
+                cmd=list(cmd),
                 is_isolated_env=is_isolated,
                 output=combined_output,
             )

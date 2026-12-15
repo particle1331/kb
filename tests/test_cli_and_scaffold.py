@@ -75,3 +75,57 @@ def test_check_returns_nonzero_on_errors(tmp_path: Path, capsys: pytest.CaptureF
     assert main(["--root", str(tmp_path), "check"]) == 1
     out = capsys.readouterr().out
     assert "invalid-id" in out
+
+
+def test_learn_records_once_and_resumes_without_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "curriculum.yaml").write_text(
+        "schools:\n  - id: ml\n    title: ML\n    purpose: Understand models.\n"
+        "    start: attention\n    courses: [{id: attention, code: ML102}]\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "collections").mkdir()
+    (tmp_path / "collections" / "attention.yaml").write_text(
+        "id: attention\ntitle: Attention\ndescription: Study model internals.\n"
+        "items: []\nlessons:\n  - id: scaling\n    title: Why scale?\n"
+        "    objective: Predict the variance.\n",
+        encoding="utf-8",
+    )
+    args = ["--root", str(tmp_path), "learn"]
+    assert main([*args, "next", "ml", "--json"]) == 0
+    [school] = json.loads(capsys.readouterr().out)
+    assert school["next"]["next_action"] == "Predict the variance."
+
+    manifest = tmp_path / "collections" / "attention.yaml"
+    valid = manifest.read_text(encoding="utf-8")
+    manifest.write_text(valid.replace("id: scaling", "id: Bad-Lesson"), encoding="utf-8")
+    assert main([
+        *args, "log", "attention/Bad-Lesson", "--outcome", "Test.", "--next", "Next.",
+    ]) == 1
+    assert "lowercase kebab-case" in capsys.readouterr().err
+    assert not (tmp_path / "learning").exists()
+    manifest.write_text(valid, encoding="utf-8")
+
+    command = [
+        *args, "log", "attention/scaling", "--outcome", "Private exercise response.",
+        "--next", "Measure the variance.", "--minutes", "20", "--id", "first",
+    ]
+    assert main(command) == 0
+    assert "Next: Measure the variance." in capsys.readouterr().out
+    assert main(command) == 0  # identical retries are not duplicate sessions
+    capsys.readouterr()
+    assert main([*args, "next", "ml", "--json"]) == 0
+    result = capsys.readouterr().out
+    assert "Private exercise response" not in result
+    assert json.loads(result)[0]["next"]["next_action"] == "Measure the variance."
+    assert not (tmp_path / "build").exists()
+
+    [log] = (tmp_path / "learning" / "sessions").glob("*.jsonl")
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1
+    assert main([*command, "--assessment", "null"]) == 1
+    assert "JSON object" in capsys.readouterr().err
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("not JSON\n")
+    assert main(["--root", str(tmp_path), "check"]) == 1
+    assert f"{log.name}:2" in capsys.readouterr().out
