@@ -232,6 +232,7 @@ projects/*/_freeze/
 /.atlas/dumps/
 /.atlas/youtube-transcripts/
 /.atlas/upstream/
+/.atlas/*
 
 # Private learning history (not derived; back up separately)
 /learning/sessions/
