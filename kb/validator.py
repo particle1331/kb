@@ -90,6 +90,22 @@ def validate_learning_paths(repo: RepositoryData) -> list[Diagnostic]:
         seen_schools.add(school.id)
 
         authored_ids = {course.id for course in school.courses if not course.is_outline}
+        track_ids: set[str] = set()
+        tracked: set[str] = set()
+        lesson_keys = {f"{course_id}/{lesson.id}" for course_id in authored_ids
+                       if course_id in collections for lesson in collections[course_id].lessons}
+        for track in school.tracks:
+            if not is_valid_slug(track.id):
+                error(path, "invalid-id", f"Track id '{track.id}' must be lowercase kebab-case.")
+            if track.id in track_ids:
+                error(path, "duplicate-track", f"Duplicate track id '{track.id}' in '{school.id}'.")
+            track_ids.add(track.id)
+            for key in track.lessons:
+                if key not in lesson_keys:
+                    error(path, "broken-track-lesson", f"Track '{track.id}' references unknown school lesson '{key}'.")
+                if key in tracked:
+                    error(path, "duplicate-track-lesson", f"Lesson '{key}' belongs to more than one track position.")
+                tracked.add(key)
         if school.start is not None and school.start not in authored_ids:
             error(path, "invalid-course-start", f"School '{school.id}' start '{school.start}' must name an authored course in this school.")
         if school.courses and school.courses[0].path:

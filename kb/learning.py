@@ -19,6 +19,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
+from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -407,6 +408,8 @@ def project_learning(
     ``courses`` maps authored course IDs to {school_id, code, title, done, total}.
     For named paths, ``queue`` orders lesson keys for the board, keeping
     unchosen paths behind the active sequences without changing lesson order.
+    Schools with parallel ``tracks`` expose independent next lessons and coverage;
+    their configured lesson keys reference the existing course lessons.
     ``today`` is an ISO date; ``activity`` maps ISO dates to counts (including
     project sessions) from Monday 52 weeks ago through today, oldest first.
     Future dates are omitted.
@@ -526,6 +529,7 @@ def project_learning(
             for course_id in ids:
                 target.extend(keys[course_id])
         candidates = current_path + main_path
+        queue_offset = len(queue)
         queue.extend(candidates)
         next_key = next((key for key in candidates if lessons[key]["phase"] != "done"), None)
 
@@ -536,9 +540,44 @@ def project_learning(
             next_lesson["next_action"] = (
                 latest[next_key].next_action if next_key in latest else card["objective"]
             )
+        tracks = []
+        for track in school.tracks:
+            track_keys = [key for key in track.lessons if key in lessons]
+            unfinished = [key for key in track_keys if lessons[key]["phase"] != "done"]
+            in_progress = [key for key in unfinished if key in latest]
+            next_key = (max(in_progress, key=lambda key: _order(latest[key]))
+                        if in_progress else next(iter(unfinished), None))
+            upcoming = None
+            if next_key is not None:
+                card = lessons[next_key]
+                upcoming = {field: card[field] for field in fields}
+                upcoming["next_action"] = latest[next_key].next_action if next_key in latest else card["objective"]
+                upcoming["phase"] = card["phase"]
+            tracks.append({
+                "id": track.id, "title": track.title, "description": track.description,
+                "lessons": track_keys, "done": len(track_keys) - len(unfinished), "total": len(track_keys),
+                "next": upcoming,
+                "last_session_date": local_date(max(
+                    (latest[key] for key in track_keys if key in latest), key=_order, default=None,
+                )),
+            })
+        if tracks:
+            track_queues = []
+            for track in tracks:
+                ordered = track["lessons"]
+                if upcoming := track["next"]:
+                    pos = ordered.index(f'{upcoming["course_id"]}/{upcoming["lesson_id"]}')
+                    ordered = ordered[pos:] + ordered[:pos]
+                track_queues.append(ordered)
+            parallel = [key for group in zip_longest(*track_queues) for key in group if key is not None]
+            tracked = set(parallel)
+            # Keep other schools and opt-in material in their existing positions.
+            queue[queue_offset:] = parallel + [key for key in candidates if key not in tracked]
+            electives = [key for key in electives if key not in tracked]
         schools.append({
             "id": school.id, "title": school.title, "last_session_date": local_date(last),
             "next": next_lesson,
+            **({"tracks": tracks} if school.tracks else {}),
         })
 
     start = today - timedelta(weeks=52, days=today.weekday())
@@ -548,6 +587,6 @@ def project_learning(
     }
     return {
         "schools": schools, "courses": courses, "lessons": lessons,
-        **({"queue": queue + electives} if any(s.courses and s.courses[0].path for s in school_entries) else {}),
+        **({"queue": queue + electives} if any(s.tracks or (s.courses and s.courses[0].path) for s in school_entries) else {}),
         "today": today.isoformat(), "activity": activity,
     }

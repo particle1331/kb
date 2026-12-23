@@ -1792,8 +1792,7 @@ def write_project_source_explorer(
     """Collect public files for *project* and write a static source explorer HTML page."""
     public_files = collect_public_project_files(root, project)
     output_html_path.parent.mkdir(parents=True, exist_ok=True)
-    output_html_path.write_text(
-        render_source_explorer_html(project, public_files),
-        encoding="utf-8",
-    )
+    rendered = render_source_explorer_html(project, public_files)
+    if not output_html_path.is_file() or output_html_path.read_text(encoding="utf-8") != rendered:
+        output_html_path.write_text(rendered, encoding="utf-8")
     return public_files

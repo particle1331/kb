@@ -35,6 +35,7 @@ from kb.schemas import (
     SiteConfig,
     StageSpec,
     StudyPath,
+    StudyTrack,
     is_valid_slug,
     parse_ref,
 )
@@ -1019,8 +1020,22 @@ def _load_curriculum(
                         continue
                 if course_id and code:
                     courses.append(CourseEntry(course_id, code, title, question, path=study_path))
+        tracks = []
+        raw_tracks = _learning_field(entry, "tracks", list, where, path, diagnostics, optional=True)
+        for loc, raw in _learning_mappings(raw_tracks or [], f"{where}.tracks", path, diagnostics):
+            labels = [_learning_field(raw, key, str, loc, path, diagnostics)
+                      for key in ("id", "title", "description")]
+            targets = _learning_field(raw, "lessons", list, loc, path, diagnostics)
+            if not targets or any(not isinstance(key, str) or not key.strip() for key in targets):
+                diagnostics.append(Diagnostic(
+                    level="error", code="invalid-learning-field", path=path,
+                    message=f"'{loc}.lessons' must contain course-id/lesson-id strings.",
+                ))
+                continue
+            if all(labels):
+                tracks.append(StudyTrack(*labels, lessons=tuple(targets)))
         if all(values):
-            schools.append(School(*values, start=start, courses=tuple(courses)))
+            schools.append(School(*values, start=start, courses=tuple(courses), tracks=tuple(tracks)))
     return Curriculum(path, tuple(schools))
 
 

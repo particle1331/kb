@@ -41,3 +41,112 @@ schools:
     courses:
     - id: optional-electives
       code: AI12
+  tracks:
+  - id: model-foundations
+    title: Model Foundations
+    description: Build intuition for the mathematics, architectures, training, and evaluation behind AI.
+    lessons:
+    - phase-01/week-001
+    - phase-01/week-002
+    - phase-01/week-003
+    - phase-01/week-008
+    - phase-01/week-009
+    - phase-02/week-010
+    - phase-02/week-011
+    - phase-02/week-012
+    - phase-02/week-013
+    - phase-02/week-014
+    - phase-02/week-015
+    - phase-02/week-016
+    - phase-02/week-017
+    - phase-03/week-018
+    - phase-03/week-021
+    - phase-04/week-025
+    - phase-04/week-026
+    - phase-04/week-034
+    - phase-05/week-035
+    - phase-05/week-038
+    - phase-05/week-041
+    - phase-05/week-047
+    - phase-06/week-049
+    - phase-06/week-050
+    - phase-07/week-057
+    - phase-07/week-058
+    - phase-07/week-061
+    - phase-08/week-064
+    - phase-08/week-065
+    - phase-08/week-066
+    - phase-08/week-067
+    - phase-08/week-068
+    - phase-08/week-069
+    - phase-08/week-070
+    - phase-08/week-071
+    - phase-08/week-072
+    - phase-08/week-073
+    - phase-08/week-075
+    - phase-08/week-076
+    - phase-09/week-077
+    - phase-09/week-078
+    - phase-09/week-079
+    - phase-10/week-082
+    - phase-10/week-097
+  - id: practical-engineering
+    title: Practical Engineering
+    description: Build reliable AI applications, agents, data systems, and production services.
+    lessons:
+    - phase-01/week-004
+    - phase-01/week-005
+    - phase-01/week-006
+    - phase-01/week-007
+    - phase-03/week-019
+    - phase-03/week-020
+    - phase-03/week-022
+    - phase-03/week-023
+    - phase-03/week-024
+    - phase-04/week-027
+    - phase-04/week-028
+    - phase-04/week-029
+    - phase-04/week-030
+    - phase-04/week-031
+    - phase-04/week-032
+    - phase-04/week-033
+    - phase-05/week-036
+    - phase-05/week-037
+    - phase-05/week-039
+    - phase-05/week-040
+    - phase-05/week-042
+    - phase-05/week-043
+    - phase-05/week-044
+    - phase-05/week-045
+    - phase-05/week-046
+    - phase-06/week-048
+    - phase-06/week-051
+    - phase-06/week-052
+    - phase-06/week-053
+    - phase-06/week-054
+    - phase-06/week-055
+    - phase-07/week-056
+    - phase-07/week-059
+    - phase-07/week-060
+    - phase-08/week-062
+    - phase-08/week-063
+    - phase-08/week-074
+    - phase-10/week-080
+    - phase-10/week-081
+    - phase-10/week-083
+    - phase-10/week-084
+    - phase-10/week-085
+    - phase-10/week-086
+    - phase-10/week-087
+    - phase-10/week-088
+    - phase-10/week-089
+    - phase-10/week-090
+    - phase-10/week-091
+    - phase-10/week-092
+    - phase-10/week-093
+    - phase-10/week-094
+    - phase-10/week-095
+    - phase-10/week-096
+    - phase-10/week-098
+    - phase-10/week-099
+    - sabbatical-retrospective/week-100

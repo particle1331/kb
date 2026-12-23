@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from time import monotonic
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -37,6 +38,7 @@ from kb.runner import (
     run_project_tests,
 )
 from kb.scaffold import ScaffoldError, create_collection, create_note, create_project
+from kb.site_build import status
 from kb.validator import validate_learning_paths, validate_repository
 
 
@@ -597,6 +599,8 @@ def _cmd_show(root: Path, args: argparse.Namespace) -> int:
 
 def _cmd_build(root: Path, args: argparse.Namespace) -> int:
     # 1. Validate repository integrity
+    started = monotonic()
+    status("[CHECK] Validating repository…", quiet=args.as_json)
     repo = load_repository(root)
     diagnostics = validate_repository(repo)
     errors = [d for d in diagnostics if d.level == "error"]
@@ -618,8 +622,12 @@ def _cmd_build(root: Path, args: argparse.Namespace) -> int:
             print(f"Build aborted: {len(errors)} validation error(s).", file=sys.stderr)
         return 1
 
+    status(f"[CHECK] ✓ {monotonic() - started:.1f}s", quiet=args.as_json)
     # 2. Rebuild SQLite + FTS5 + graph index
+    indexed = monotonic()
+    status("[INDEX] Updating search index…", quiet=args.as_json)
     index_stats = build_index(root, repo=repo)
+    status(f"[INDEX] ✓ {monotonic() - indexed:.1f}s", quiet=args.as_json)
 
     # 3. Render Quarto showcase site (unless --skip-site)
     site_result = None
@@ -630,6 +638,7 @@ def _cmd_build(root: Path, args: argparse.Namespace) -> int:
                 auto_run=args.run,
                 open_browser=False,
                 quiet=args.as_json,
+                full=args.full,
             )
         except (PresentationError, RunnerError) as exc:
             if args.as_json:
@@ -661,6 +670,7 @@ def _cmd_build(root: Path, args: argparse.Namespace) -> int:
                 f"({len(site_result.rendered_projects)} showcase(s), "
                 f"{len(site_result.placeholder_projects)} awaiting run)"
             )
+        print(f"[DONE ] ✓ Build finished in {monotonic() - started:.1f}s")
     return 0
 
 
@@ -750,15 +760,17 @@ def _cmd_learn(root: Path, args: argparse.Namespace) -> int:
         print("No schools configured.")
     else:
         for school in schools:
-            lesson = school["next"]
-            if lesson is None:
-                print(f"{school['title']}: Choose a question.")
-            else:
-                print(f"{school['title']}: {lesson['course_code']} · {lesson['title']}")
-                if question := lesson["question"]:
-                    print(f"  {question}")
-                print(f"  {lesson['course_id']}/{lesson['lesson_id']}")
-                print(f"  Next: {lesson['next_action']}")
+            for route in school.get("tracks") or [school]:
+                lesson = route["next"]
+                if lesson is None:
+                    message = "Track complete." if school.get("tracks") else "Choose a question."
+                    print(f"{route['title']}: {message}")
+                else:
+                    print(f"{route['title']}: {lesson['course_code']} · {lesson['title']}")
+                    if question := lesson["question"]:
+                        print(f"  {question}")
+                    print(f"  {lesson['course_id']}/{lesson['lesson_id']}")
+                    print(f"  Next: {lesson['next_action']}")
     return 0
 
 
@@ -936,6 +948,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only run check + index without invoking Quarto.",
     )
     build_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    build_p.add_argument(
+        "--full", action="store_true",
+        help="Rebuild every site page, ignoring the incremental render cache.",
+    )
 
     mcp_p = subparsers.add_parser(
         "mcp",

@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+from time import monotonic
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,9 +26,11 @@ from kb.learning import Session, load_sessions, project_learning, project_progre
 from kb.learning_site import (
     LEARNING_CSS,
     render_course_learning,
+    render_curriculum_tracks,
     render_learning_board,
     render_learning_home,
     render_lesson_learning,
+    render_track_navigation,
 )
 from kb.loader import RepositoryData, load_repository, parse_frontmatter
 from kb.paths import RepoPaths
@@ -38,6 +41,7 @@ from kb.runner import (
 )
 from kb.schemas import Collection, Lesson, Note, Project, School, extract_citations, parse_ref
 from kb.site_home import build_home_qmd
+from kb.site_build import SiteBuild, paint, status
 from kb.site_routes import authored_course_codes, collection_page_path, lesson_anchor, lesson_filename, lesson_page_path
 from kb.site_theme import (
     BRAND_ICON_LIGHT_SVG,
@@ -94,6 +98,8 @@ class RenderResult:
     rendered_projects: list[str]
     placeholder_projects: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    rebuilt_pages: int = 0
+    reused_pages: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -102,6 +108,8 @@ class RenderResult:
             "rendered_projects": self.rendered_projects,
             "placeholder_projects": self.placeholder_projects,
             "warnings": self.warnings,
+            "rebuilt_pages": self.rebuilt_pages,
+            "reused_pages": self.reused_pages,
         }
 
 
@@ -899,9 +907,17 @@ def _curriculum_index_qmd(
 
     for school in repo.curriculum.schools:
         body = [f"<p>{html.escape(school.purpose)}</p>"] if school.purpose else []
+        progress = next((s for s in learning_state["schools"] if s["id"] == school.id), None) if learning_state else None
+        has_tracks = bool(progress and progress.get("tracks"))
+        if has_tracks:
+            body.append(render_curriculum_tracks(progress, learning_state))
         if school.courses and school.courses[0].path:
             authored.update(entry.id for entry in school.courses if not entry.is_outline)
-            body.append(_school_paths_html(school, collections, learning_state))
+            if has_tracks:
+                body.append('<details class="kb-path-option"><summary>Full sequential roadmap &amp; optional electives</summary>'
+                            + _school_paths_html(school, collections, learning_state) + '</details>')
+            else:
+                body.append(_school_paths_html(school, collections, learning_state))
             sections.append(
                 f"## {_md_inline_text(school.title)} {{#school-{school.id}}}\n\n"
                 "```{=html}\n" + "\n".join(body) + "\n```"
@@ -932,7 +948,9 @@ def _curriculum_index_qmd(
                 )
 
         if cards:
-            body.append('<div class="kb-collection-list">\n' + "\n".join(cards) + "\n</div>")
+            catalog = '<div class="kb-collection-list">\n' + "\n".join(cards) + "\n</div>"
+            body.append('<details class="kb-path-option"><summary>All courses</summary>' + catalog + '</details>'
+                        if has_tracks else catalog)
         else:
             body.append("<p>No courses yet.</p>")
         sections.append(
@@ -962,7 +980,7 @@ def _curriculum_index_qmd(
     return (
         "---\n"
         "title: curriculum\n"
-        "subtitle: Study paths by school. Start with one question and follow it through.\n"
+        "subtitle: Study paths by school. Follow your next lesson in each track.\n"
         "aliases: [/collections/index.html]\n"
         "page-layout: full\n"
         "body-classes: kb-section-index\n"
@@ -1075,10 +1093,10 @@ def _lesson_page_qmd(
         links.append(_lesson_sequence_link(col.lessons[index + 1], previous=False))
     else:
         links.append('<a rel="up" href="index.html">Return to course overview →</a>')
-    doc.append(
-        '```{=html}\n<nav class="kb-lesson-sequence" aria-label="Lesson sequence">'
-        + "".join(links) + "</nav>\n```"
-    )
+    track_navigation = render_track_navigation(learning_state, col.id, lesson.id) if learning_state else ""
+    doc.append('```{=html}\n' + (track_navigation or (
+        '<nav class="kb-lesson-sequence" aria-label="Lesson sequence">' + "".join(links) + '</nav>'
+    )) + '\n```')
     fm = yaml.safe_dump(meta_fields, sort_keys=False, allow_unicode=True).strip()
     return f"---\n{fm}\n---\n\n" + "\n\n".join(doc) + "\n"
 
@@ -1659,24 +1677,48 @@ def _invoke_quarto(stage_dir: Path, target: str | None = None, *, quiet: bool = 
     cmd = [quarto_bin, "render"]
     if target is not None:
         cmd.append(target)
+    cmd.append("--no-clean")
 
     env = os.environ.copy()
     env["QUARTO_PYTHON"] = sys.executable
 
-    proc = subprocess.run(
-        cmd,
-        cwd=stage_dir,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err_text = (proc.stderr or proc.stdout or "").strip()
-        raise PresentationError(f"Quarto render failed (exit {proc.returncode}):\n{err_text}")
-    if not quiet and proc.stdout.strip():
-        # Quarto writes progress to stderr; only surface errors above
-        pass
+    start = monotonic()
+    output: list[str] = []
+    progress_line = False
+    with subprocess.Popen(
+        cmd, cwd=stage_dir, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, bufsize=1,
+    ) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            output.append(line)
+            if quiet:
+                continue
+            clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line).strip()
+            match = re.match(r"\[\s*(\d+)\s*/\s*(\d+)\]\s*(.*)", clean)
+            if match:
+                done, total = int(match[1]), int(match[2])
+                filled = round(18 * done / max(total, 1))
+                bar = "━" * filled + "─" * (18 - filled)
+                message = f"  {bar} {done}/{total} · {monotonic() - start:.1f}s · {match[3]}"
+                if sys.stderr.isatty():
+                    width = shutil.get_terminal_size().columns
+                    visible = message[:max(1, width - 1)]
+                    visible = visible.replace(bar, paint(bar, "cyan"), 1)
+                    print("\r\x1b[2K" + visible, end="", file=sys.stderr, flush=True)
+                    progress_line = True
+                else:
+                    status(message)
+            elif "WARN" in clean or "ERROR" in clean:
+                if progress_line:
+                    print(file=sys.stderr)
+                    progress_line = False
+                status(clean)
+        returncode = proc.wait()
+    if progress_line:
+        print(file=sys.stderr)
+    if returncode != 0:
+        raise PresentationError(f"Quarto render failed (exit {returncode}):\n{''.join(output).strip()}")
 
 
 def render_project_showcase(
@@ -1732,6 +1774,9 @@ def render_project_showcase(
             print(f"[WARN] {warn}")
 
     stage_dir = paths.quarto_stage_dir
+    # A targeted showcase render bypasses the full-site dependency manifest.
+    # Recheck the complete site on the next build rather than certify stale HTML.
+    (paths.build_dir / "site-manifest.json").unlink(missing_ok=True)
     has_bib = _write_site_scaffold(stage_dir, paths, repo)
     learning_state = (
         project_learning(repo, sessions)
@@ -1787,6 +1832,7 @@ def render_all_showcases(
     auto_run: bool = False,
     open_browser: bool = False,
     quiet: bool = False,
+    full: bool = False,
 ) -> RenderResult:
     """Render the searchable/tag-filterable Quarto grid hub and all project showcases."""
     root = root.resolve()
@@ -1802,82 +1848,80 @@ def render_all_showcases(
         if repo.curriculum is not None:
             learning_state = project_learning(repo, sessions)
 
-    stage_dir = paths.quarto_stage_dir
-    if stage_dir.exists():
-        shutil.rmtree(stage_dir)
-    has_bib = _write_site_scaffold(stage_dir, paths, repo)
+    site_build = SiteBuild(paths.build_dir, full=full, quiet=quiet)
+    status("[STAGE] Preparing site inputs…", quiet=quiet)
+    with site_build as stage_dir:
+        has_bib = _write_site_scaffold(stage_dir, paths, repo)
 
-    rendered_projects: list[str] = []
-    placeholder_projects: list[str] = []
-    all_warnings: list[str] = []
-    listing_entries: list[dict[str, Any]] = []
-    project_thumbnails: dict[str, str | None] = {}
+        rendered_projects: list[str] = []
+        placeholder_projects: list[str] = []
+        all_warnings: list[str] = []
+        listing_entries: list[dict[str, Any]] = []
+        project_thumbnails: dict[str, str | None] = {}
 
-    for project in repo.projects:
-        if project.presentation is None:
-            if not project.featured:
-                project_dir = stage_dir / "projects" / project.id
-                project_dir.mkdir(parents=True, exist_ok=True)
-                fm = yaml.safe_dump({"title": project.title}, allow_unicode=True).strip()
-                (project_dir / "index.qmd").write_text(
-                    f"---\n{fm}\n---\n\n[Browse source files](source.html)\n", encoding="utf-8",
-                )
-            continue
+        for project in repo.projects:
+            if project.presentation is None:
+                if not project.featured:
+                    project_dir = stage_dir / "projects" / project.id
+                    project_dir.mkdir(parents=True, exist_ok=True)
+                    fm = yaml.safe_dump({"title": project.title}, allow_unicode=True).strip()
+                    (project_dir / "index.qmd").write_text(
+                        f"---\n{fm}\n---\n\n[Browse source files](source.html)\n", encoding="utf-8",
+                    )
+                continue
 
-        missing, warnings, latest_date = _check_required_stage_outputs(root, project)
-        if missing and auto_run and project.presentation.requires_stages:
-            for req_stage in project.presentation.requires_stages:
-                run_project(root, project.id, stage=req_stage, quiet=quiet)
             missing, warnings, latest_date = _check_required_stage_outputs(root, project)
+            if missing and auto_run and project.presentation.requires_stages:
+                for req_stage in project.presentation.requires_stages:
+                    run_project(root, project.id, stage=req_stage, quiet=quiet)
+                missing, warnings, latest_date = _check_required_stage_outputs(root, project)
 
-        all_warnings.extend(warnings)
-        if not quiet:
-            for warn in warnings:
-                print(f"[WARN] {warn}")
+            all_warnings.extend(warnings)
+            if not quiet:
+                for warn in warnings:
+                    print(f"[WARN] {warn}")
 
-        categories = list(dict.fromkeys(project.tags))
-        if missing:
-            thumb_rel = _stage_project(
-                root,
-                stage_dir,
-                project,
-                repo,
-                has_bib=has_bib,
-                placeholder_reasons=missing,
-                sessions=sessions,
-            )
-            placeholder_projects.append(project.id)
-            categories.append("not-run")
-        else:
-            thumb_rel = _stage_project(
-                root,
-                stage_dir,
-                project,
-                repo,
-                has_bib=has_bib,
-                sessions=sessions,
-            )
-            rendered_projects.append(project.id)
+            categories = list(dict.fromkeys(project.tags))
+            if missing:
+                thumb_rel = _stage_project(
+                    root,
+                    stage_dir,
+                    project,
+                    repo,
+                    has_bib=has_bib,
+                    placeholder_reasons=missing,
+                    sessions=sessions,
+                )
+                placeholder_projects.append(project.id)
+                categories.append("not-run")
+            else:
+                thumb_rel = _stage_project(
+                    root,
+                    stage_dir,
+                    project,
+                    repo,
+                    has_bib=has_bib,
+                    sessions=sessions,
+                )
+                rendered_projects.append(project.id)
 
-        project_thumbnails[project.id] = thumb_rel
-        entry: dict[str, Any] = {
-            "path": f"{project.id}/index.html",
-            "title": project.title,
-            "description": project.summary,
-            "categories": categories,
-        }
-        if latest_date:
-            entry["date"] = latest_date
-        if thumb_rel:
-            entry["image"] = f"../{thumb_rel}"
-        if project.featured:
-            listing_entries.append(entry)
+            project_thumbnails[project.id] = thumb_rel
+            entry: dict[str, Any] = {
+                "path": f"{project.id}/index.html",
+                "title": project.title,
+                "description": project.summary,
+                "categories": categories,
+            }
+            if latest_date:
+                entry["date"] = latest_date
+            if thumb_rel:
+                entry["image"] = f"../{thumb_rel}"
+            if project.featured:
+                listing_entries.append(entry)
 
-    _stage_notes_and_collections(root, stage_dir, repo, has_bib=has_bib, learning_state=learning_state)
-    _write_hub_files(stage_dir, repo, listing_entries, project_thumbnails, learning_state)
-    if paths.site_dir.exists():
-        shutil.rmtree(paths.site_dir)
-    _invoke_quarto(stage_dir, target=None, quiet=quiet)
+        _stage_notes_and_collections(root, stage_dir, repo, has_bib=has_bib, learning_state=learning_state)
+        _write_hub_files(stage_dir, repo, listing_entries, project_thumbnails, learning_state)
+        site_build.render(_invoke_quarto)
 
     hub_html = paths.site_dir / "index.html"
     if not hub_html.is_file():
@@ -1893,6 +1937,8 @@ def render_all_showcases(
                 paths.site_dir / "projects" / project.id / "source.html",
             )
 
+    site_build.commit()
+
     if open_browser:
         webbrowser.open(hub_html.as_uri())
 
@@ -1902,4 +1948,6 @@ def render_all_showcases(
         rendered_projects=rendered_projects,
         placeholder_projects=placeholder_projects,
         warnings=all_warnings,
+        rebuilt_pages=site_build.rebuilt,
+        reused_pages=site_build.reused,
     )

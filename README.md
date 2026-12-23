@@ -7,26 +7,25 @@ A personal local-first knowledge base built for efficient reading, writing, and 
 ## Start learning
 
 Build with `kb build` and open [`build/site/index.html`](build/site/index.html).
-Pick any of the four schools in [`curriculum.yaml`](curriculum.yaml). They run in parallel:
+The AI Engineering roadmap in [`curriculum.yaml`](curriculum.yaml) supports two parallel tracks:
 
-| Topic | First question |
+| Track | First lesson |
 |---|---|
-| Computer Systems | [Where did the elapsed time go?](build/site/curriculum/performance-engineering/lesson-wall-and-cpu-time.html) |
-| Machine Intelligence | [What happens in one language-model training step?](build/site/curriculum/neural-computation/lesson-one-training-step.html) |
-| Agentic Systems | [Can a harness change outcomes with the same policy?](build/site/curriculum/agent-execution-and-evaluation/lesson-agent-policy-and-harness.html) |
-| Deep Reinforcement Learning | [Why does one update change an unvisited state's value?](build/site/curriculum/deep-rl/lesson-neural-value-estimates.html) |
+| Model Foundations | [Information Theory & Statistical Foundations](build/site/curriculum/phase-01/lesson-week-001.html) |
+| Practical Engineering | [Python Execution, Concurrency & Debugging](build/site/curriculum/phase-01/lesson-week-004.html) |
 
-**Continue learning** remembers a place for each topic. Open [**curriculum**](build/site/curriculum/index.html) to
+**Continue learning** suggests one lesson per track, with independent progress. Open [**curriculum**](build/site/curriculum/index.html) to
 browse the full paths and [**learning board**](build/site/curriculum/board.html) to see lessons by state.
-Each school has a main path. Skim the abstracts on a course page, then open
+The curriculum shows both tracks side by side; the full sequential roadmap and electives remain available below.
+Lesson navigation follows the lesson's track, including across phase boundaries. Skim the abstracts on a course page, then open
 a **Lesson** to read the walkthrough and try its **Exercise**. Use **Resources**
-only for further reading. **Up next** keeps each path
-together, with unchosen options last. Log work in an optional path to follow
+only for further reading. **Up next** alternates between the configured tracks,
+with unchosen options last. Log work in an optional path to follow
 it; when it's finished, resume the main one. Drag a lesson or use its arrow
 buttons to reorder it locally in this browser. Reset restores path order.
 The **?** next to the theme toggle opens a one-page guide.
 
-In a chat with this repo open, try: **“ML101, Guide mode. I have 20 minutes.
+In a chat with this repo open, try: **“Model Foundations, Guide mode. I have 20 minutes.
 Ask for my prediction before showing the code.”** The
 [learner profile](learning/profile.md) and [tutor instructions](learning/pedagogy.md)
 give the assistant context. Afterwards, ask it to record what you worked out
@@ -87,6 +86,13 @@ actions free of private details if you share a build.
 `curriculum.yaml` orders schools and their `paths`. Each path has a `title`,
 an `outcome` and ordered `courses`. The first path is the main one; `start`
 names its first authored course. A flat `courses` list is still supported.
+Optional school `tracks` define parallel routes. Each has an `id`, `title`,
+`description`, and ordered `lessons` containing existing `course-id/lesson-id`
+references. A lesson can appear in one track position; content stays in its
+authored collection. Track progress comes from the same private session log.
+Unfinished work resumes first, then the first remaining lesson in track order.
+Home, Curriculum, the board queue, lesson navigation, and `kb learn next`
+use these routes. Unassigned lessons remain available in the full catalog.
 For a planned course, keep its
 `id`, `code`, `title` and `question` there. When ready to author it, create
 `collections/<id>.yaml` with the course title, objective and ordered `lessons`
@@ -194,6 +200,15 @@ kb show --all
 kb show my-project --no-open
 kb build
 ```
+
+`kb build` and `kb show --all` reuse unchanged HTML and render only changed
+pages. Content fingerprints include generated links, backlinks, listings and
+learning state; shared navigation, theme, bibliography or asset changes rebuild
+the affected site. The terminal shows render progress, reused page counts and
+timings. The first build fills the cache; use `kb build --full` to force a clean
+render, or `kb build --skip-site` for validation and indexing only. `--json`
+suppresses progress and includes `rebuilt_pages` and `reused_pages` in the site
+result. Caches stay under the regenerable `build/` directory.
 
 Project manifests support `featured: true | false`. New projects scaffold with
 `featured: false`; set this to true to show a project with a presentation on Home

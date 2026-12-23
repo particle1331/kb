@@ -102,6 +102,9 @@ def render_learning_home(state: dict) -> str:
 
     blocks = []
     for school in state["schools"]:
+        if school.get("tracks"):
+            blocks.extend(_track_card(track) for track in school["tracks"])
+            continue
         if row := school["next"]:
             title = _text(row["title"])
             action = _text(row["next_action"] or "") or title
@@ -137,6 +140,91 @@ def render_learning_home(state: dict) -> str:
   {review}
   {_render_activity(state["activity"], date.fromisoformat(state["today"]))}
 </section>"""
+
+
+def _track_card(track: dict, *, from_curriculum: bool = False) -> str:
+    row = track["next"]
+    if row:
+        action = "Continue" if row["phase"] != "up-next" else "Start"
+        link = (f'<a class="kb-learning-action" href="{_lesson_href(row, from_board=from_curriculum)}">'
+                f'{_text(row["title"])}</a>')
+        detail = row["next_action"] or row["objective"]
+    else:
+        action, link, detail = "Complete", '<p>Track complete</p>', "All lessons in this track are done."
+    return (
+        f'<li class="kb-track-card" data-track="{_text(track["id"])}">'
+        f'<p class="kb-learning-meta">{_text(track["title"])}</p>'
+        f'<p class="kb-track-action">{action}</p>{link}'
+        f'<p class="kb-learning-meta">{_text(detail)}</p>'
+        f'<div class="kb-track-coverage"><progress aria-label="{_text(track["title"])} coverage" '
+        f'max="{track["total"]}" value="{track["done"]}"></progress>'
+        f'<span>{track["done"]} / {track["total"]} done</span></div></li>'
+    )
+
+
+def render_curriculum_tracks(school: dict, state: dict) -> str:
+    """Two independent routes through canonical lessons, grouped by course."""
+    tracks = school.get("tracks", [])
+    if not tracks:
+        return ""
+    columns = []
+    for track in tracks:
+        groups: dict[str, list[tuple[int, dict]]] = {}
+        upcoming = track["next"]
+        for position, key in enumerate(track["lessons"], 1):
+            row = state["lessons"][key]
+            groups.setdefault(row["course_id"], []).append((position, row))
+        outline = []
+        for course_id, rows in groups.items():
+            current = upcoming and upcoming["course_id"] == course_id
+            done = sum(row["phase"] == "done" for _, row in rows)
+            items = []
+            for pos, row in rows:
+                is_next = upcoming and (row["course_id"], row["lesson_id"]) == (upcoming["course_id"], upcoming["lesson_id"])
+                status = "Next" if is_next else dict(_PHASES)[row["phase"]]
+                items.append(
+                    f'<li value="{pos}"{" class=kb-track-next" if is_next else ""}>'
+                    f'<a href="{_lesson_href(row, from_board=True)}">{_text(row["title"])}</a>'
+                    f'<small>{status}</small></li>'
+                )
+            outline.append(
+                f'<details class="kb-track-group"{" open" if current else ""}>'
+                f'<summary>{_text(rows[0][1]["course_title"])}'
+                f'<span>{done} / {len(rows)} done</span></summary>'
+                f'<ol>{"".join(items)}</ol></details>'
+            )
+        columns.append(
+            f'<section id="track-{_text(school["id"])}-{_text(track["id"])}">'
+            f'<h3>{_text(track["title"])}</h3><p class="kb-learning-meta">{_text(track["description"])}</p>'
+            f'<ul class="kb-learning-list">{_track_card(track, from_curriculum=True)}</ul>'
+            f'{"".join(outline)}</section>'
+        )
+    return ('<div class="kb-learning"><p>Move through both tracks at your own pace. '
+            'Each track keeps its own next lesson.</p><div class="kb-track-columns">'
+            + "".join(columns) + '</div></div>')
+
+
+def render_track_navigation(state: dict, course_id: str, lesson_id: str) -> str:
+    key = f"{course_id}/{lesson_id}"
+    for school in state["schools"]:
+        for track in school.get("tracks", []):
+            if key not in track["lessons"]:
+                continue
+            position = track["lessons"].index(key)
+            links = []
+            for offset, label, rel in ((-1, "← Previous in track", "prev"), (1, "Next in track →", "next")):
+                index = position + offset
+                if 0 <= index < len(track["lessons"]):
+                    row = state["lessons"][track["lessons"][index]]
+                    links.append(f'<a rel="{rel}" href="../{_lesson_href(row, from_board=True)}">'
+                                 f'<small>{label}</small>{_text(row["title"])}</a>')
+            href = f'../index.html#track-{_text(school["id"])}-{_text(track["id"])}'
+            if position + 1 == len(track["lessons"]):
+                links.append(f'<a rel="up" href="{href}">Return to track overview →</a>')
+            return (f'<p class="kb-track-position"><a href="{href}">{_text(track["title"])}</a>'
+                    f' · {position + 1} of {track["total"]}</p>'
+                    '<nav class="kb-lesson-sequence" aria-label="Track sequence">' + "".join(links) + '</nav>')
+    return ""
 
 
 def _interleave_courses(rows: list[dict]) -> list[dict]:
@@ -528,6 +616,82 @@ LEARNING_CSS = r"""
 .kb-learning-continue li {
   padding: 0.65rem 0;
   border-bottom: 1px solid var(--kb-border);
+}
+.kb-track-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  margin-block: 1.25rem;
+}
+.kb-track-columns h3 {
+  margin-top: 0;
+  font-size: 1.2rem;
+}
+.kb-track-card {
+  padding: 1rem !important;
+  background: var(--kb-surface);
+  border: 1px solid var(--kb-border);
+}
+.kb-learning-continue {
+  row-gap: 1rem;
+  margin-top: 0.85rem !important;
+}
+.kb-track-action {
+  margin: 0.7rem 0 0;
+  font-size: 0.75rem;
+  color: var(--kb-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.kb-track-coverage {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 1rem;
+  color: var(--kb-muted);
+  font-size: 0.8rem;
+}
+.kb-track-coverage progress {
+  flex: 1;
+  min-width: 0;
+  height: 0.35rem;
+  accent-color: var(--kb-link);
+}
+.kb-track-group {
+  border-bottom: 1px solid var(--kb-border);
+}
+.kb-track-group summary {
+  padding-block: 0.8rem;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+.kb-track-group summary span {
+  display: block;
+  margin-left: 1rem;
+  color: var(--kb-muted);
+  font-size: 0.78rem;
+}
+.kb-track-group ol {
+  padding-left: 1.8rem;
+}
+.kb-track-group li {
+  padding: 0.45rem 0.3rem;
+  font-size: 0.88rem;
+}
+.kb-track-group li small {
+  display: block;
+  color: var(--kb-muted);
+}
+.kb-track-next {
+  background: var(--kb-surface);
+}
+.kb-track-position {
+  margin-top: 2rem;
+  font-size: 0.85rem;
+  color: var(--kb-muted);
+}
+@media (max-width: 767.98px) {
+  .kb-track-columns { grid-template-columns: minmax(0, 1fr); }
 }
 .kb-learning-continue h3,
 .kb-learning-activity h3,

@@ -164,12 +164,21 @@ class CourseEntry:
 
 
 @dataclass(frozen=True)
+class StudyTrack:
+    id: str
+    title: str
+    description: str
+    lessons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class School:
     id: str
     title: str
     purpose: str
     start: str | None = None
     courses: tuple[CourseEntry, ...] = ()
+    tracks: tuple[StudyTrack, ...] = ()
 
     @property
     def paths(self) -> tuple[tuple[StudyPath | None, tuple[CourseEntry, ...]], ...]:
