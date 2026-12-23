@@ -1,0 +1,472 @@
+---
+id: optional-electives-week-110
+title: MISC10. Incremental On-Device Media Index
+status: active
+source_path: optional_electives/week110.md
+---
+# MISC10. Incremental On-Device Media Index
+
+- **Course:** [AI Engineering Applications](../ai-apps/README.md)
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+On-device media search has to stay correct and cheap while the library it
+indexes grows continuously, and the naive full-rebuild-on-every-import design
+throws away almost all of its prior work each time. This week builds the
+incremental indexing pipeline that real photo apps rely on: content-hash
+deduplication so unchanged files are never re-embedded, embedding only new or
+modified items, incrementally inserting them into a persistent ANN index (and
+incrementally updating the face-cluster assignments), with all index state
+durable across runs rather than rebuilt in memory. The incremental re-index cost
+in wall-clock time and compute is benchmarked against a from-scratch rebuild
+across a sequence of import batches as the library grows, and query results are
+verified to match those of a full rebuild so the speedup is not bought with
+staleness. The result is the cost-versus-rebuild curve that makes on-device
+media indexing viable at real library sizes, plus a correctness check proving
+incremental and full indexes agree.
+
+## Prerequisites
+
+- Course-level: see [Applications prerequisites](../ai-apps/README.md#prerequisites).
+- Comfort with nearest-neighbor / ANN search over embeddings — you should already
+  understand what an approximate index buys you and what "recall@k" means. If a
+  cross-modal image↔text encoder and a face-embedding + clustering pipeline are
+  unfamiliar, treat them here as black boxes that turn a file into a vector (or a
+  set of face vectors); this week is about the *lifecycle* of those vectors, not
+  how they're produced.
+- Basic SQLite (or any embedded key-value / relational store) and file I/O in
+  Python. You need durable state, not a database course.
+- A working mental model of **content addressing** (hashing bytes to identity)
+  and **idempotency** (running the same import twice changes nothing).
+
+## The one idea this week
+
+Every naive media indexer is an implicit pure function:
+
+$$\text{index} = f(\text{library})$$
+
+Recomputed in full on every change. The whole cost problem is that $f$ is
+$O(N)$ in embedding work but the *change* between two runs is $O(\Delta)$, where
+$\Delta \ll N$. Incremental indexing replaces the pure recompute with a
+**stateful update**:
+
+$$\text{index}_{t+1} = g(\text{index}_t,\ \text{diff}(\text{library}_{t+1},\ \text{library}_t))$$
+
+The engineering is entirely in making $g$ *equivalent* to $f$ while touching only
+$\Delta$. Three sub-problems fall out of that requirement, and the week is
+organized around them:
+
+1. **Identity & change detection** — decide, cheaply and correctly, which files
+   are new, modified, unchanged, or deleted since last run. This is where
+   content hashing earns its place: file paths and mtimes lie (copies, moves,
+   touch-without-edit, re-exports), content hashes don't.
+2. **Durable, mutable index state** — an ANN index and cluster assignments that
+   persist to disk, load back, and accept inserts/deletes without a rebuild.
+3. **Equivalence under mutation** — proving the incrementally-maintained index
+   answers queries identically (within the ANN's own approximation) to one built
+   from scratch on the same final library.
+
+Keep those three separable. The benchmark at the end measures (1)+(2); the
+correctness check defends (3).
+
+## Concepts and definitions
+
+### Content-hash deduplication
+
+Compute a hash of the file's *bytes* (e.g. `blake2b` or `sha256`) as its
+content identity. Two consequences:
+
+- **Dedup across the library.** If the same photo exists at two paths, it embeds
+  once. The index stores one vector per distinct content hash; paths are a
+  many-to-one attribute of that content.
+- **Change detection without re-reading everything.** You still need a cheap
+  first-pass filter, because hashing every byte of every file on every run is
+  itself $O(N)$ in I/O. The standard trick is a two-tier check: a stat-based
+  quickcheck (path + size + mtime) decides whether a file *might* have changed;
+  only candidates that fail the quickcheck get their bytes re-hashed. Formally,
+  quickcheck is allowed false positives (re-hash something unchanged — wasteful
+  but safe) but **must never have false negatives** (skip a genuinely changed
+  file — that corrupts the index silently).
+
+State the invariant plainly and hold to it: *an item is re-embedded iff its
+content hash is not already present in the store.*
+
+### The item lifecycle
+
+Model each media item's state transitions explicitly rather than inferring them
+ad hoc:
+
+| Transition | Trigger | Index action |
+| --- | --- | --- |
+| **New** | content hash unseen | embed, insert vector, assign clusters |
+| **Unchanged** | hash present, still on disk | no-op (the whole point) |
+| **Modified** | path seen, content hash changed | treat old hash as deleted + new hash as new |
+| **Moved / renamed** | content hash present, new path | metadata-only update, no re-embed |
+| **Deleted** | previously indexed hash no longer reachable | remove (or tombstone) vector + cluster membership |
+
+"Modified" is deliberately decomposed into delete-then-add so you have exactly
+one insert path and one delete path to get right.
+
+### Durable ANN index that supports mutation
+
+Plain flat search trivially supports append and is a fine correctness oracle,
+but the point is an **approximate** index (HNSW / IVF) that stays cheap to query
+as $N$ grows. Two properties you must handle that a rebuild-from-scratch design
+never has to:
+
+- **Incremental insert.** HNSW inserts naturally (it's built by successive
+  insertion); IVF needs assignment to a centroid list. Persist the graph/lists to
+  disk and reload, don't rebuild in RAM.
+- **Delete.** Most ANN libraries don't truly delete from the graph. The standard
+  production answer is a **tombstone + filter**: mark the id removed, skip it in
+  results, and periodically **compact** (rebuild) once the tombstone fraction
+  crosses a threshold $\tau$. That compaction is the *one* place a bounded
+  rebuild is legitimate — track its amortized cost, don't pretend it's free.
+
+You must keep a stable mapping between ANN internal ids, content hashes, and item
+metadata, and that mapping is itself durable state.
+
+### Incremental clustering
+
+Face-cluster (or any grouping) assignments are the harder half of equivalence,
+because clustering is *global*: adding one face can, in principle, merge two
+previously separate clusters. Two honest options, pick one and state its
+tradeoff:
+
+- **Assign-to-existing (approximate).** New embeddings attach to the nearest
+  existing cluster above a threshold, or seed a new cluster otherwise. Cheap and
+  truly incremental, but can drift from what a full re-cluster would produce —
+  which is exactly a thing your correctness check should quantify, not hide.
+- **Dirty-region recluster (exact-ish).** Only recluster the neighborhood
+  affected by new points (points within radius $r$ of any insert), leaving the
+  rest of the assignment fixed. More faithful to a full recluster, more
+  bookkeeping.
+
+Whichever you choose, the cluster→member mapping is durable state that updates in
+place.
+
+### Why equivalence is non-trivial
+
+Note up front that an approximate index is *allowed* to disagree with brute force
+by its own approximation error. So "incremental == full rebuild" cannot mean
+byte-identical result sets in general. Define equivalence at two levels:
+
+- **Exact** for the flat/oracle index: incremental and full must return identical
+  top-$k$ id sets for every query.
+- **Statistical** for the ANN index: incremental and full (both approximate)
+  must agree within a small tolerance — e.g. top-$k$ overlap $\geq 1-\epsilon$ —
+  and both must track the flat oracle's recall. Insertion *order* changes an HNSW
+  graph, so demanding bit-equality between two HNSW builds is the wrong test;
+  demanding equal recall-vs-oracle is the right one.
+
+## What you're building
+
+A local CLI/library that ingests a directory of media in batches and maintains a
+persistent search index across runs. No network, no GPU, no hosted anything.
+
+```
+week18-incremental-index/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # only if you add any config; no secrets needed
+├── src/
+│   └── mediaindex/
+│       ├── __init__.py
+│       ├── hashing.py           # content hash + stat-quickcheck
+│       ├── manifest.py          # durable record of what's indexed (SQLite)
+│       ├── scanner.py           # walk library, emit ItemChange diff
+│       ├── embedder.py          # file -> vector(s); black-box model wrapper
+│       ├── ann/
+│       │   ├── __init__.py
+│       │   ├── base.py          # AnnIndex protocol (insert/delete/query/save/load)
+│       │   ├── flat.py          # exact oracle index
+│       │   └── hnsw.py          # persistent approximate index + tombstones
+│       ├── clusters.py          # incremental cluster maintenance
+│       ├── indexer.py           # orchestrates a reindex pass (the g() function)
+│       └── query.py             # search API over the live index
+├── bench/
+│   ├── make_library.py          # synthesize a growing library of import batches
+│   ├── bench_incremental.py     # incremental vs full-rebuild cost curve
+│   └── check_equivalence.py     # incremental vs full result agreement
+├── tests/
+│   ├── test_hashing.py
+│   ├── test_scanner_diff.py
+│   ├── test_lifecycle.py        # new/unchanged/modified/moved/deleted
+│   ├── test_persistence.py      # save -> load -> query round-trips
+│   └── test_idempotency.py      # re-import same batch => zero embeddings
+└── data/
+    └── index/                   # durable index state (gitignored)
+```
+
+### Key stub interfaces
+
+Give yourself the contracts first, then fill them. Bodies are intentionally left
+open.
+
+```python
+# hashing.py
+from pathlib import Path
+
+def content_hash(path: Path, *, chunk_size: int = 1 << 20) -> str:
+    """Stream the file's bytes and return a hex digest (blake2b/sha256).
+
+    Must read the file in chunks — media files are large and you index many.
+    """
+    ...
+
+def quickcheck_key(path: Path) -> tuple[int, int]:
+    """Cheap change signal: (size_bytes, mtime_ns). May false-positive, must
+    never false-negative vs. a real content change. See manifest.needs_rehash."""
+    ...
+```
+
+```python
+# manifest.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class ItemRecord:
+    content_hash: str
+    paths: tuple[str, ...]        # all paths sharing this content
+    size: int
+    mtime_ns: int
+    ann_id: int                   # stable id inside the ANN index
+    # ...embedding dim / cluster ids / tombstoned flag as needed
+
+class Manifest:
+    """Durable source of truth for what is currently indexed. Backed by SQLite
+    so it survives process exit and can be queried without loading vectors."""
+
+    def open(self, path) -> "Manifest": ...
+    def get(self, content_hash: str) -> ItemRecord | None: ...
+    def needs_rehash(self, path, qc_key: tuple[int, int]) -> bool: ...
+    def upsert(self, record: ItemRecord) -> None: ...
+    def tombstone(self, content_hash: str) -> None: ...
+    def all_active_hashes(self) -> set[str]: ...
+    # TODO: transactions — a crashed reindex must not leave manifest and ANN
+    # index disagreeing. Decide your consistency story (WAL, single commit).
+```
+
+```python
+# scanner.py
+from enum import Enum
+from dataclasses import dataclass
+
+class ChangeKind(Enum):
+    NEW = "new"
+    UNCHANGED = "unchanged"
+    MODIFIED = "modified"
+    MOVED = "moved"
+    DELETED = "deleted"
+
+@dataclass(frozen=True)
+class ItemChange:
+    kind: ChangeKind
+    path: str | None
+    content_hash: str | None      # None until hashed (for NEW/MODIFIED candidates)
+
+def diff_library(root, manifest: "Manifest") -> list[ItemChange]:
+    """Walk `root`, apply the two-tier quickcheck→hash filter against the
+    manifest, and emit exactly one ItemChange per logical change.
+
+    Invariant: an UNCHANGED item is never hashed twice and never re-embedded.
+    """
+    ...  # TODO: reconcile deletes (manifest hashes not seen on disk this pass)
+```
+
+```python
+# ann/base.py
+from typing import Protocol
+import numpy as np
+
+class AnnIndex(Protocol):
+    def insert(self, ann_id: int, vector: np.ndarray) -> None: ...
+    def delete(self, ann_id: int) -> None: ...            # tombstone for HNSW
+    def query(self, vector: np.ndarray, k: int) -> list[tuple[int, float]]: ...
+    def maybe_compact(self) -> bool:
+        """Rebuild if tombstone fraction exceeds threshold. Return whether it did."""
+        ...
+    def save(self, path) -> None: ...
+    @classmethod
+    def load(cls, path) -> "AnnIndex": ...
+```
+
+```python
+# indexer.py
+class Indexer:
+    """The g(index_t, diff) function. One reindex pass = scan, embed only what
+    changed, mutate ANN + clusters + manifest, persist, done."""
+
+    def reindex(self, root) -> "ReindexStats":
+        # 1. changes = diff_library(root, self.manifest)
+        # 2. for NEW/MODIFIED: embed, insert into ANN, update clusters
+        # 3. for DELETED/old-side-of-MODIFIED: tombstone in ANN + manifest
+        # 4. for MOVED: metadata-only manifest update (NO embed)
+        # 5. ann.maybe_compact(); persist everything atomically
+        ...
+
+@dataclass
+class ReindexStats:
+    scanned: int
+    hashed: int
+    embedded: int          # the number that must stay ~= len(delta), not N
+    inserted: int
+    deleted: int
+    compacted: bool
+    wall_seconds: float
+```
+
+## Build path
+
+Work in this order so each milestone is independently testable and you never have
+two unproven things at once.
+
+1. **Hashing + quickcheck** (`hashing.py`, `test_hashing.py`). Chunked content
+   hash; stat-based quickcheck. Prove: same bytes → same hash, one changed byte →
+   different hash, quickcheck flags a real edit.
+2. **Manifest** (`manifest.py`, `test_persistence.py`). SQLite-backed record of
+   indexed items. Prove it survives a process restart (open, write, close, reopen,
+   read back).
+3. **Scanner diff** (`scanner.py`, `test_scanner_diff.py`, `test_lifecycle.py`).
+   Turn a directory + manifest into a list of `ItemChange`. This is the trickiest
+   pure-logic component — cover new/unchanged/modified/moved/deleted, plus the
+   duplicate-content case, with table-driven tests.
+4. **Flat oracle index** (`ann/flat.py`). Exact brute-force search with
+   insert/delete/save/load. It's your ground truth for everything after.
+5. **Persistent ANN** (`ann/hnsw.py`). Approximate index with durable graph,
+   tombstone deletes, and `maybe_compact`. Verify save→load→query round-trips.
+6. **Incremental clusters** (`clusters.py`). Pick assign-to-existing *or*
+   dirty-region recluster; maintain the cluster→member map in the manifest.
+7. **Indexer orchestration** (`indexer.py`). Wire the diff to ANN + cluster +
+   manifest mutations in one pass, with `ReindexStats`. Add
+   `test_idempotency.py`: re-running `reindex` on an unchanged library must report
+   `embedded == 0`.
+8. **Query API** (`query.py`). Search the live index; filter tombstones; map ANN
+   ids back to paths via the manifest.
+9. **Benchmark + equivalence harness** (`bench/`). The deliverable — see below.
+
+A reasonable slice: milestones 1–3 are one sitting (all pure logic + tests), 4–8
+the core build, 9 the writeup. Keep the flat oracle around the whole time; it's
+the cheapest bug-finder you have.
+
+## Benchmark: incremental cost vs. full rebuild
+
+This is the checkable artifact. It must produce the cost-versus-rebuild curve the
+abstract claims, and the correctness check that keeps that speedup honest.
+
+### Methodology
+
+- **Synthetic growing library** (`bench/make_library.py`). Generate a sequence of
+  $B$ import batches. You don't need real photos — deterministic pseudo-random
+  vectors standing in for embeddings are fine and keep the week $0. Each batch
+  adds $m$ new items plus a controlled mix of the other lifecycle events
+  (duplicates, a few modifications, a few moves, a few deletes) so the diff logic
+  is actually exercised, not just the happy append path. Fix the RNG seed.
+- **Two indexers over the same batch sequence:**
+  - *Incremental*: after each batch, call `reindex` once; it may only touch
+    $\Delta$.
+  - *Full rebuild*: after each batch, discard state and build the index from the
+    entire library so far.
+- **Measure, per batch $i$ (library size $N_i$):** wall-clock seconds, number of
+  items embedded, and peak memory for each strategy. Embedded-count is the
+  cleanest compute proxy and immune to machine noise — report it alongside
+  wall-clock.
+
+### Expected shape of the result
+
+A table and a plot with library size $N_i$ on the x-axis and cost on the y-axis:
+
+| $N_i$ | full embed | incr embed | full sec | incr sec | tombstone % | compacted? |
+| ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| … | $\approx N_i$ | $\approx m$ | rising | flat-ish | … | occasionally |
+
+The shape you are trying to demonstrate:
+
+- Full rebuild cost grows roughly linearly: $C_\text{full}(N_i) = \Theta(N_i)$,
+  so cumulative cost over $B$ batches is $\Theta(B \cdot N) = \Theta(N^2 / m)$.
+- Incremental per-batch cost is roughly constant in $N$ — $C_\text{incr} =
+  \Theta(m)$ — punctuated by occasional compaction spikes when the tombstone
+  fraction crosses $\tau$. Cumulative incremental cost is $\Theta(N)$ plus
+  amortized compaction.
+- The **gap widens with $N$**: that divergence *is* the week's result. If your two
+  curves don't visibly separate, either the library isn't large enough or full
+  rebuild is secretly reusing work — investigate before declaring victory.
+
+Report compaction honestly: if you never delete, you never compact and the
+comparison flatters incremental unfairly. Include a delete-heavy variant so the
+amortized compaction cost shows up in the curve.
+
+### Correctness check (`bench/check_equivalence.py`)
+
+The speedup is only real if the answers are the same. After the final batch:
+
+- **Exact (flat oracle):** for a fixed query set, the incrementally-maintained
+  flat index and a freshly-built flat index must return **identical** top-$k$ id
+  sets. Any mismatch is a lifecycle bug (a missed delete, a stale duplicate, a
+  dropped insert) — not approximation. This test must be green before any ANN
+  number means anything.
+- **Statistical (ANN):** incremental-HNSW vs. full-HNSW top-$k$ overlap
+  $\geq 1-\epsilon$, and both within tolerance of the flat oracle's recall.
+  Because HNSW depends on insertion order, use recall-vs-oracle as the yardstick,
+  not build-identity.
+- **Cluster agreement:** compare incremental cluster assignments to a full
+  re-cluster with an assignment-invariant metric (adjusted Rand index or pairwise
+  F1). State your acceptance bar and whether your chosen incremental strategy
+  clears it; if assign-to-existing drifts, *report the drift* — that honesty is
+  the point of the check.
+
+Summarize as a short pass/fail block: exact-equivalence PASS, ANN overlap value,
+cluster ARI value, each against a stated threshold.
+
+## Running and testing
+
+```bash
+uv sync                                   # or: pip install -e .
+uv run pytest -q                          # lifecycle, persistence, idempotency
+
+uv run python bench/make_library.py --batches 20 --batch-size 500 --seed 0
+uv run python bench/bench_incremental.py  # emits the cost table + plot
+uv run python bench/check_equivalence.py  # exact + ANN + cluster agreement
+```
+
+Tests worth having green before you trust the benchmark:
+
+- `test_idempotency.py` — reindex an unchanged library: `embedded == 0`. If this
+  fails, the whole premise is broken.
+- `test_lifecycle.py` — every row of the lifecycle table, including
+  duplicate-content and moved-file cases.
+- `test_persistence.py` — kill and reload: query results identical before/after a
+  simulated restart. This is what "durable across runs" actually means.
+
+## Notes, security, and stretch goals
+
+- **Corruption safety.** A reindex that crashes mid-batch must not leave the ANN
+  index and manifest disagreeing (e.g. a vector inserted but its manifest row not
+  committed, so future runs never re-embed a half-indexed item). Decide your
+  consistency story — write-ahead the manifest and treat the ANN save as the
+  commit point, or make reindex re-derivable from the manifest — and test it by
+  interrupting a pass.
+- **No untrusted execution, minimal secrets.** This week runs no model output as
+  code and needs no API keys. If you add any config, ship `.env.example`, never a
+  real `.env`, and keep `data/index/` gitignored — a durable index of someone's
+  photo library is exactly the kind of state you don't commit.
+- **Path handling.** Treat filesystem paths from the scanner as untrusted input:
+  normalize, and don't follow symlinks out of the library root unless you mean to.
+- **Stretch:** a `--watch` mode that reindexes on filesystem events instead of a
+  full scan; a bounded LRU on decoded-image caches; measuring the crossover
+  library size at which incremental first beats a single cold full build (below
+  it, rebuild is genuinely simpler and you should say so).
+
+## Hardware, cost & subscriptions
+
+- **CPU-only, $0.** Embedding of newly imported items runs locally and the ANN
+  index is a local, on-disk structure; there are no hosted services and no GPU is
+  required. A GPU would only speed up bulk embedding of a *first* import and is
+  never needed for the steady-state incremental path this week is about — see the
+  course [hardware](../ai-apps/README.md#hardware-requirements) and
+  [cost](../ai-apps/README.md#cost--subscriptions) notes (Weeks 16–18 are the effectively
+  $0 local-media block).
+- You can run the entire benchmark on deterministic synthetic vectors, so no
+  media dataset download or storage budget is required to produce the result.

@@ -4,9 +4,25 @@ Atlas is useful if it helps the learner return to a question and solve something
 
 ## Before the session
 
-Read `learning/profile.md` and `curriculum.yaml`. Find the requested school or course and read its `collections/<id>.yaml`. For a request to resume, use `kb learn next [SCHOOL] --json`; omit `SCHOOL` to see all entries. Otherwise use the requested lesson or the course's `start`. Follow its material in `items`; read only the relevant context. Don't infer progress from files or Git history, and don't make the learner finish another school first.
+Read `learning/profile.md` and `curriculum.yaml`. Find the requested school or course and read its `collections/<id>.yaml`. For a request to resume, use `kb learn next [SCHOOL] --json`; omit `SCHOOL` to see all entries. Otherwise use the requested lesson, or lesson 1 if none was requested. The lesson in the manifest is the same one shown in the curriculum. Follow its attached notes only for relevant examples or when a legacy lesson has no inline body. Don't infer progress from files or Git history, and don't make the learner finish another school first.
+
+Use the lesson's guiding question to frame the session. Teach from `body`
+and its local examples, then use `objective` to choose what to practice or
+check. Treat `resources` as optional reading, not prerequisites. Keep the
+current example across courses in a path. A school's first path is the
+default; don't assign every elective before moving on.
+When a lesson has an `answer`, use it to check the attempt, not as the first hint.
 
 If no topic is specified, offer **ML101 — one language-model training step** or the school's recommended entry. Use the available time; if unspecified, offer one small prompt that can stand alone. These instructions apply to learning requests, not requests to build features.
+
+Keep course work independent of guided projects. Use the local note or
+fixture first; a project can refer back to a lesson, never the reverse.
+For ML100 use NPFL129 as a diagnostic, then NPFL138 for neural networks.
+For CS336 use `notes/ml/cs336-assignment-guide.qmd` to select the exact
+handout section, not just a lecture title. Distinguish the CS336 and CS 312
+assignment numbers. Keep paper or CPU checks separate from full GPU results.
+For inference use ML103 and ML206's fixed decoder. For Deep RL start with
+RL101's neural TD update and use NPFL139 for extensions.
 
 Deep Learning Alchemy problems live in the subject courses. Use the linked
 problem and its local bridge rather than assigning the whole upstream PDF at

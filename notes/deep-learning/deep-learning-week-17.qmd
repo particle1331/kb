@@ -1,0 +1,374 @@
+---
+id: deep-learning-week-17
+title: DL17. Knowledge Distillation From Scratch
+status: active
+source_path: deep-learning/week17.md
+---
+# DL17. Knowledge Distillation From Scratch
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 5 — Compression & Composition
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Small models are how trained capability actually gets deployed, and knowledge
+distillation is the mechanism that transfers a large teacher's behavior into a
+small student rather than retraining the student from hard labels alone. This
+week implements distillation by hand on top of the course's own autograd and
+transformer stack: a soft-target loss matching the student's outputs to the
+teacher's temperature-scaled logits via KL divergence, optionally combined with
+the standard hard-label cross-entropy, trained against a frozen teacher from the
+pretraining or post-training arc. Student accuracy or perplexity and inference
+latency are measured across student sizes, and the temperature and the
+soft-versus-hard-label mix are ablated to isolate what distillation contributes
+over training the identical small student on hard labels only. The results make
+the soft-target signal's value concrete — the student trained on the teacher's
+full distribution beats the same student trained on labels — turning "distilled
+model" from a label on a download into a training procedure you built and
+measured.
+
+## Prerequisites
+
+- **A trained teacher checkpoint.** Conceptually the pretraining arc (Weeks 9–12)
+  produced a small decoder-only LM and an eval harness; you reuse that model
+  frozen as the teacher and that harness as the yardstick. Any small open
+  checkpoint works equally well if you want faster iteration.
+- **An autograd engine and a training loop** (Weeks 1–2 for reverse-mode autodiff
+  and the optimizer, Week 10 for the mixed-precision / gradient-accumulation
+  loop). Distillation is a loss function bolted onto machinery you already have.
+- **The transformer block** (Week 7) — both teacher and student are the same
+  architecture at different widths/depths, so you only need to parameterize the
+  size, not rebuild the model.
+- **Comfort with the KL-divergence term** (same bar as the post-training arc,
+  Week 15). You will differentiate it by hand through a softmax.
+- **A versioned tokenizer** shared by teacher and student — distillation on
+  next-token distributions only makes sense if both models share a vocabulary.
+
+## What distillation actually transfers
+
+A trained classifier does not just tell you the right answer; its full output
+distribution encodes *how* the input relates to every other class. On a language
+model, given a prefix, the teacher's next-token distribution says "most likely
+`the`, but `a` is plausible, `an` less so, `xylophone` essentially never" — a much
+richer signal than the one-hot label "the next token was `the`." Hinton's original
+framing calls this the **dark knowledge**: the relative probabilities of the
+*wrong* answers carry most of the information about the function the teacher learned.
+
+Hard-label training throws that away. It only ever pushes probability toward the
+single observed token and away from everything else uniformly. Distillation keeps
+it: the student is trained to match the teacher's whole distribution, so it inherits
+the teacher's learned similarity structure with far fewer parameters and, often,
+fewer training tokens.
+
+### Temperature
+
+Raw teacher logits $z_i$ produce a distribution that is usually very peaked — the
+argmax dominates and the informative tail is numerically tiny. **Temperature** $T$
+flattens it so the dark knowledge is visible to the loss:
+
+$$
+p_i(T) = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)}
+$$
+
+At $T = 1$ this is the ordinary softmax; as $T \to \infty$ it approaches uniform;
+as $T \to 0$ it approaches the one-hot argmax. You compute both teacher and student
+distributions at the *same* $T$ during the soft-target loss.
+
+### The distillation loss
+
+Let $p = \text{softmax}(z^{\text{teacher}} / T)$ be the (frozen) teacher's
+softened distribution and $q = \text{softmax}(z^{\text{student}} / T)$ the
+student's. The soft-target term is the KL divergence between them:
+
+$$
+\mathcal{L}_{\text{soft}} = T^2 \cdot \mathrm{KL}(p \,\|\, q)
+             = T^2 \sum_i p_i \log \frac{p_i}{q_i}
+$$
+
+The $T^2$ factor is not cosmetic. The gradient of the softmax-with-temperature
+scales as $1/T^2$, so without it the soft-loss gradients shrink quadratically as you
+raise $T$ and get swamped by the hard-label term. Multiplying by $T^2$ keeps the two
+terms' magnitudes comparable across temperatures — derive this once and the factor
+stops looking arbitrary.
+
+Combine with the ordinary hard-label cross-entropy against the true next token $y$
+(computed at $T = 1$):
+
+$$
+\mathcal{L} = \alpha \, T^2 \, \mathrm{KL}(p \,\|\, q)
+            \;+\; (1 - \alpha)\, \mathrm{CE}(y, \text{softmax}(z^{\text{student}}))
+$$
+
+The mixing weight $\alpha \in [0, 1]$ is the second knob you will ablate. $\alpha =
+0$ is pure hard-label training (your baseline); $\alpha = 1$ is pure imitation of the
+teacher; the interesting region is usually in between.
+
+> **Why not just MSE on logits?** Matching logits directly (a common simplification)
+> is the $T \to \infty$ limit of the KL objective up to a constant. It works, but it
+> discards temperature as a lever and weights every class equally rather than by
+> teacher confidence. Implement the KL version so temperature is a real dial you can
+> turn.
+
+### Gradient you must implement
+
+Because you are on your own autograd engine, the softmax-with-temperature and KL are
+just composed primitives — but sanity-check the analytic gradient. For the soft term,
+the student-logit gradient has a clean form:
+
+$$
+\frac{\partial \mathcal{L}_{\text{soft}}}{\partial z^{\text{student}}_i}
+   = T \,\big(q_i - p_i\big)
+$$
+
+(one factor of $T$ cancels against the $T^2$ prefactor, leaving a single $T$). If
+your engine's backward pass through `softmax → kl` does not reproduce this on a
+finite-difference check, fix the engine before you trust any distillation numbers.
+
+## What you're building
+
+A small distillation package that (1) loads a frozen teacher, (2) trains a
+size-parameterized student under the combined loss, (3) evaluates students against
+the Week 12 harness, and (4) drives the ablation sweeps that produce the report.
+
+```
+week17-distillation/
+├── README.md
+├── pyproject.toml                # or requirements.txt; pin torch/numpy
+├── .env.example                  # only if you load a remote checkpoint; no real secrets
+├── configs/
+│   ├── teacher.yaml              # path to frozen teacher, arch dims
+│   ├── student_small.yaml        # student width/depth variants
+│   ├── student_tiny.yaml
+│   └── distill.yaml              # T, alpha, lr, steps, batch
+├── src/
+│   ├── model.py                  # size-parameterized transformer LM (reuse Week 7)
+│   ├── losses.py                 # soft-target KL + hard CE + combined
+│   ├── distill.py                # training loop: frozen teacher, student updates
+│   ├── data.py                   # shared-tokenizer batches (reuse Guide 9's contract)
+│   ├── eval.py                   # perplexity + few-shot acc (reuse Week 12 harness)
+│   ├── latency.py                # inference-latency microbenchmark
+│   └── sweep.py                  # runs the (T, alpha, size) grid → results table
+├── scripts/
+│   ├── train_baseline.py         # alpha=0 hard-label student (the control)
+│   ├── train_distill.py          # alpha>0 distilled student
+│   └── run_ablation.py           # calls sweep.py, writes report artifact
+├── artifacts/
+│   ├── results.csv               # one row per run: size,T,alpha,ppl,acc,latency
+│   └── report.md                 # generated summary + curves
+└── tests/
+    ├── test_losses.py            # gradient check vs finite differences
+    └── test_frozen_teacher.py    # teacher params never receive grads
+```
+
+### Key stub interfaces
+
+Signatures and shells only — the bodies are yours to fill.
+
+```python
+# src/losses.py
+import torch
+
+def softmax_with_temperature(logits: torch.Tensor, T: float) -> torch.Tensor:
+    """Numerically stable softmax of logits / T along the vocab axis."""
+    ...  # TODO: subtract max before exp; divide by T first
+
+def soft_target_kl(
+    student_logits: torch.Tensor,   # (batch, seq, vocab), requires grad
+    teacher_logits: torch.Tensor,   # (batch, seq, vocab), detached / no grad
+    T: float,
+) -> torch.Tensor:
+    """T^2 * KL(teacher_softened || student_softened), reduced over tokens.
+
+    Teacher logits MUST be detached — gradients flow only into the student.
+    """
+    ...  # TODO: p = softmax(teacher/T); q = softmax(student/T); T**2 * sum(p*log(p/q))
+
+def hard_label_ce(student_logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Ordinary next-token cross-entropy at T=1, ignoring pad positions."""
+    ...  # TODO
+
+def distillation_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    targets: torch.Tensor,
+    T: float,
+    alpha: float,
+) -> torch.Tensor:
+    """alpha * soft_target_kl + (1 - alpha) * hard_label_ce."""
+    ...  # TODO
+```
+
+```python
+# src/model.py
+from dataclasses import dataclass
+
+@dataclass
+class LMConfig:
+    vocab_size: int
+    d_model: int
+    n_layers: int
+    n_heads: int
+    d_ff: int
+    max_seq_len: int
+
+class TransformerLM:
+    """Decoder-only LM from Week 7, parameterized by LMConfig so the same
+    class instantiates both the (large) teacher and each (small) student."""
+    def __init__(self, config: LMConfig) -> None: ...
+    def forward(self, tokens): ...          # returns logits (batch, seq, vocab)
+    def num_params(self) -> int: ...
+```
+
+```python
+# src/distill.py
+def load_frozen_teacher(config_path: str) -> "TransformerLM":
+    """Load teacher weights, set eval mode, disable grad on every parameter."""
+    ...  # TODO: for p in teacher.parameters(): p.requires_grad_(False)
+
+def train_student(
+    student, teacher, dataloader, *, T: float, alpha: float, steps: int, lr: float
+) -> dict:
+    """One distillation run. Returns a metrics dict (final ppl, wall-clock, etc.).
+
+    Each step: teacher forward under no_grad -> student forward ->
+    distillation_loss -> backward -> optimizer step. Teacher never updates.
+    """
+    ...  # TODO
+```
+
+```python
+# src/sweep.py
+def run_grid(sizes: list[str], temps: list[float], alphas: list[float]) -> "pandas.DataFrame":
+    """Cartesian sweep. One row per (size, T, alpha): perplexity, few-shot
+    accuracy, and median inference latency. Writes artifacts/results.csv."""
+    ...  # TODO
+```
+
+## How to build it
+
+Work in milestones; each ends at something you can check before moving on.
+
+1. **Size-parameterize the model.** Take the Week 7 block and expose width/depth
+   through `LMConfig` so one class builds teacher and students. Confirm
+   `num_params()` differs across configs as expected.
+2. **Freeze the teacher.** Implement `load_frozen_teacher` and write
+   `tests/test_frozen_teacher.py` asserting no teacher parameter ever has a
+   non-`None` grad after a backward pass. This is the single most common
+   distillation bug — the teacher silently training alongside the student.
+3. **Implement and grad-check the losses.** Build `softmax_with_temperature`,
+   `soft_target_kl`, `hard_label_ce`, and the combined loss. In
+   `tests/test_losses.py`, finite-difference the soft term's gradient w.r.t.
+   student logits and confirm it matches $T(q_i - p_i)$ to tolerance across a few
+   random $T$ values. Do not proceed until this passes.
+4. **Train the control.** `scripts/train_baseline.py` trains the small student at
+   $\alpha = 0$ (hard labels only). This is the number distillation must beat.
+5. **Train the distilled student.** `scripts/train_distill.py` at a chosen
+   $(T, \alpha)$. Watch that the soft and hard loss terms are of comparable
+   magnitude (this validates your $T^2$ factor).
+6. **Wire the eval + latency harness.** Reuse the Week 12 perplexity/few-shot
+   harness; add a `latency.py` microbenchmark timing a fixed number of forward
+   passes at fixed sequence length (median of many runs, warm cache).
+7. **Run the ablation grid.** `scripts/run_ablation.py` sweeps student size ×
+   temperature × mixing weight and writes `results.csv` and `report.md`.
+
+Keep everything toy-scale: a teacher of a few million parameters and students at
+1/4 and 1/8 the width is enough to see the effect and runs on CPU. Do not scale
+up to chase absolute quality — you are measuring a *gap*, not building a product.
+
+## Ablation (the checkable artifact)
+
+The claim in the abstract — soft targets beat hard-labels-only, and temperature
+and the mix are the levers — is demonstrated by one ablation report, not a single
+run.
+
+**Methodology.** Hold the student architecture, data, optimizer, and total training
+steps fixed. Vary three factors:
+
+- **Student size** — e.g. `{tiny, small}` (two widths), plus the teacher as an
+  upper-bound reference.
+- **Temperature** $T \in \{1, 2, 4, 8\}$ at a fixed useful $\alpha$.
+- **Mixing weight** $\alpha \in \{0, 0.25, 0.5, 0.75, 1.0\}$ at a fixed useful $T$,
+  where $\alpha = 0$ is the hard-label control.
+
+For each cell measure: held-out **perplexity** (lower is better), **few-shot
+accuracy** on the Week 12 downstream tasks, and median **inference latency** per
+token. Every distilled run must be compared against the identically-sized $\alpha =
+0$ baseline trained on the same budget — that comparison is the whole experiment.
+
+**Expected shape of the result.** A table plus two curves:
+
+| student | T | α | perplexity ↓ | few-shot acc ↑ | latency/tok ↓ |
+| ------- | - | - | ------------ | -------------- | ------------- |
+| teacher | – | – | (best) | (best) | (worst) |
+| small | – | 0.0 | baseline | baseline | fast |
+| small | 4 | 0.5 | **< baseline** | **> baseline** | same as baseline |
+| tiny | 4 | 0.5 | > small, < tiny-baseline | … | fastest |
+
+You expect the distilled student to land **strictly between the teacher and its
+hard-label twin** on quality while matching the twin on latency — i.e. distillation
+buys quality at no inference cost. The temperature curve should be non-monotonic
+(too low hides the dark knowledge, too high washes it into noise) with a mild
+interior optimum. The $\alpha$ curve should show a blend beating both extremes on at
+least the smaller student. Report the confidence of these gaps across a few seeds;
+at toy scale some cells will be within noise, and saying so honestly is part of the
+artifact.
+
+## How to run and test it
+
+```bash
+# environment (CPU is fine at toy scale)
+uv venv && uv pip install -e .          # or: pip install -r requirements.txt
+
+# gradient + freeze checks — must pass before training
+pytest tests/ -q
+
+# the control and the distilled student
+python scripts/train_baseline.py --config configs/student_small.yaml
+python scripts/train_distill.py  --config configs/distill.yaml
+
+# full ablation → artifacts/results.csv + artifacts/report.md
+python scripts/run_ablation.py
+```
+
+**What "passing" means.** `tests/test_losses.py` gives you correctness of the loss;
+`tests/test_frozen_teacher.py` guarantees the teacher is frozen; the ablation report
+gives you the *scientific* result. Treat a distilled run that fails to beat its
+hard-label baseline as a signal to debug (temperature, $T^2$ factor, or an
+un-detached teacher) — not as evidence distillation doesn't work.
+
+**Security & hygiene.** This week trains only models you built, so the surface is
+small, but keep the standard practices: if you pull a teacher checkpoint from a
+remote store, put the URL/token in `.env` and commit only `.env.example`; never
+commit real credentials or the checkpoint blob. Validate any config path you load
+and don't `eval`/`exec` config contents. Nothing here should expose a network
+service.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** Toy-scale teacher and students run on **CPU**; a single consumer
+  GPU (8 GB VRAM or a free Colab T4 / RunPod spot instance at ~\$0.20–\$0.40/hr)
+  only speeds up the ablation grid. No week in this course needs more than one GPU.
+- **Cost:** Effectively **\$0** if you stay on CPU/free tiers; at most a few dollars
+  of spot GPU time to run the full sweep faster. Well within the course's
+  under-\$50 total.
+- **Subscriptions:** **None.** No hosted LLM API is required — the teacher and
+  student are both models you already trained in this course. Docker is optional
+  (handy for a reproducible sweep environment, not required).
+- **Budget:** ~**15–20 hours** of AI-assisted engineering — most of it in the loss
+  gradient check and the ablation harness, not the training loop itself.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Teacher logit cache, student size sweep runner, and perplexity/latency plots.
+- **Inspect or write yourself:** Temperature-scaled soft-target KL loss $\tau^2 D_{\text{KL}}(\sigma(z_T/\tau) \|\, \sigma(z_S/\tau))$ blended with hard-label cross-entropy (noting the $\tau^2$ gradient-magnitude rescaling factor!).
+- **Break on purpose:** Forget the $\tau^2$ multiplier when raising $\tau$ from `1` to `4` (watch soft-target gradients shrink by $16\times$ and vanish relative to hard-label loss!) and compare soft-target student vs. hard-label-only student.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- PyTorch Tutorials, [*Knowledge Distillation Tutorial*](https://pytorch.org/tutorials/beginner/knowledge_distillation_tutorial.html) — clean, minimal code walkthrough.
+- Sebastian Raschka / Chip Huyen summaries on logit vs. sequence-level (synthetic data) distillation.
+
+**Canonical paper / spec (optional 10-min check):**
+- Hinton, Vinyals & Dean (2015), [*Distilling the Knowledge in a Neural Network*](https://arxiv.org/abs/1503.02531) — Section 2 (just 2 pages; explains temperature & $\tau^2$).

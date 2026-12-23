@@ -1,0 +1,263 @@
+---
+id: ai-engineering-roadmap
+title: AI Engineering in 100 Weeks — Agent-Era Mastery Edition
+status: active
+source_path: README.md
+---
+# AI Engineering in 100 Weeks — Agent-Era Mastery Edition
+
+A 100-week, mechanism-first curriculum designed to build **deep, durable foundational intuition** across the entire modern AI engineering stack — from information theory, autograd, transformers, GPU rooflines, and post-training (SFT/PPO/DPO/GRPO) to retrieval, agents, evaluation, interpretability, multimodal/diffusion models, distributed systems, security, and AI unit economics.
+
+> **Start here before Week 1:**
+> - Read [STUDY_PROTOCOL.md](STUDY_PROTOCOL.md) — how to run each week in **3–5 hours** using AI coding agents for scaffolding while *you* own the mental model, the 20–60 core lines, and deliberate invariant-breaking ablations (**Explainer First → Toy Experiment → Optional 10-Min Surgical Paper Check**).
+> - Keep [NOTATION.md](NOTATION.md) open as your unified math, probability, RL, and hardware-systems symbol sheet.
+
+---
+
+## Program Architecture
+
+| Course Folder | Active Core Weeks | Focus |
+|---|---:|---|
+| [foundations/README.md](foundations/README.md) | 36 | Math/linear-algebra/numerics floor, software/DB floor, transformer & modern LLM anatomy, GPU Roofline & FlashAttention, inference & speculative decoding, retrieval, single & multi-agent systems, evals & error analysis |
+| [ai-apps/README.md](ai-apps/README.md) | 16 | High-leverage application mechanisms: constrained decoding, layout chunking, `pgvector`, sequential A/B testing, cascading, semantic caching, indirect prompt injection, voice pipelines, extraction & GraphRAG |
+| [deep-learning/README.md](deep-learning/README.md) | 20 | Autograd, optimizers, pretraining pipelines, scaling laws, 5D parallelism, SFT/RM/PPO/DPO/GRPO, distillation, MoE/merging, mechanistic interpretability, VLMs, diffusion & flow matching |
+| [reinforcement-learning/README.md](reinforcement-learning/README.md) | 5 | The 5 highest-transfer RL pillars beneath post-training: Bandits, MDPs/Bellman, REINFORCE+Baselines, PPO+GAE, and Reward Hacking+KL |
+| [systems-security/README.md](systems-security/README.md) | 15 | Releases, durable workflows, inference serving, capacity/Little's Law, transactions, migrations, caching consistency, observability, game days, supply-chain/tool security & AI unit economics |
+| [enterprise-ai/README.md](enterprise-ai/README.md) | 7 | Permission-aware RAG & ACL sync, PII redaction/audit logs, zero-egress isolation, auditable traces, right-to-delete, chargeback & build-vs-buy memos |
+| [week100.md](week100.md) | 1 | Sabbatical & Retrospective |
+| **Total Active Core** | **100** | *(Plus 33 optional electives in [optional_electives/README.md](optional_electives/README.md), Weeks 101–133)* |
+
+**Study Modes:**
+- **`Deep Core` (4–6 hrs):** Derive or hand-implement the core 20–60 lines; run full ablations; break an invariant on purpose.
+- **`Agent-Lab + Audit` (2.5–4 hrs):** Let your AI agent scaffold fixtures/harnesses; audit the core invariants line-by-line; run ablations and failure injections.
+- **`Design / Reading` (2–3 hrs):** Author the rubric, threat model, trace, or decision memo yourself; use an AI agent as a hostile reviewer.
+
+---
+
+## Sequential 100-Week Roadmap
+
+### Phase 1 — Mathematical, Statistical & Software Floor (Weeks 1–9)
+*Build the information-theory, linear-algebra/numerics, classical ML, concurrency, networking, SQL, auth, and autograd floor that accelerates every later phase.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 1 | [Information Theory & Statistical Foundations](foundations/week36.md) | Entropy, cross-entropy, **forward vs. reverse KL**, temperature & ECE calibration | `Deep Core` |
+| 2 | [Linear Algebra, Low-Rank Geometry & Floating-Point Numerics](foundations/week42.md) | SVD/low-rank (LoRA/MLA/whitening), orthogonality, **FP32/BF16/FP16/FP8** & log-sum-exp | `Deep Core` |
+| 3 | [Classical ML, Representation Geometry & When NOT to Use an LLM](foundations/week37.md) | Leakage traps, PR-AUC under imbalance, embedding anisotropy, GBDT vs. LLM ladder | `Deep Core` |
+| 4 | [Python Execution, Concurrency & Debugging](foundations/week32.md) | I/O vs. CPU work, GIL, cooperative `asyncio` blocking, shared-state races | `Agent-Lab + Audit` |
+| 5 | [Networking & HTTP Services](foundations/week33.md) | DNS → TCP → TLS → reverse proxy → app layer fault isolation & timeouts | `Agent-Lab + Audit` |
+| 6 | [Relational Data Modeling & SQL](foundations/week34.md) | Schema invariants, B-Tree indexes, `EXPLAIN ANALYZE`, keyset pagination | `Agent-Lab + Audit` |
+| 7 | [Authentication & Document Permissions](foundations/week35.md) | AuthN vs. AuthZ, multi-tenant BOLA prevention, Postgres Row-Level Security | `Agent-Lab + Audit` |
+| 8 | [Autograd Engine From Scratch](deep-learning/week01.md) | Reverse-mode AD as DAG traversal, matmul adjoints & broadcast summing | `Deep Core` |
+| 9 | [MLP & the Optimizer Zoo](deep-learning/week02.md) | SGD, momentum, Adam bias-correction & decoupled AdamW on loss landscapes | `Deep Core` |
+
+---
+
+### Phase 2 — Deep Learning & Modern Transformer Mechanics (Weeks 10–17)
+*Understand the transformer residual stream, KV caching, GPU hardware physics, and modern open-weight upgrades in natural dependency order.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 10 | [Regularization & Generalization](deep-learning/week03.md) | Dropout, weight decay, BatchNorm vs. LayerNorm closing the train/val gap | `Deep Core` |
+| 11 | [RNN / LSTM & Vanishing Gradients](deep-learning/week04.md) | Multiplicative recurrence decay vs. cell-state highway (why Attention exists) | `Deep Core` |
+| 12 | [Attention, Multi-Head Attention & RoPE](foundations/week01.md) | Differentiable soft lookup, $1/\sqrt{d}$ scaling, causal masks & relative-offset RoPE | `Deep Core` |
+| 13 | [Residual Stream, Pre- vs. Post-Norm & Tiny Decoder LM](foundations/week02.md) | Residual stream as a shared bus; identity gradient path in pre-norm | `Deep Core` |
+| 14 | [Byte-Level BPE Tokenization vs. Production Tokenizers](foundations/week03.md) | UTF-8 byte fallback, regex pre-tokenization & why arithmetic/spelling break | `Deep Core` |
+| 15 | [Naive vs. KV-Cached Decoding](foundations/week04.md) | Prefill vs. decode; $O(n^2) \to O(n)$ FLOPs at the cost of linear KV memory | `Deep Core` |
+| 16 | [GPU Architecture, the Roofline Model & FlashAttention](foundations/week38.md) | **Compute-bound prefill vs. memory-bandwidth-bound decode**; SRAM tiling & online softmax | `Deep Core` |
+| 17 | [Modern Transformer Anatomy (GQA, RMSNorm, SwiGLU, RoPE Scaling & SSMs)](foundations/week39.md) | Why Llama/Qwen/DeepSeek swapped MHA→GQA/MLA, LN→RMSNorm, GELU→SwiGLU & hybrid SSMs | `Deep Core` |
+
+---
+
+### Phase 3 — Inference, Quantization, Instrumentation & Serving (Weeks 18–24)
+*Turn hardware intuition into fast, cheap, observable, guaranteed-valid generation under real concurrent load.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 18 | [Weight-Only Quantization (INT8 / NF4)](foundations/week06.md) | Per-channel/group scaling, outlier sensitivity & why INT4 speeds up decode | `Deep Core` |
+| 19 | [Speculative Decoding](foundations/week07.md) | Draft-then-verify parallel decode + exact $\min(1, p/q)$ rejection sampling preserving $p$ | `Agent-Lab + Audit` |
+| 20 | [On-Device Inference (GGUF / ONNX)](foundations/week26.md) | `mmap` weight loading, quant-vs-quality cliff, physical-core thread scaling | `Agent-Lab + Audit` |
+| 21 | [Grammar-Constrained Decoding](ai-apps/week01.md) | Finite-state acceptors + vocabulary trie masking turning JSON into a hard guarantee | `Deep Core` |
+| 22 | [Streaming Chat With Real Cancellation](foundations/week19.md) | Propagating client disconnects all the way down to stop zombie server generation | `Agent-Lab + Audit` |
+| 23 | [Instrumenting an LLM Request Path](foundations/week22.md) | Correlated OpenTelemetry traces, metrics, logs, token counts & stage latency | `Agent-Lab + Audit` |
+| 24 | [Production Inference Serving](systems-security/week04.md) | Continuous batching, PagedAttention, TTFT/ITL goodput & bounded admission control | `Agent-Lab + Audit` |
+
+---
+
+### Phase 4 — Search, Retrieval & Document Intelligence (Weeks 25–34)
+*Master lexical, dense, hybrid, evaluated RAG, layout-aware, cross-modal, SQL-extracted, and graph-augmented retrieval — and know when each wins.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 25 | [BM25 From Scratch](foundations/week13.md) | Inverted index, IDF, TF saturation ($k_1$) & length norm ($b$) — the baseline to beat | `Deep Core` |
+| 26 | [ANN Vector Search From Scratch (HNSW / IVF)](foundations/week14.md) | Recall-vs-latency (`ef`/`nprobe`) & recall-vs-memory (binary quant, Matryoshka) | `Deep Core` |
+| 27 | [Hybrid Search + Cross-Encoder Reranking](foundations/week15.md) | Reciprocal Rank Fusion combining sparse+dense strengths + cross-encoder precision | `Agent-Lab + Audit` |
+| 28 | [RAG With Decomposed Eval & Access Control](foundations/week16.md) | Separating retrieval miss, ungrounded claim, irrelevance & permission leaks | `Agent-Lab + Audit` |
+| 29 | [Layout-Aware PDF & Table Chunking](ai-apps/week03.md) | Bounding-box structure & reconstructed tables beating model upgrades in RAG | `Agent-Lab + Audit` |
+| 30 | [Production Vector Search With `pgvector`](ai-apps/week20.md) | Relational + vector co-storage; **pre-filtering vs. post-filtering** under selective `WHERE` | `Agent-Lab + Audit` |
+| 31 | [Contrastive Fine-Tuning for Code Retrieval](ai-apps/week13.md) | AST chunking + InfoNCE in-batch negatives closing domain-embedding gaps cheaply | `Agent-Lab + Audit` |
+| 32 | [Claim-Level Citation Verification](ai-apps/week15.md) | Atomic claim decomposition + entailment verification (presence $\neq$ faithfulness) | `Agent-Lab + Audit` |
+| 33 | [Cross-Modal Retrieval With Incremental Media Index](ai-apps/week16.md) | CLIP/SigLIP dual-encoder shared space + content-hash incremental index lifecycle | `Agent-Lab + Audit` |
+| 34 | [Structured Extraction & Knowledge Graphs vs. Vector RAG](ai-apps/week24.md) | Offline typed extraction→SQL for aggregations & GraphRAG+entity resolution for multi-hop/global | `Deep Core` |
+
+---
+
+### Phase 5 — Agents, Multi-Agent Orchestration, Context Engineering & Security Boundaries (Weeks 35–47)
+*Demystify every agent framework down to its raw loop, multi-agent coordination, context budget, verification oracle, memory, streaming modalities, and prompt-injection defense.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 35 | [A ReAct Loop From Raw API Calls](foundations/week08.md) | Action–observation loop, strict parsing contracts & errors as observations | `Deep Core` |
+| 36 | [A Minimal Agent Harness](foundations/week09.md) | Step/token budgets, repeated-action loop guards & MCP SDK tool integration | `Agent-Lab + Audit` |
+| 37 | [Multi-Agent Task Delegation](foundations/week10.md) | Coordinator/worker DAGs, **shared vs. isolated context**, and coordination cost curves | `Agent-Lab + Audit` |
+| 38 | [Context Engineering & Spec-Driven Agent Verification](foundations/week41.md) | **Prompt-cache prefix stability**, context rot, property-test oracles & diff auditing | `Deep Core` |
+| 39 | [Long-Context Management](foundations/week27.md) | Structural packing vs. naive truncation; avoiding mid-item cuts & lost-in-the-middle | `Agent-Lab + Audit` |
+| 40 | [Long-Term Agent Memory](foundations/week28.md) | Episodic→semantic consolidation, eviction scoring & resolving contradicting facts | `Agent-Lab + Audit` |
+| 41 | [Reasoning & Test-Time Compute](foundations/week29.md) | Marginalizing over chains (self-consistency), verifier Best-of-N & step-search curves | `Deep Core` |
+| 42 | [Agentic, Iterative RAG](foundations/week30.md) | Query decomposition, per-hop sufficiency checks & corrective re-retrieval boundaries | `Agent-Lab + Audit` |
+| 43 | [Structured Browser Perception vs. Pixels](ai-apps/week05.md) | DOM/accessibility tree vs. raw vision screenshots: cost, accuracy & failure modes | `Agent-Lab + Audit` |
+| 44 | [Candidate Generation vs. LLM Re-Ranking](ai-apps/week06.md) | Two-tower classical retrieval handling scale while the LLM handles the last mile | `Agent-Lab + Audit` |
+| 45 | [Traceback-Conditioned Self-Repair & Code Sandboxing](ai-apps/week10.md) | Execution feedback beating blind retries + hardened Docker container isolation | `Agent-Lab + Audit` |
+| 46 | [Realtime Voice, Audio & Streaming Multimodal Pipelines](ai-apps/week23.md) | <700 ms latency budgets, semantic endpointing, clause-chunked TTS & barge-in sync | `Agent-Lab + Audit` |
+| 47 | [Indirect Prompt-Injection Defense](ai-apps/week21.md) | Control-vs-data separation, provenance tagging, dual-LLM quarantine & confirmation gates | `Deep Core` |
+
+---
+
+### Phase 6 — Evaluation, Statistics, Routing & Caching (Weeks 48–55)
+*Turn "it looks good on my prompt" into statistically valid measurement, error taxonomies, and controlled ablations.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 48 | [Agent Trajectory Evals](foundations/week12.md) | Scoring process & tool compliance, not just final strings; rule vs. judge disagreements | `Agent-Lab + Audit` |
+| 49 | [Qualitative Error Analysis, Rubrics & Judge Calibration](foundations/week40.md) | Open→axial coding, binary pass/fail criteria, Cohen's $\kappa$, position/verbosity bias | `Deep Core` |
+| 50 | [Sequential Testing & the Peeking Trap](ai-apps/week14.md) | Ville's inequality, Gaussian mSPRT, always-valid p-values & confidence sequences | `Deep Core` |
+| 51 | [Reusable LLM Evaluation & Regression Suite](foundations/week25.md) | Unified multi-system eval harness catching silent quality regressions in CI | `Agent-Lab + Audit` |
+| 52 | [Cascaded Classification Under a Cost Budget](ai-apps/week08.md) | Selective classification risk–coverage curves & beating random deferral | `Agent-Lab + Audit` |
+| 53 | [Semantic Caching](ai-apps/week19.md) | Useful paraphrase reuse vs. asymmetric cost of wrong-answer reuse across $\tau$ | `Agent-Lab + Audit` |
+| 54 | [Mid-Program Capstone: Improve & Evaluate a Small LLM Service](foundations/week31.md) | End-to-end single-variable improvement measured across correctness, citations & abstention | `Agent-Lab + Audit` |
+| 55 | [Application Capstone: Isolate Your Variables](ai-apps/week22.md) | $2 \times 2 \times 2$ factorial ablation exposing main effects and technique interactions | `Agent-Lab + Audit` |
+
+---
+
+### Phase 7 — Pretraining, Scaling Laws & Distributed Training (Weeks 56–61)
+*Know exactly how frontier models are trained, scaled, and sharded across GPU clusters.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 56 | [A Real Pretraining Data Pipeline](deep-learning/week09.md) | Sequence packing with document boundaries, streaming shuffle & MinHash deduplication | `Agent-Lab + Audit` |
+| 57 | [Training Loop Engineering](deep-learning/week10.md) | Gradient accumulation equivalence, BF16/FP16 AMP + `GradScaler` & gradient clipping | `Deep Core` |
+| 58 | [Scaling Laws, Empirically](deep-learning/week11.md) | $C \approx 6ND$, power-law fitting & compute-optimal Chinchilla IsoFLOP tradeoffs | `Deep Core` |
+| 59 | [A Pretraining Eval Harness](deep-learning/week12.md) | Held-out perplexity & length-normalized few-shot log-likelihood checkpoint tracking | `Agent-Lab + Audit` |
+| 60 | [Distributed Training & Checkpoint Recovery](systems-security/week03.md) | DDP `All-Reduce` equivalence, sharded samplers & full optimizer/RNG resume | `Agent-Lab + Audit` |
+| 61 | [Parallelism at Scale: Memory Math & 5D Distributed Training](deep-learning/week24.md) | **$16\Psi$ AdamW memory math**, ZeRO/FSDP, Megatron Column/Row TP, PP bubbles & CP/EP | `Deep Core` |
+
+---
+
+### Phase 8 — Reinforcement Learning, Fine-Tuning & Post-Training Alignment (Weeks 62–76)
+*Master the entire post-training stack — from LoRA and core RL foundations through SFT, Reward Models, PPO, DPO, RLVR/GRPO, Distillation, and MoE.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 62 | [Parameter-Efficient Fine-Tuning in Practice (LoRA / QLoRA)](foundations/week23.md) | Low-rank updates $\Delta W = \frac{\alpha}{r}BA$, target modules & rank/VRAM sweeps | `Agent-Lab + Audit` |
+| 63 | [Preference Alignment in Practice (DPO)](foundations/week24.md) | Turning pairwise preferences into behavioral shifts with order-swapped win rates | `Agent-Lab + Audit` |
+| 64 | [Multi-Armed Bandits](reinforcement-learning/week01.md) | Pure exploration–exploitation: $\varepsilon$-greedy vs. UCB vs. Thompson Sampling | `Deep Core` |
+| 65 | [MDPs & Dynamic Programming](reinforcement-learning/week02.md) | Bellman optimality equation as a contractive fixed-point operator ($\gamma < 1$) | `Deep Core` |
+| 66 | [REINFORCE (Policy Gradient) & Baselines](reinforcement-learning/week07.md) | Log-derivative trick & why subtracting a value baseline crushes gradient variance | `Deep Core` |
+| 67 | [PPO With Generalized Advantage Estimation](reinforcement-learning/week09.md) | Clipped trust-region surrogate + GAE $\lambda$ bias–variance dial | `Deep Core` |
+| 68 | [Reward Hacking, Made Visible](reinforcement-learning/week15.md) | Goodhart's Law (proxy vs. true objective) & why the KL tether $\beta$ is load-bearing | `Deep Core` |
+| 69 | [Supervised Fine-Tuning (SFT) From Scratch](deep-learning/week13.md) | Format/behavior shaping via strict assistant-only loss masking | `Deep Core` |
+| 70 | [Reward Modeling From Scratch](deep-learning/week14.md) | Bradley-Terry pairwise preference loss & spotting length bias | `Deep Core` |
+| 71 | [RLHF With PPO From Scratch](deep-learning/week15.md) | Policy vs. frozen $\pi_{\text{ref}}$; removing $\beta$ to witness reward-hacking collapse | `Deep Core` |
+| 72 | [DPO From Scratch, and PPO vs. DPO](deep-learning/week16.md) | RL-free implicit reward margin vs. online RLHF on identical checkpoint & data | `Deep Core` |
+| 73 | [Verifiable-Reward Post-Training (RLVR & GRPO)](deep-learning/week19.md) | Programmatic verifiers + critic-free group-relative advantages + $k_3$ KL estimator | `Deep Core` |
+| 74 | [Synthetic Data Generation, Curation & Decontamination](deep-learning/week20.md) | Quality filtering, diversity balancing & proving how contamination fakes evals | `Agent-Lab + Audit` |
+| 75 | [Knowledge Distillation From Scratch](deep-learning/week17.md) | Soft-target teacher distributions, $\tau^2$ gradient scaling & student size curves | `Deep Core` |
+| 76 | [Mixture-of-Experts & Weight-Space Model Merging](deep-learning/week18.md) | Top-$k$ sparse routing + load-balancing loss; Task Arithmetic & SLERP merging | `Deep Core` |
+
+---
+
+### Phase 9 — Interpretability & Frontier Modalities (Weeks 77–79)
+*Open the transformer black box and unify vision, audio, and continuous diffusion/flow models into one coherent mental model.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 77 | [Mechanistic Interpretability (Logit Lens, Patching & SAEs)](deep-learning/week21.md) | Reading the residual stream, causal vs. correlational probes, superposition & SAEs | `Deep Core` |
+| 78 | [Vision-Language Models & Multimodal Architecture](deep-learning/week22.md) | ViT patches, SigLIP/CLIP alignment, MLP projection, AnyRes tiling & language-prior override | `Deep Core` |
+| 79 | [Diffusion Models & Flow Matching From First Principles](deep-learning/week23.md) | DDPM noise prediction vs. straight Rectified Flow ODEs, Classifier-Free Guidance & DiT | `Deep Core` |
+
+---
+
+### Phase 10 — Production Systems, Security, Enterprise Governance & Economics (Weeks 80–99)
+*Operate resilient, secure, auditable, economically viable AI systems under real concurrent load and adversarial input.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 80 | [Deploying an Application on One Cloud](systems-security/week10.md) | Immutable code, externalized secrets, TLS reverse-proxy perimeter & clean rebuild | `Agent-Lab + Audit` |
+| 81 | [Release Engineering & Returning to a Working Version](systems-security/week01.md) | Immutable release manifests, blue/green canary checks & idempotent rollback | `Agent-Lab + Audit` |
+| 82 | [Transactions & Concurrent Updates](systems-security/week11.md) | Lost-update races, Postgres MVCC, `FOR UPDATE` / atomic updates & idempotency keys | `Deep Core` |
+| 83 | [Durable Distributed Workflows](systems-security/week02.md) | At-least-once + idempotency = effectively-once; `SKIP LOCKED`, leases & fencing | `Agent-Lab + Audit` |
+| 84 | [Migrations, Backups & Restoration](systems-security/week12.md) | Expand–migrate–contract zero-downtime schemas + measured RPO & RTO restores | `Agent-Lab + Audit` |
+| 85 | [Caching & Consistency](systems-security/week13.md) | Revision+ACL cache keys, single-flight thundering-herd coalescing & fail-open bounds | `Agent-Lab + Audit` |
+| 86 | [Debugging a Running Application](systems-security/week14.md) | Scientific incident falsification using RED/USE metrics, traces & correlated logs | `Agent-Lab + Audit` |
+| 87 | [Whole-Application Capacity & Load Testing](systems-security/week05.md) | Little's Law, M/M/1 queueing knee, open-loop load gen & Amdahl's Law repairs | `Agent-Lab + Audit` |
+| 88 | [Reliability Game Day](systems-security/week09.md) | Controlled fault injection, rehearsed runbooks, timeouts & cutting MTTR | `Agent-Lab + Audit` |
+| 89 | [Data & Model Supply-Chain Security](systems-security/week06.md) | `safetensors` over `pickle`, SHA-256 pre-load verification & dataset/tokenizer lineage | `Agent-Lab + Audit` |
+| 90 | [Threat Modeling & Least-Privilege Tool Use](systems-security/week07.md) | Confused-deputy defense, STRIDE & deterministic capability enforcement outside the LLM | `Design / Reading` |
+| 91 | [Permission-Aware RAG](enterprise-ai/week03.md) | Incremental ACL sync, cursors/tombstones & measuring revocation staleness windows | `Agent-Lab + Audit` |
+| 92 | [PII Redaction + Immutable Audit Log](enterprise-ai/week02.md) | Reversible token vault + tamper-evident append-only logs enabling post-hoc proof | `Agent-Lab + Audit` |
+| 93 | [Network-Isolated Deployment](enterprise-ai/week04.md) | Zero-egress VPC/VNet + private endpoints verified with active packet monitoring | `Agent-Lab + Audit` |
+| 94 | [Auditable Decision Traces](enterprise-ai/week05.md) | Explainability as trace/UI engineering verifiable by a non-builder reviewer | `Design / Reading` |
+| 95 | [Data Lifecycle & Right-to-Delete](enterprise-ai/week08.md) | Full data-copy inventory + verified erasure across SQL, vectors, caches & logs | `Agent-Lab + Audit` |
+| 96 | [Cost Attribution & Chargeback](enterprise-ai/week07.md) | Tagging every call to translate token spend into stakeholder unit-economics reports | `Design / Reading` |
+| 97 | [AI Economics, Unit Cost Modeling & Capacity Planning](systems-security/week16.md) | Multi-turn quadratic cost, prompt-cache math & self-host vs. API utilization break-even | `Deep Core` |
+| 98 | [Build-vs-Buy Vendor Evaluation](enterprise-ai/week09.md) | Weighted rubric (cost, compliance, latency, lock-in) & defensible executive memo | `Design / Reading` |
+| 99 | [Final Capstone: Operating a Complete Service](systems-security/week15.md) | End-to-end bottleneck repair, failure recovery & verified security under stress | `Agent-Lab + Audit` |
+
+---
+
+### Week 100 — Sabbatical & Retrospective
+
+| # | Week Guide | Core Deliverable | Mode |
+|---:|---|---|---|
+| 100 | [Sabbatical and Retrospective](week100.md) | `RETROSPECTIVE.md` — 3 artifacts, 3 changed beliefs, 1 open edge & next sustained block | `Design / Reading` |
+
+---
+
+### Optional Electives (Weeks 101–133)
+*Optional specializations, deeper implementation labs, and deduplicated security/classic-RL guides stored in [optional_electives/](optional_electives/README.md). Pick any week on demand.*
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 101 | [Continuous Batching Scheduler](optional_electives/week101.md) | Iteration-level scheduling, prefill/decode interleaving & KV-memory admission math | `Deep Core` |
+| 102 | [An MCP Server From Scratch](optional_electives/week102.md) | JSON-RPC 2.0 framing, capability discovery & wire-level Model Context Protocol | `Agent-Lab + Audit` |
+| 103 | [Structural Diff Compaction](optional_electives/week103.md) | AST-guided caller/callee context selection beating raw diff truncation/summarization | `Agent-Lab + Audit` |
+| 104 | [Logprob-Calibrated Extraction Confidence](optional_electives/week104.md) | Per-field token logprob confidence beating self-reported LLM confidence calls | `Agent-Lab + Audit` |
+| 105 | [Agentic Zoom for Visual Grounding](optional_electives/week105.md) | Giving a VLM an active crop/zoom action to recover fine text & chart detail | `Agent-Lab + Audit` |
+| 106 | [Confidence-Gated Agent Actions](optional_electives/week106.md) | Threshold-swept autonomy vs. human escalation on simulated inbox actions | `Agent-Lab + Audit` |
+| 107 | [Correction-to-Preference-Data Flywheel](optional_electives/week107.md) | Capturing user edits as `(chosen, rejected)` preference pairs to distill cheaper models | `Agent-Lab + Audit` |
+| 108 | [Incremental ASR-to-LLM Prefill](optional_electives/week108.md) | Speculative streaming prefill latency wins vs. wasted-work rollback on ASR revisions | `Agent-Lab + Audit` |
+| 109 | [Face Clustering for a Photo Library](optional_electives/week109.md) | Identity embeddings, thresholded graph clustering & precision/recall tradeoffs | `Agent-Lab + Audit` |
+| 110 | [Incremental On-Device Media Index](optional_electives/week110.md) | Content-hash deduplication & durable local media index lifecycle | `Agent-Lab + Audit` |
+| 111 | [A Guardrails Pipeline](optional_electives/week111.md) | Pluggable input/output PII, jailbreak & schema validation stages on a P/R frontier | `Agent-Lab + Audit` |
+| 112 | [Adversarial Evaluation & Security Regression Testing](optional_electives/week112.md) | Paired attack + hard-negative benign suites; freezing every bypass in CI | `Agent-Lab + Audit` |
+| 113 | [Agent Tool Authorization & Resource Permissions](optional_electives/week113.md) | Standalone SQLite RBAC/ABAC policy enforcement point with `BEGIN IMMEDIATE` | `Agent-Lab + Audit` |
+| 114 | [SLA-Driven Reliability & Rollback](optional_electives/week114.md) | Graceful model/cache fallback, business-metric alerting & rehearsed rollback playbooks | `Agent-Lab + Audit` |
+| 115 | [Enterprise Capstone: Design Doc + Non-Technical Pitch](optional_electives/week115.md) | Executive sign-off design doc, alternatives matrix & 1-page stakeholder ROI pitch | `Design / Reading` |
+| 116 | [Monte Carlo vs. Temporal Difference](optional_electives/week116.md) | Full-episode returns vs. bootstrapped TD(0) bias–variance tradeoffs | `Deep Core` |
+| 117 | [Tabular Q-Learning & SARSA](optional_electives/week117.md) | Off-policy vs. on-policy control learning visibly different Cliff Walking routes | `Deep Core` |
+| 118 | [DQN From Scratch](optional_electives/week118.md) | Experience replay + target networks stabilizing neural Q-learning | `Deep Core` |
+| 119 | [DQN Improvements](optional_electives/week119.md) | Double DQN overestimation fix, dueling value/advantage heads & prioritized replay | `Deep Core` |
+| 120 | [Actor-Critic (A2C)](optional_electives/week120.md) | Bootstrapped TD advantage estimates trading small bias for big variance drops | `Deep Core` |
+| 121 | [Generalized Advantage Estimation (GAE)](optional_electives/week121.md) | Standalone $\lambda$ bias–variance dial between TD(0) and Monte Carlo returns | `Deep Core` |
+| 122 | [Continuous Control With SAC](optional_electives/week122.md) | Maximum-entropy off-policy sample efficiency vs. on-policy PPO | `Deep Core` |
+| 123 | [Model-Based RL](optional_electives/week123.md) | Learned dynamics world models + MPC/random-shooting planning efficiency | `Deep Core` |
+| 124 | [Offline RL](optional_electives/week124.md) | Distributional shift & conservative CQL penalties on fixed pre-collected datasets | `Deep Core` |
+| 125 | [Multi-Agent Self-Play](optional_electives/week125.md) | Non-stationary opponents, ELO tracking & policy-pool self-play curricula | `Deep Core` |
+| 126 | [Critic-Free Policy Optimization (GRPO on Control)](optional_electives/week126.md) | Group-relative baselines verified on classic control environments without an LLM | `Deep Core` |
+| 127 | [Attention From Scratch (Custom Autograd)](optional_electives/week127.md) | Scaled dot-product attention wired directly on your custom autograd engine | `Deep Core` |
+| 128 | [Multi-Head Attention + Positional Encoding (Custom Autograd)](optional_electives/week128.md) | MHA projections & positional encodings differentiated through custom autograd | `Deep Core` |
+| 129 | [The Full Transformer Block (Custom Autograd)](optional_electives/week129.md) | End-to-end transformer block backward pass with zero PyTorch autograd magic | `Deep Core` |
+| 130 | [Tokenizer From Scratch (Language Models Variant)](optional_electives/week130.md) | BPE tokenizer companion build paired directly with the pretraining track | `Deep Core` |
+| 131 | [Building a User Interface with Flet](optional_electives/week131.md) | Declarative Python UI state management for lightweight internal AI tools | `Agent-Lab + Audit` |
+| 132 | [A Full-Stack App: UI, API & Database Migrations](optional_electives/week132.md) | Flet + FastAPI + SQLModel + Alembic wired into a local full-stack app | `Agent-Lab + Audit` |
+| 133 | [Local Prompt Versioning & A/B Testing](optional_electives/week133.md) | Git-tracked prompt registry & fixed-horizon A/B harness (paired with Week 50 mSPRT) | `Agent-Lab + Audit` |

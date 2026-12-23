@@ -1,0 +1,399 @@
+---
+id: foundations-week-26
+title: F26. On-Device Inference (GGUF/ONNX)
+status: active
+source_path: foundations/week26.md
+---
+# F26. On-Device Inference (GGUF/ONNX)
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** G — Deployment and Long Context
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Week 6 shrank a model's weights; this week actually runs one on a laptop.
+Quantization is only half of on-device inference — packaging, runtime choice,
+memory-mapping, and format conversion are the other half, and they decide
+whether the model fits and how fast it responds.
+
+## Abstract
+
+Quantization makes a model small enough to fit on consumer hardware, but getting
+it to actually run there — fast, in bounded memory, with no server in the loop —
+is a distinct deployment skill this week builds directly. A small open model is
+exported to an on-device runtime format (GGUF for llama.cpp, or ONNX for ONNX
+Runtime), run on CPU with memory-mapped weights, and benchmarked for latency,
+throughput, and peak memory across quantization levels and thread counts. The
+resulting latency-versus-quality curve, measured against a hosted-API baseline on
+the same prompts, locates the on-device operating point where the model is fast
+and small enough to ship while still answering acceptably. On-device inference
+emerges as the concrete deployment target that quantization exists to serve —
+after this week, "run it locally" is a measured engineering choice with known
+latency, memory, and quality costs rather than an aspiration.
+
+## Prerequisites
+
+- **Conceptual — quantization (Week 6).** You should already understand what
+  weight-only quantization does to a model: that INT8/NF4 replaces fp16 weights
+  with a lower-precision representation plus per-group scales, and that the cost
+  is a measurable perplexity increase. This week consumes an *already-quantized*
+  export rather than re-deriving the quantizer — but the quality axis of your
+  benchmark only makes sense if you remember why a Q4 model answers slightly
+  worse than a Q8 one.
+- **Conceptual — KV cache and decoding (Week 4).** The latency numbers you
+  measure decompose into a **prefill** phase (encode the prompt, fill the cache)
+  and a **decode** phase (one cached forward pass per generated token). You need
+  the mental model of that split to read a time-to-first-token vs.
+  tokens-per-second table, and to understand why thread count helps prefill more
+  than decode.
+- **Conceptual — hosted-API baselines.** Comfort calling a hosted chat-completion
+  API (or timing any HTTP inference endpoint) and recording its latency and outputs.
+  Here it is only the *reference point*, not the system under test.
+- **Software.** Comfortable installing a native runtime and its Python bindings,
+  reading a model card to pick the right export, and measuring wall-clock time
+  and RSS from Python. No GPU tooling required.
+- **Not assumed.** Any prior use of `llama.cpp`, ONNX Runtime, GGUF, or a model
+  converter — all introduced here.
+
+## What "on-device inference" actually is
+
+A hosted API hides three decisions that you now have to make yourself:
+
+1. **Format.** The model's weights must be serialized into a file the local
+   runtime can `mmap` and execute. The two dominant CPU-friendly formats are
+   **GGUF** (the container `llama.cpp` and its ecosystem read) and **ONNX** (the
+   graph format ONNX Runtime executes). Pick one lane and go deep; a stretch goal
+   below is to do both and compare.
+2. **Runtime.** GGUF pairs with `llama.cpp` (via the `llama-cpp-python` bindings
+   or the `llama-cli`/`llama-bench` binaries). ONNX pairs with **ONNX Runtime**
+   (the `onnxruntime` package, plus `optimum`/`onnxruntime-genai` for LLM export
+   and generation). The runtime owns threading, cache layout, and the CPU kernels.
+3. **Placement.** On a server you stream weights from VRAM; on-device you
+   **memory-map** the file so the OS pages weights in on demand and shares them
+   across processes. This is what makes a multi-GB model start in milliseconds
+   without a multi-GB `malloc`.
+
+### Memory-mapping, concretely
+
+When weights are `mmap`-ed, resident memory grows lazily as pages are touched,
+and the pages are backed by the file rather than by anonymous heap — so **peak
+RSS is not the file size**. Your benchmark must measure this rather than assume
+it. Expect three regimes:
+
+- **Cold start**: file mapped, almost nothing resident yet.
+- **After prefill**: the layers touched by the prompt are paged in, plus the KV
+  cache for the prompt length.
+- **Steady decode**: near-all weight pages resident; KV cache grows linearly with
+  generated tokens.
+
+The KV-cache contribution is analytic, not mysterious. For a decoder with
+$L$ layers, $H$ KV heads, head dimension $d$, sequence length $n$, and $b$ bytes
+per cached element,
+
+$$
+\text{KV bytes} = 2 \cdot L \cdot H \cdot d \cdot n \cdot b,
+$$
+
+the factor of 2 covering keys and values. Compute this for your model and confirm
+your measured steady-state memory tracks $\text{weights}_{\text{resident}} +
+\text{KV}(n)$ as you sweep $n$. If it doesn't, you're measuring wrong.
+
+### Where the latency goes
+
+Total wall-clock for one request splits cleanly:
+
+$$
+T_{\text{total}} \;=\; T_{\text{prefill}}(n_{\text{prompt}}) \;+\;
+\sum_{t=1}^{n_{\text{gen}}} T_{\text{decode}}(t).
+$$
+
+Report the two user-facing numbers this induces:
+
+- **Time to first token (TTFT)** $\approx T_{\text{prefill}}$ — dominated by a
+  large matmul over the whole prompt, and the phase that **scales with thread
+  count** because it is compute-bound.
+- **Inter-token latency / throughput** — the decode steps, each a single-token
+  forward pass that is largely **memory-bandwidth-bound**, so it saturates threads
+  early and can even regress past the physical-core count.
+
+Quantization moves both: fewer bytes per weight means less memory traffic per
+decode step (faster tokens/sec) at the cost of a small quality hit. That
+trade is exactly the curve this week exists to plot.
+
+## What you're building
+
+A small, honest benchmarking harness around a locally-run quantized model plus a
+hosted-API baseline, producing one report. Suggested layout (build these
+yourself — nothing here is provided):
+
+```
+week26-on-device/
+├── README.md
+├── pyproject.toml
+├── .env.example              # HOSTED_API_KEY=...  (never commit the real .env)
+├── .gitignore                # ignores .env, models/, results/*.json
+├── models/                   # exported GGUF/ONNX files (gitignored, large)
+├── prompts/
+│   └── suite.jsonl           # fixed prompt set: {id, prompt, reference?}
+├── src/
+│   ├── runtime.py            # LocalRuntime protocol + GGUF/ONNX impls
+│   ├── baseline.py           # HostedBaseline client (reference outputs/latency)
+│   ├── meter.py              # latency + peak-memory measurement
+│   ├── quality.py            # quality scoring vs. baseline
+│   ├── bench.py              # the quant × threads sweep driver
+│   └── report.py             # tables + latency-vs-quality curve
+├── scripts/
+│   ├── export_model.md       # your notes: how you produced each export
+│   └── run_bench.py          # CLI entrypoint
+└── results/
+    └── .gitkeep
+```
+
+### Stub interfaces
+
+Signatures and shells only — fill the bodies yourself.
+
+```python
+# src/runtime.py
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass(frozen=True)
+class GenConfig:
+    max_new_tokens: int = 128
+    temperature: float = 0.0        # greedy by default for reproducible latency
+    seed: int = 0
+
+@dataclass
+class GenResult:
+    text: str
+    prompt_tokens: int
+    gen_tokens: int
+    ttft_s: float                   # time to first token
+    total_s: float
+    peak_rss_bytes: int
+
+class LocalRuntime(Protocol):
+    """A CPU, memory-mapped, on-device model behind one interface."""
+    quant: str                      # e.g. "Q4_K_M", "Q8_0", "int8", "fp16"
+    threads: int
+
+    def load(self) -> None:
+        """mmap the export; do NOT copy weights into anonymous heap."""
+        ...
+
+    def generate(self, prompt: str, cfg: GenConfig) -> GenResult:
+        ...
+
+class GgufRuntime:
+    """llama.cpp / llama-cpp-python backend. Set n_threads, use_mmap=True."""
+    def __init__(self, model_path: str, quant: str, threads: int) -> None:
+        ...  # TODO: construct Llama(..., use_mmap=True, n_threads=threads)
+    # implement LocalRuntime
+
+class OnnxRuntime:
+    """ONNX Runtime backend. Set intra_op_num_threads; mmap-backed session."""
+    def __init__(self, model_dir: str, quant: str, threads: int) -> None:
+        ...  # TODO: build InferenceSession / onnxruntime-genai generator
+    # implement LocalRuntime
+```
+
+```python
+# src/baseline.py
+class HostedBaseline:
+    """Reference outputs + latency from a hosted chat-completion API.
+
+    The API key is read from the environment (see .env.example). Never hard-code
+    or commit it. This is the ONLY component that touches the network.
+    """
+    def __init__(self, model: str) -> None:
+        ...  # TODO: read HOSTED_API_KEY from env; construct client
+
+    def answer(self, prompt: str, cfg: "GenConfig") -> "GenResult":
+        ...  # peak_rss_bytes is not meaningful here; record latency + text
+```
+
+```python
+# src/meter.py
+from contextlib import contextmanager
+
+@contextmanager
+def measure_peak_rss():
+    """Yield a handle whose .peak_bytes reflects max RSS during the block.
+
+    Sample RSS on a background thread (or read OS high-water mark) so mmap
+    page-ins are captured. Return the peak, not the final, value.
+    """
+    ...  # TODO
+```
+
+```python
+# src/quality.py
+from typing import Iterable
+
+def score_against_baseline(
+    local_outputs: Iterable["GenResult"],
+    baseline_outputs: Iterable["GenResult"],
+) -> float:
+    """Return a scalar quality-retention score in [0, 1] on the SAME prompts.
+
+    Pick ONE method and justify it:
+      - reference-based similarity (e.g. token-overlap / embedding cosine to the
+        hosted answer), or
+      - LLM-as-judge preference win-rate (local vs. baseline), reusing the
+        judging pattern from earlier weeks.
+    Keep it deterministic enough to compare quant levels fairly.
+    """
+    ...  # TODO
+```
+
+```python
+# src/bench.py
+from dataclasses import dataclass
+
+@dataclass
+class SweepPoint:
+    quant: str
+    threads: int
+    ttft_p50_s: float
+    tok_per_s: float
+    peak_rss_mb: float
+    quality: float
+
+def run_sweep(
+    runtimes: list["LocalRuntime"],
+    prompts: list[str],
+    baseline: "HostedBaseline",
+) -> list[SweepPoint]:
+    """Cross quant levels × thread counts; warm up, then take medians.
+
+    Discard the first (cold-mmap) run per config from the timing stats, but
+    RECORD peak RSS including the cold run. Repeat each prompt N times and report
+    p50/p95, not a single sample.
+    """
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Pick a lane and export one model.** Choose a small instruct model
+   (≤1–2B params) and produce **at least two quantization levels** in your chosen
+   format — e.g. GGUF `Q8_0` and `Q4_K_M`, or an fp16 and an INT8 ONNX export.
+   Keep an fp16/high-precision export as the local quality ceiling. Record the
+   exact commands you ran in `scripts/export_model.md`; this reproducibility note
+   is part of the artifact.
+2. **Get one generation working, memory-mapped.** Load the smallest export, run a
+   single prompt end-to-end, and *prove* `mmap` is active (resident memory well
+   below file size at load; grows as you generate). Print `prompt_tokens`,
+   `gen_tokens`, TTFT, and tokens/sec.
+3. **Build the meter.** Implement peak-RSS capture and TTFT/throughput timing.
+   Validate the KV-cache formula above against measured steady-state memory as you
+   grow `max_new_tokens`.
+4. **Wire the hosted baseline.** Run the same prompt suite through one hosted API
+   at temperature 0, storing reference text and latency. This is your quality and
+   latency reference — not a competitor you expect to beat on latency, but the
+   "is the local answer still acceptable?" yardstick.
+5. **Run the sweep.** Cross **quantization level × thread count** (e.g. threads ∈
+   {1, 2, 4, physical-core-count, 2×cores}) over the fixed prompt suite, with
+   warmup and repeats. Persist raw results to `results/*.json`.
+6. **Produce the report.** Emit the tables and the latency-vs-quality curve, and
+   write the one-paragraph conclusion naming your chosen operating point.
+
+## Benchmarks (the checkable artifact)
+
+The deliverable is a reproducible **benchmark report** that would substantiate the
+abstract's claim. It must contain:
+
+- **A sweep table**, one row per (quant, threads):
+
+  | quant  | threads | TTFT p50 (s) | tok/s | peak RSS (MB) | quality |
+  | ------ | ------- | ------------ | ----- | ------------- | ------- |
+  | Q8_0   | 4       | …            | …     | …             | …       |
+  | Q4_K_M | 4       | …            | …     | …             | …       |
+  | …      | …       | …            | …     | …             | …       |
+
+- **A thread-scaling readout** showing TTFT (prefill) improving with threads
+  while decode tokens/sec saturates and possibly regresses past the physical-core
+  count — connecting back to the compute-bound vs. bandwidth-bound distinction.
+
+- **The latency-versus-quality curve.** Plot quality (y) against tokens/sec or
+  TTFT (x) for each quant level, with the **hosted-API baseline drawn as a
+  reference point/line** (its latency and, at quality = 1.0 by construction, its
+  answer). The shape you expect: higher-precision exports sit up-and-left (better
+  quality, slower/heavier), aggressive quantization sits down-and-right (faster,
+  lighter, slightly worse).
+
+- **A named operating point.** One paragraph identifying the (quant, threads)
+  cell you would ship: the fastest/smallest configuration whose `quality` stays
+  above a threshold you set in advance (e.g. ≥ 0.95 retention vs. baseline).
+  State the threshold *before* looking at results.
+
+**Expected shape of the result** (not a target to hardcode — what "done" looks
+like): a monotone-ish quality drop as precision falls, a several-fold
+tokens/sec gain and a large peak-memory reduction from the most aggressive
+quant, thread scaling that helps TTFT more than steady-state decode, and a clearly
+identifiable knee where further quantization buys little speed but starts costing
+real quality. That knee is your operating point.
+
+## How to run and test it
+
+- **Run:** `python scripts/run_bench.py --format gguf --threads 1,2,4,8` (or
+  `--format onnx`), reading model paths from `models/` and the prompt suite from
+  `prompts/suite.jsonl`, writing `results/` and the rendered report.
+- **Correctness tests (fast, CPU, no network):**
+  - The meter reports peak (not final) RSS — assert against a block that
+    allocates and frees a known buffer.
+  - The KV-cache formula matches measured steady-state memory within a tolerance
+    across two different `max_new_tokens` values.
+  - Greedy (temperature 0) generation is deterministic across repeats for a fixed
+    quant/threads config.
+  - The sweep driver discards the cold-mmap run from timing stats but retains it
+    for peak RSS.
+- **Baseline test:** guard the hosted-API path so the suite runs offline when
+  `HOSTED_API_KEY` is unset (skip baseline, still produce the local-only tables).
+
+## Security & reproducibility notes
+
+- **Secrets.** The hosted-API key lives only in `.env` (gitignored); commit
+  `.env.example` with a placeholder. Never print the key or bake it into results.
+- **Untrusted model output.** You are executing a downloaded model and rendering
+  its text. Treat generations as untrusted: don't `eval`/exec them, cap
+  `max_new_tokens`, and if you later expose generation over a socket, validate
+  and bound inputs. No network service is required this week — keep it a local
+  process.
+- **Model provenance.** Download exports from a trusted source or convert from a
+  known checkpoint yourself; record the source and conversion commands so the
+  benchmark is reproducible.
+- **Fair comparison.** Fix the prompt suite, decoding config, and machine state
+  (plugged in, no thermal throttling mid-run) across all cells so quant/thread
+  differences are the only moving variable.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only — a laptop is the *target*, not a fallback. No GPU
+  needed. A phone or single-board device is an optional stretch target for the
+  same exported model (report its numbers as an extra row).
+- **Cost:** \$0 for the entire on-device path (local export, runtime, benchmark).
+  Optionally a few dollars for hosted-API calls to produce the quality/latency
+  baseline the on-device curve is compared against; the suite runs offline and
+  still emits local-only tables when no key is set.
+- **Subscriptions:** none required. One hosted LLM API key (any provider) is
+  optional and only used for the baseline reference — small, temperature-0 calls
+  over a fixed prompt suite keep it to a few dollars at most.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Model download/GGUF export script, `llama.cpp` / ONNX Runtime benchmark loop, and latency-vs-quality plots.
+- **Inspect or write yourself:** Memory-mapped weight loading (`mmap`), quant-level selection (`Q4_K_M`, `Q8_0`, `FP16`), thread-count scaling (matching *physical* cores, not hyperthreads), and RSS peak memory measurement.
+- **Break on purpose:** Set thread count to $2\times$ physical CPU cores (watch memory-bandwidth contention *slow down* token/sec!) and compare `Q2_K` vs. `Q4_K_M` quality to locate the cliff where quantization breaks coherence.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Georgi Gerganov / `llama.cpp` Docs, [*GGUF Format & Quantization Matrix*](https://github.com/ggml-org/llama.cpp).
+- ONNX Runtime GenAI Docs, *Optimizing Local CPU Inference*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Frantar et al. (2023), [*GPTQ*](https://arxiv.org/abs/2210.17323) & Lin et al. (2023), [*AWQ*](https://arxiv.org/abs/2306.00978) — skim Figure 1 (why protecting 1% salient weights preserves 4-bit quality).

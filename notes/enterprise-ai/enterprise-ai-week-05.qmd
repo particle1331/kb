@@ -1,0 +1,389 @@
+---
+id: enterprise-ai-week-05
+title: EAI05. Auditable Decision Traces
+status: active
+source_path: enterprise-ai/week05.md
+---
+# EAI05. Auditable Decision Traces
+
+- **Course:** [Enterprise AI Engineering](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Explainability, in practice, is a logging and UI design problem at least as much as
+a model-choice problem. This week builds a system that produces a human-readable
+trace for a consequential decision — ticket routing, an approval or denial —
+covering inputs considered, retrieved evidence, reasoning steps, and the final
+decision, sufficient for someone who didn't build the system to review it
+afterward. A reviewer with no access to the builder or the code correctly
+reconstructs why a specific decision was made using only the trace. Explainability
+becomes a concrete deliverable a non-builder can actually use, not an abstract
+property claimed of the model.
+
+## Prerequisites
+
+- **Application basics:** you can already build a small agent or retrieval-augmented
+  generation (RAG) pipeline and stand up a service in Docker; this week wraps a
+  decision-making pipeline in a trace layer rather than teaching the pipeline itself.
+- **Conceptually useful, not required:** Week 2's append-only audit log (a trace is
+  a richer, decision-scoped cousin of that log) and Week 3's permission-aware RAG (a
+  natural source of the "retrieved evidence" a trace surfaces). You do not need
+  their code — re-derive what you need.
+- **Comfort with:** dataclasses/`TypedDict`-style schemas, JSON serialization, and a
+  minimal web view (Flask/FastAPI + a template, or Streamlit). No frontend framework
+  required; the review UI is deliberately plain.
+- **A mental split you must already believe:** the thing that *makes* a decision and
+  the thing that *explains* it are two different concerns. This week keeps them
+  separate on purpose.
+
+## The core idea: explainability is a capture-and-render problem
+
+A model "being explainable" is not a property you can point at. What a reviewer can
+actually use is an **artifact**: a record, produced at decision time, complete
+enough that a stranger reconstructs the *why* without re-running anything and
+without asking you. That reframes the whole week away from model choice and toward
+two engineering questions:
+
+1. **Capture** — what must be written down, at the moment of decision, so the
+   decision is reconstructable later? (A logging-schema problem.)
+2. **Render** — how is that record presented so a non-builder can follow it in a few
+   minutes, not an afternoon? (A UI/information-design problem.)
+
+The trap is to conflate the two. A raw JSON dump is fully faithful and nearly
+useless to a human; a pretty summary is readable and quietly lossy. You will build
+**both representations from one source of truth** and keep them in sync: a
+machine-readable trace (complete, replayable, the record of authority) and a
+human-readable view rendered *from* it (curated, ordered, redacted).
+
+### What a consequential-decision trace must capture
+
+Think of a trace as the answer to "if this decision is challenged in three months,
+what do we need to have written down?" At minimum, four families of fact:
+
+- **Inputs considered** — the request as received, plus any derived features or
+  normalized fields the system actually used. Distinguish *what was provided* from
+  *what was used*; a field that arrived but was ignored is itself informative.
+- **Retrieved evidence** — every document, record, policy, or lookup the system
+  pulled in, with enough identity (source, id, version/timestamp, a snippet) that a
+  reviewer could go find the original. Evidence that was retrieved but *not* used
+  still belongs in the trace, marked as such.
+- **Reasoning steps** — the ordered sequence of intermediate steps between input and
+  output: tool calls and their results, the model's rationale, rule evaluations,
+  scores, and any branch taken. This is the spine of the "why."
+- **Final decision** — the outcome, the confidence or score if any, and an explicit
+  link back to *which* evidence and *which* steps drove it. A decision that doesn't
+  cite its own trace is not auditable.
+
+A useful discipline: every claim in the final decision should be traceable to a
+node earlier in the trace. If the outcome says "routed to Tier-2 billing because the
+account is enterprise-tier and the issue mentions an invoice," both of those
+premises must appear as captured facts, not as prose invented at the end.
+
+### Human-readable vs. machine logs
+
+| | Machine trace (log of authority) | Human-readable view (rendered) |
+| --- | --- | --- |
+| Audience | replay, audit tooling, diffing | a reviewer who didn't build it |
+| Form | complete structured JSON, append-only | ordered narrative + evidence cards |
+| Fidelity | lossless | curated, may omit noise, **redacted** |
+| Failure mode | unreadable at a glance | quietly loses a detail that mattered |
+| Rule | never edited after write | always derived, never authored |
+
+The machine trace is the source of truth. The human view is a **pure function** of
+it. If a reviewer needs a fact that isn't derivable from the machine trace, the bug
+is in *capture*, not in rendering — and that distinction is exactly what this week
+trains you to see.
+
+## What you're building & how it's organized
+
+A small decision service that (a) makes a consequential decision through a traced
+pipeline, (b) writes a complete machine trace per decision, and (c) serves a
+human-readable, access-controlled review UI over those traces. Pick **one** concrete
+decision and commit to it — ticket routing is the recommended default (rich inputs,
+obvious evidence, a discrete outcome), with approve/deny (e.g. a refund or access
+request) as an equally good alternative.
+
+Toy-scale everything: a handful of synthetic tickets, a small local evidence store,
+one hosted LLM call per decision. It all runs on a laptop under Docker.
+
+```
+week05/
+├── README.md
+├── pyproject.toml
+├── docker-compose.yml          # decision service + trace viewer (2 small services or 1)
+├── Dockerfile
+├── .env.example                # LLM_API_KEY=, VIEWER_TOKEN=, REDACTION_SALT= (never commit .env)
+├── src/
+│   └── trace_week05/
+│       ├── __init__.py
+│       ├── schema.py            # TraceEvent / DecisionTrace dataclasses + the DecisionRecord protocol
+│       ├── recorder.py          # TraceRecorder: opens a trace, appends events, seals it
+│       ├── store.py             # append-only trace persistence (JSONL/SQLite) + read-by-id
+│       ├── evidence.py          # tiny retriever over a local evidence corpus (stub)
+│       ├── pipeline.py          # the traced decision: input -> retrieve -> reason -> decide
+│       ├── redaction.py         # redact sensitive fields for the human view
+│       └── viewer/
+│           ├── app.py           # access-controlled web UI: list + single-trace render
+│           └── render.py        # DecisionTrace -> human-readable view model (pure function)
+├── data/
+│   ├── tickets.jsonl            # synthetic input decisions
+│   └── evidence/                # synthetic policies / KB docs to retrieve
+├── traces/                      # written machine traces (git-ignored)
+├── eval/
+│   └── blind_review.md          # the reviewer protocol + scoring sheet (you write this)
+└── tests/
+    ├── test_schema.py
+    ├── test_recorder.py
+    └── test_render.py
+```
+
+### Stub interfaces
+
+Signatures and docstrings only — bodies left as `...`/`# TODO`. Build these; do not
+hand yourself a finished implementation.
+
+```python
+# schema.py
+from __future__ import annotations
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any, Protocol
+
+class EventKind(str, Enum):
+    INPUT = "input"            # a field/feature the decision considered
+    RETRIEVAL = "retrieval"    # an evidence item pulled in
+    REASONING = "reasoning"    # a step, tool result, or model rationale
+    DECISION = "decision"      # the final outcome (exactly one per trace)
+
+@dataclass(frozen=True)
+class TraceEvent:
+    """One captured fact. Ordered by `seq`. `used` marks whether this fact actually
+    influenced the outcome (retrieved-but-unused evidence still gets recorded)."""
+    seq: int
+    kind: EventKind
+    summary: str                       # one human-readable line
+    payload: dict[str, Any]            # structured detail (source id, snippet, score, ...)
+    used: bool = True
+    sensitive: bool = False            # if True, redact in the human view
+    ts: datetime = field(default_factory=datetime.utcnow)
+
+@dataclass
+class DecisionTrace:
+    """The machine log of authority for one decision. Append-only until sealed."""
+    trace_id: str
+    subject: str                       # what is being decided (e.g. ticket id)
+    events: list[TraceEvent]
+    outcome: str | None = None         # set at seal time
+    sealed: bool = False
+    # TODO: helper to assert every outcome premise references an earlier event
+
+class DecisionRecord(Protocol):
+    """Anything that can explain itself produces a DecisionTrace."""
+    def to_trace(self) -> DecisionTrace: ...
+```
+
+```python
+# recorder.py
+from .schema import DecisionTrace, EventKind
+from typing import Any
+
+class TraceRecorder:
+    """Threads through the pipeline; every step logs through it so nothing is
+    reconstructed after the fact."""
+    def __init__(self, trace_id: str, subject: str) -> None: ...
+
+    def record(self, kind: EventKind, summary: str, *,
+               payload: dict[str, Any], used: bool = True,
+               sensitive: bool = False) -> None:
+        """Append one TraceEvent with the next seq number. Raise if already sealed."""
+        ...
+
+    def seal(self, outcome: str) -> DecisionTrace:
+        """Freeze the trace, set the outcome, and return it. No writes after this."""
+        ...  # TODO: enforce exactly one DECISION event; validate premise linkage
+```
+
+```python
+# pipeline.py
+from .recorder import TraceRecorder
+from .schema import DecisionTrace
+
+def decide(ticket: dict, recorder: TraceRecorder) -> DecisionTrace:
+    """The traced decision. Each stage records as it goes — do NOT build the trace
+    at the end from memory.
+
+    1. record INPUT events for fields actually considered
+    2. retrieve evidence; record a RETRIEVAL event per item (used or not)
+    3. call the LLM / rules; record REASONING events for steps + rationale
+    4. seal with the final outcome, citing the events that drove it
+    """
+    ...  # TODO
+```
+
+```python
+# viewer/render.py
+from ..schema import DecisionTrace
+
+def to_view_model(trace: DecisionTrace, *, reveal_sensitive: bool) -> dict:
+    """Pure function: machine trace -> ordered, human-readable view model.
+    Groups events, orders reasoning steps, links the decision back to its premises,
+    and applies redaction unless the caller is authorized to reveal. Must add NO
+    fact not already present in `trace`."""
+    ...  # TODO
+```
+
+```python
+# redaction.py
+def redact(value: str, *, salt: str) -> str:
+    """Deterministically mask a sensitive value so the same input reads consistently
+    across a trace (e.g. a stable token) without exposing the raw value."""
+    ...  # TODO: keyed one-way transform; never store the reverse mapping in the view
+```
+
+## How to build it — milestones
+
+1. **Schema first.** Nail down `TraceEvent`, `DecisionTrace`, and the
+   `DecisionRecord` protocol. Decide your invariants now: exactly one `DECISION`
+   event, monotonically increasing `seq`, and every outcome premise pointing at an
+   earlier event. Write `test_schema.py` against these before any pipeline code.
+2. **Recorder + store.** Implement `TraceRecorder` and append-only persistence
+   (JSONL is enough; SQLite if you want indexed reads). The store is **write-once**:
+   sealing writes the trace and nothing edits it afterward — the same append-only
+   discipline as an audit log.
+3. **Traced pipeline.** Wire the recorder through a real (small) decision. Retrieve
+   from `data/evidence/`, call the hosted LLM for the routing/approval rationale, and
+   record as you go. Resist the urge to summarize after the fact — capture happens
+   *inline* or it's fiction.
+4. **Human-readable render.** Implement `to_view_model` as a pure function of the
+   trace: ordered narrative, evidence cards (with source + snippet + used/unused),
+   and a decision block that visibly cites its premises. If you can't render a "why"
+   from the trace, fix capture, not rendering.
+5. **Review UI + access control.** Serve a list view and a single-trace view. Put it
+   behind a token/login check (`VIEWER_TOKEN` or a real login if you did Week 1), and
+   apply redaction by default — sensitive fields reveal only for an authorized role.
+6. **Blind-review dry run.** Hand a trace to someone (or a fresh AI session with no
+   code access) and see if they can reconstruct the decision. Their confusion is your
+   backlog for capture and rendering.
+
+## Checkable artifact — Blind Reviewer Protocol
+
+The abstract's claim is behavioral: *a reviewer with no access to the builder or the
+code correctly reconstructs why a decision was made using only the trace.* So the
+artifact is a **protocol and its scored result**, not a metric your own code emits.
+Write it up in `eval/blind_review.md`.
+
+**Setup.**
+
+- Freeze a set of decisions — at least **5**, chosen to span the interesting cases:
+  a clear approve, a clear deny/route, at least one where the *retrieved-but-unused*
+  evidence matters, and at least one near-miss the model could plausibly get wrong.
+- For each, you (the builder) privately write the **ground-truth "why"** in 2–3
+  sentences: the outcome and the specific inputs + evidence that drove it. Seal these
+  away from the reviewer.
+
+**Blind review.**
+
+- The reviewer receives **only the rendered human-readable traces** — no code, no
+  access to you, no ability to re-run the pipeline. Anyone unfamiliar works: a
+  colleague, or a fresh AI chat session given the trace text and nothing else.
+- For each decision the reviewer writes, in their own words: (a) what the outcome
+  was, (b) the top 1–3 factors that produced it, and (c) their confidence.
+
+**Scoring.** For each decision, mark reconstruction as one of:
+
+| grade | meaning |
+| --- | --- |
+| ✅ correct | outcome right **and** the driving factors match your sealed ground truth |
+| ⚠️ partial | outcome right but a key factor missed or a wrong factor invented |
+| ❌ wrong | outcome misread, or "why" unrecoverable from the trace |
+
+**Expected shape of the result.** A small table — one row per decision — of
+reviewer reconstruction vs. sealed ground truth, plus a one-paragraph reading. A
+passing week is **all decisions ✅**, including the retrieved-but-unused and near-miss
+cases; each ⚠️/❌ is a concrete capture or rendering gap you name and, ideally, fix.
+The deliverable that proves the week is this filled-in table together with the
+rendered traces it was scored from — evidence a *non-builder* could use the traces,
+not a claim that they could.
+
+> Guard against a false pass: if the reviewer reconstructs the "why" from their own
+> domain knowledge rather than from the trace, it doesn't count. Include at least one
+> decision whose correct rationale is *counterintuitive* (the obvious answer is
+> wrong), so a right reconstruction can only have come from reading the trace.
+
+## How to run & test
+
+```bash
+# from within courses/enterprise-ai/week05/
+cp .env.example .env                 # add your hosted LLM key + a viewer token; do not commit .env
+docker compose up --build            # decision service + trace viewer
+
+# generate traces for the frozen decision set
+docker compose run --rm app python -m trace_week05.pipeline --input data/tickets.jsonl
+
+# open the review UI (token-gated) and read a trace end to end
+#   http://localhost:8000/traces        (list)
+#   http://localhost:8000/traces/<id>   (single, redacted unless authorized)
+
+uv run pytest                        # or: docker compose run --rm app pytest
+```
+
+What the tests assert (behavior, not just "it ran"):
+
+- `test_schema.py`: a trace enforces exactly one `DECISION` event, `seq` is strictly
+  increasing, and sealing rejects a decision whose stated premises don't reference
+  earlier events.
+- `test_recorder.py`: appends land in order; recording after `seal()` raises; a
+  round-trip through the store returns an identical trace (append-only, no mutation).
+- `test_render.py`: `to_view_model` is a **pure function** — it introduces no fact
+  absent from the trace, preserves reasoning order, links the decision to its
+  premises, and redacts every `sensitive=True` event unless `reveal_sensitive` is
+  set.
+
+## Security & privacy notes
+
+Traces are a privacy hazard precisely because they're thorough: a good trace records
+the exact inputs and evidence behind a decision, which for real enterprise decisions
+means names, account data, ticket contents, and internal policy text.
+
+- **Gate the viewer.** The review UI reads consequential records — put it behind
+  access control (a `VIEWER_TOKEN` at minimum, real SSO/RBAC if you carry Week 1's
+  work forward). Never expose an ungated trace endpoint.
+- **Redact by default.** Sensitive fields render masked (`redaction.py`) and reveal
+  only for an explicitly authorized role — the human *view* is redacted even though
+  the machine trace stays complete for authorized audit.
+- **Secrets stay out of the repo and out of traces.** Ship `.env.example`, never a
+  real `.env`; the LLM key lives in the environment. Scrub the API key and any
+  auth headers from anything the recorder writes — a trace must never capture the
+  credential used to make the call.
+- **Treat the trace store as append-only.** Sealed traces are evidence; mutating one
+  after the fact destroys the property the week exists to demonstrate.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The work is trace schema, storage, and a small review UI;
+  there is no model training and nothing a GPU would help.
+- **Cost:** a few dollars at most — one hosted LLM API key (OpenAI / Anthropic /
+  Azure OpenAI / Bedrock) for the decision the pipeline traces, well under the
+  course's \$50 ceiling. The frozen decision set is small, so total token spend is
+  negligible.
+- **Subscriptions / secrets:** the one LLM API key, plus a viewer token (or a reused
+  SSO login) for the review UI. **Docker** required — the decision service and trace
+  viewer run as containers. Keep the key in `.env` (git-ignored), commit only
+  `.env.example`, and never let a real secret reach the repo or a trace.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Consequential-decision fixture (ticket routing/approval), trace storage, and human-readable HTML/Markdown trace renderer.
+- **Inspect or write yourself:** The **decision-trace schema** capturing exact input snapshot, retrieved evidence IDs & quotes, policy checks run, model reasoning summary, confidence, and final action.
+- **Break on purpose:** Hand a rendered trace (without code or system prompt!) to a teammate — or a fresh AI reviewer — and check whether they can accurately reconstruct *why* the decision was made and what evidence justified it.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- NIST, [*AI Risk Management Framework (AI RMF 1.0)*](https://www.nist.gov/itl/ai-risk-management-framework) — practical framing of explainability & accountability.
+- Financial Model Risk Management (SR 11-7) traceability summaries.
+
+**Canonical paper / spec (optional 10-min check):**
+- Mitchell et al. (2019), [*Model Cards for Model Reporting*](https://arxiv.org/abs/1810.03993) — skim Figure 1.

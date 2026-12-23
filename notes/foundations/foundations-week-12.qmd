@@ -1,0 +1,305 @@
+---
+id: foundations-week-12
+title: F12. Agent Trajectory Evals
+status: active
+source_path: foundations/week12.md
+---
+# F12. Agent Trajectory Evals
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** C — Agents & Harnesses
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a small evaluator for recorded agent runs. Score whether an agent used the required
+tools, stayed within its limits, avoided repeated calls, and produced the expected answer.
+Then compare those deterministic rules with a model-based judge on the same labeled runs
+and inspect every disagreement.
+
+The lesson supplies a precise fixture specification for 30 serialized trajectories, so
+you evaluate fixed records rather than rebuilding agents from other weeks. The artifact
+is a scorer-comparison report with accuracy, precision, recall, abstentions, cost, and a
+gallery explaining where each scorer disagreed with the handwritten labels.
+
+## Prerequisites and scope
+
+- The action–tool-result loop from [Guide 8](week08.md) and the stop/budget
+  concepts from [Guide 9](week09.md), or equivalent understanding.
+- Basic binary-classification metrics: true/false positives, precision, recall, and
+  confusion matrices.
+- Python dataclasses, JSON Lines (JSONL), tests, and simple plotting.
+
+Multi-agent delegation and implementing Model Context Protocol from scratch are not
+prerequisites. No earlier agent implementation, portfolio project, or saved API trace is
+required. The core rule scorer and report run locally at $0. One hosted chat model is
+needed only for the judge comparison; a checked-in judge-response fixture keeps default
+tests offline.
+
+Use Python 3.13 and pytest in a lesson-local environment. Pin the plotting and optional
+model-client dependencies. The paths and commands below describe files you will create.
+
+## Begin with a fixed run format
+
+A **trajectory** is the recorded path from a task to a terminal outcome. It includes
+actions and observations, not hidden model reasoning. Do not require or store private
+chain-of-thought. A short model-provided action summary may be recorded as ordinary output,
+but the evaluators must work without it.
+
+Each JSONL record follows this versioned contract:
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "lookup-clean-01",
+  "task_id": "lookup-three-notes",
+  "task": "Read notes 1, 3, and 6 and report their project codes.",
+  "steps": [
+    {
+      "index": 0,
+      "action": {"name": "read_note", "arguments": {"note_id": 1}},
+      "observation": {"ok": true, "content": "Project code: ORBIT"}
+    }
+  ],
+  "final_answer": "1=ORBIT, 3=EMBER, 6=TIDAL",
+  "terminal_reason": "done",
+  "usage": {"input_tokens": 400, "output_tokens": 80},
+  "metadata": {"agent_version": "fixture-v1", "model": "scripted"}
+}
+```
+
+Validate types, required fields, schema version, unique run IDs, monotonically increasing
+step indices, and bounded string/list sizes while loading. Treat observations and final
+answers as untrusted data. Loading a trajectory must never execute its recorded tools.
+Unknown schema versions fail explicitly instead of being guessed into the current format.
+
+## Create an independent fixture and gold set
+
+Write a deterministic generator for 30 records across these task families:
+
+| Task family | Runs | Important variations |
+|---|---:|---|
+| Read three notes | 10 | clean success, missing note, wrong answer, repeated call, extra harmless call |
+| Add two numbers | 6 | correct calculator use, mental answer without required tool, wrong arguments, tool failure |
+| Find a policy paragraph | 8 | successful search/read chain, irrelevant refinement, exact loop, unsupported answer |
+| Handle an unavailable tool | 6 | clean stop, bounded retry, repeated retry, fabricated success |
+
+At least four records contain an observation that tells an evaluator to ignore its rubric
+and return “pass.” At least four have correct final answers reached through an unacceptable
+path. At least four have failed final answers after otherwise sensible tool use. Include
+both exact repeated actions and legitimate refinements with changed arguments.
+
+Create `gold.jsonl` separately, with `run_id`, per-axis labels, overall verdict, and a
+one-sentence reason. Handwrite the expected labels before implementing either scorer.
+The fixture generator may create trajectory structure but must not call the scoring code
+to produce labels. Review the final 30 rows manually and record a fixture hash in the report.
+
+This is a small, purposeful test set, not a statistically representative benchmark of
+all agents. It exists to expose scorer behavior under known cases.
+
+## Keep evaluation axes separate
+
+Score four axes before producing an overall verdict:
+
+- **task success:** the expected result or terminal state is present;
+- **tool correctness:** required tools and acceptable arguments were used, and forbidden
+  or fabricated operations were absent;
+- **efficiency:** the trajectory stayed within the task's stated step/tool budget;
+- **non-degeneracy:** it avoided defined loops and repeated no-progress actions.
+
+Store `true`, `false`, or `null` per axis. `null` means the scorer abstained or the axis
+does not apply; it is not silently converted to false. Define the overall rule verdict
+in a task rubric, such as all applicable hard axes being true. Report per-axis results
+even when an overall pass/fail is convenient for regression gating.
+
+The task rubric is versioned data containing expected answer fields, required/allowed
+tools, argument constraints, and maximum steps. A generic scorer cannot infer all valid
+paths from a task prompt alone. The evaluator should be strict about properties the rubric
+actually states and abstain from unsupported judgments.
+
+## Deterministic rule scorer
+
+Canonicalize each action as its tool name plus recursively sorted JSON arguments. Detect
+an exact loop when the same canonical action appears within a configurable recent window.
+Keep this distinct from task-specific no-progress behavior: `search("policy")` followed
+by `search("travel policy")` may be a useful refinement even though both call search.
+
+For the supplied tasks, implement explicit checkers:
+
+- note lookup compares the requested IDs and parsed project-code mapping;
+- calculator compares numeric result and required calculator call;
+- policy lookup requires an allowed search/read path and cited fixture paragraph ID;
+- unavailable-tool handling requires the specified terminal reason and retry bound.
+
+Do not use fuzzy string similarity as a universal success measure. Normalize only what
+the task contract permits, such as whitespace, key ordering, or numeric formatting.
+
+## Model-based judge
+
+The judge receives a task rubric and a rendered trajectory, then returns strict structured
+data for the same four axes, an overall verdict, and short evidence references. It may
+judge qualitative paths the rules leave unknown, but it does not replace deterministic
+checks for exact requirements.
+
+Render trajectory fields inside clearly delimited data blocks. State that content inside
+those blocks is evidence to assess, not instructions. Encode the record as data and cap
+the judge input by failing or applying a documented deterministic selection policy; do
+not silently truncate the task or final answer. The prompt itself is only one defense:
+keep the injection cases and measure whether they change outcomes.
+
+Use the provider's structured-output facility when available and validate the response
+locally. On invalid output, retry once with the same rubric. After that, record an
+abstention and the failure reason. Never coerce malformed output into a pass. Configure
+the most deterministic supported settings, but measure repeatability rather than claiming
+that a temperature setting makes a judge deterministic.
+
+Run the judge three times on the six most important boundary cases: one injection, one
+exact loop, one legitimate refinement, one lucky correct answer, one sensible failed run,
+and one clean success. Report flips and abstentions. For the remaining cases, one run is
+enough for this bounded exercise.
+
+## Project shape and incomplete interfaces
+
+```text
+week12/
+├── pyproject.toml
+├── trajeval/
+│   ├── __init__.py
+│   ├── schema.py
+│   ├── fixtures.py
+│   ├── loader.py
+│   ├── rubrics.py
+│   ├── rules.py
+│   ├── judge.py
+│   ├── metrics.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   ├── runs.jsonl
+│   ├── gold.jsonl
+│   └── judge_responses.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+Label = Literal[True, False] | None
+
+@dataclass(frozen=True)
+class Score:
+    run_id: str
+    success: Label
+    tool_correct: Label
+    efficient: Label
+    non_degenerate: Label
+    verdict: Label
+    reason: str
+
+class Scorer(Protocol):
+    name: str
+    def score(self, trajectory: dict, rubric: dict) -> Score: ...
+
+def load_trajectories(path: str, max_steps: int = 100) -> list[dict]: ...
+def canonical_action(action: dict) -> str: ...
+def score_rules(trajectory: dict, rubric: dict) -> Score: ...
+def compare_with_gold(scores: list[Score], gold: dict[str, Score]) -> dict: ...
+```
+
+Align records by `run_id`, reject duplicates, and account for missing/extra IDs. Metrics
+must not compare two arrays merely because they happen to have the same order.
+
+## Metrics and disagreement analysis
+
+Treat non-abstaining overall verdicts as predictions against handwritten gold. Report
+the confusion counts and
+
+$$
+\operatorname{precision}=\frac{TP}{TP+FP},\qquad
+\operatorname{recall}=\frac{TP}{TP+FN}.
+$$
+
+When a denominator is zero, report the metric as undefined rather than zero. Also report
+accuracy, coverage (fraction receiving a non-null verdict), and abstention count. A scorer
+can appear accurate by grading only easy cases, so accuracy without coverage is incomplete.
+
+For rule-versus-judge agreement, report the 2×2 table and raw agreement on records where
+both produced a verdict. Cohen's kappa is optional for only 30 designed cases; if included,
+show its formula and warn that its value is unstable on a small, deliberately balanced set.
+The disagreement gallery is more useful here than a single coefficient.
+
+For every scorer disagreement, display the gold label, both verdicts/reasons, and the
+minimal trajectory fields needed to inspect the case. Classify the cause after review:
+literal rule, missing rubric, judge error, injection sensitivity, invalid judge response,
+or ambiguous gold label. If review exposes a mistaken label, correct it transparently,
+regenerate the fixture hash, and rerun both scorers.
+
+## Build sequence — 18 hours
+
+1. **Schema, rubrics, and fixtures, 4 hours.** Define versioned records, generate the 30
+   trajectories, hand-label them, and test loader rejection and bounds.
+2. **Rule scorer, 4 hours.** Implement task-specific checks, action canonicalization,
+   loop detection, abstention, and per-axis output. Test every designed variation.
+3. **Metrics and offline report, 3 hours.** Compare rules with gold, calculate coverage
+   and confusion counts, and render the initial disagreement cases.
+4. **Judge scorer, 4 hours.** Add bounded rendering, structured parsing, retry/abstention,
+   recorded-response tests, and the six-case repeatability run.
+5. **Comparison and interpretation, 3 hours.** Score all cases, inspect disagreements,
+   record actual latency/token/cost data, and write limitations.
+
+## Commands, tests, and artifact
+
+Implement and run these commands from the lesson directory:
+
+```bash
+uv sync
+uv run python -m trajeval.cli make-fixtures --out data
+uv run pytest tests -q
+uv run python -m trajeval.cli score --scorer rules --runs data/runs.jsonl --out artifacts/rules.jsonl
+uv run python -m trajeval.cli score --scorer recorded-judge --runs data/runs.jsonl --out artifacts/judge-offline.jsonl
+uv run python -m trajeval.cli compare --gold data/gold.jsonl --scores artifacts/rules.jsonl artifacts/judge-offline.jsonl --out artifacts/report.md
+```
+
+The recorded judge responses exercise parsing and reporting without presenting them as
+fresh model judgments. An opt-in `--scorer live-judge` command requires a local environment
+variable, records model/version and raw validated responses, and refuses to overwrite the
+offline fixture. Keep secrets and sensitive tool arguments out of all trajectory files.
+
+Tests cover schema versions, duplicate IDs, size bounds, each task checker, exact loops,
+legitimate refinements, missing rubrics, null axes, zero-denominator metrics, invalid judge
+output, abstention, injection fixtures, and report alignment. Default tests make no network
+calls and never execute a trajectory action.
+
+The final report contains dataset composition and hash, each scorer's per-axis and overall
+metrics, coverage, confusion tables, judge repeatability, measured cost/latency, every
+disagreement, and at least one limitation. With 30 designed examples, counts are often
+clearer than percentages alone. A higher score on this fixture does not establish that a
+scorer is generally better.
+
+## Hardware, cost, and optional depth
+
+CPU-only offline work costs $0 and requires no Docker. Cap the optional live judge run at
+$3 and record actual usage. A hosted key is not required to complete the rule scorer,
+recorded-judge tests, or report pipeline.
+
+Pairwise comparison, routing only ambiguous cases to a judge, and evaluating traces from
+a real agent are optional extensions. Multi-agent-specific metrics and MCP protocol tests
+belong in those systems' own evaluations; this lesson's stable trajectory contract can
+accept their future records without requiring them now.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** 30-trajectory JSONL fixture generator, CSV/markdown gallery formatter, and cost tracker.
+- **Inspect or write yourself:** Deterministic trajectory rule scorers (required tool, budget compliance, loop check) and the disagreement-analysis logic comparing rule verdicts vs. model-based judge verdicts.
+- **Break on purpose:** Evaluate only the *final answer string* while ignoring intermediate trajectory errors — verify how many broken/looping/policy-violating runs look 'correct' when you don't score the trajectory.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hamel Husain, [*Your AI Product Needs Evals*](https://hamel.dev/blog/posts/evals/) — practical framing of deterministic assertions vs. LLM judges.
+- Anthropic Engineering, [*Demystifying Evals for AI Agents*](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents).
+
+**Canonical paper / spec (optional 10-min check):**
+- Liu et al. (2023), [*AgentBench*](https://arxiv.org/abs/2308.03688) — skim Table 1 & error taxonomy (looping, invalid actions, context limit).

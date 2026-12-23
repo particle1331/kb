@@ -1,0 +1,98 @@
+id: phase-05
+title: Phase 5 — Agents, Multi-Agent Orchestration, Context Engineering & Security Boundaries (Weeks 35–47)
+description: Demystify every agent framework down to its raw loop, multi-agent coordination, context budget, verification
+  oracle, memory, streaming modalities, and prompt-injection defense.
+status: active
+lessons:
+- id: week-035
+  title: A ReAct Loop From Raw API Calls
+  objective: Action–observation loop, strict parsing contracts & errors as observations
+  abstract: Action–observation loop, strict parsing contracts & errors as observations
+  resources: '`Deep Core`'
+- id: week-036
+  title: A Minimal Agent Harness
+  objective: Step/token budgets, repeated-action loop guards & MCP SDK tool integration
+  abstract: Step/token budgets, repeated-action loop guards & MCP SDK tool integration
+  resources: '`Agent-Lab + Audit`'
+- id: week-037
+  title: Multi-Agent Task Delegation
+  objective: Coordinator/worker DAGs, **shared vs. isolated context**, and coordination cost curves
+  abstract: Coordinator/worker DAGs, **shared vs. isolated context**, and coordination cost curves
+  resources: '`Agent-Lab + Audit`'
+- id: week-038
+  title: Context Engineering & Spec-Driven Agent Verification
+  objective: '**Prompt-cache prefix stability**, context rot, property-test oracles & diff auditing'
+  abstract: '**Prompt-cache prefix stability**, context rot, property-test oracles & diff auditing'
+  resources: '`Deep Core`'
+- id: week-039
+  title: Long-Context Management
+  objective: Structural packing vs. naive truncation; avoiding mid-item cuts & lost-in-the-middle
+  abstract: Structural packing vs. naive truncation; avoiding mid-item cuts & lost-in-the-middle
+  resources: '`Agent-Lab + Audit`'
+- id: week-040
+  title: Long-Term Agent Memory
+  objective: Episodic→semantic consolidation, eviction scoring & resolving contradicting facts
+  abstract: Episodic→semantic consolidation, eviction scoring & resolving contradicting facts
+  resources: '`Agent-Lab + Audit`'
+- id: week-041
+  title: Reasoning & Test-Time Compute
+  objective: Marginalizing over chains (self-consistency), verifier Best-of-N & step-search curves
+  abstract: Marginalizing over chains (self-consistency), verifier Best-of-N & step-search curves
+  resources: '`Deep Core`'
+- id: week-042
+  title: Agentic, Iterative RAG
+  objective: Query decomposition, per-hop sufficiency checks & corrective re-retrieval boundaries
+  abstract: Query decomposition, per-hop sufficiency checks & corrective re-retrieval boundaries
+  resources: '`Agent-Lab + Audit`'
+- id: week-043
+  title: Structured Browser Perception vs. Pixels
+  objective: 'DOM/accessibility tree vs. raw vision screenshots: cost, accuracy & failure modes'
+  abstract: 'DOM/accessibility tree vs. raw vision screenshots: cost, accuracy & failure modes'
+  resources: '`Agent-Lab + Audit`'
+- id: week-044
+  title: Candidate Generation vs. LLM Re-Ranking
+  objective: Two-tower classical retrieval handling scale while the LLM handles the last mile
+  abstract: Two-tower classical retrieval handling scale while the LLM handles the last mile
+  resources: '`Agent-Lab + Audit`'
+- id: week-045
+  title: Traceback-Conditioned Self-Repair & Code Sandboxing
+  objective: Execution feedback beating blind retries + hardened Docker container isolation
+  abstract: Execution feedback beating blind retries + hardened Docker container isolation
+  resources: '`Agent-Lab + Audit`'
+- id: week-046
+  title: Realtime Voice, Audio & Streaming Multimodal Pipelines
+  objective: <700 ms latency budgets, semantic endpointing, clause-chunked TTS & barge-in sync
+  abstract: <700 ms latency budgets, semantic endpointing, clause-chunked TTS & barge-in sync
+  resources: '`Agent-Lab + Audit`'
+- id: week-047
+  title: Indirect Prompt-Injection Defense
+  objective: Control-vs-data separation, provenance tagging, dual-LLM quarantine & confirmation gates
+  abstract: Control-vs-data separation, provenance tagging, dual-LLM quarantine & confirmation gates
+  resources: '`Deep Core`'
+items:
+- ref: note:foundations-week-08
+  lesson: week-035
+- ref: note:foundations-week-09
+  lesson: week-036
+- ref: note:foundations-week-10
+  lesson: week-037
+- ref: note:foundations-week-41
+  lesson: week-038
+- ref: note:foundations-week-27
+  lesson: week-039
+- ref: note:foundations-week-28
+  lesson: week-040
+- ref: note:foundations-week-29
+  lesson: week-041
+- ref: note:foundations-week-30
+  lesson: week-042
+- ref: note:ai-apps-week-05
+  lesson: week-043
+- ref: note:ai-apps-week-06
+  lesson: week-044
+- ref: note:ai-apps-week-10
+  lesson: week-045
+- ref: note:ai-apps-week-23
+  lesson: week-046
+- ref: note:ai-apps-week-21
+  lesson: week-047

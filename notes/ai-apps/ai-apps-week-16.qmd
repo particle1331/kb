@@ -1,0 +1,443 @@
+---
+id: ai-apps-week-16
+title: AI16. Cross-Modal Retrieval With an Incremental Media Index
+status: active
+source_path: ai-apps/week16.md
+---
+# AI16. Cross-Modal Retrieval With an Incremental Media Index
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Searching a photo library by typing a description is the feature everyone now
+expects, and the intuitive way to build it — caption every image, then do text
+search over the captions — is both lossy and expensive. This week builds
+cross-modal retrieval directly: a CLIP/SigLIP-style dual encoder embeds every
+image once into an ANN index, natural-language queries are embedded by the same
+model's text tower, and nearest neighbors are returned without any captioning
+step in between. The index is durable and incremental: content hashes skip
+unchanged files, only new or modified items are embedded, and updates survive a
+restart. Retrieval quality (recall@k and mAP), query latency, and incremental
+update cost are measured against caption-then-BM25 and full-rebuild baselines.
+The result shows both why the shared embedding space works and how lifecycle
+engineering keeps it useful as the collection changes.
+
+## Prerequisites
+
+- **Vector-retrieval concepts:** comfort with embeddings, cosine similarity, and the
+  approximate-nearest-neighbor (ANN) tradeoff. You should understand *conceptually*
+  what an ANN index buys you (sublinear query time at the cost of approximate
+  recall) — this week supplies the image/text vectors that go into such an index,
+  but does not re-teach the index internals.
+- Basic PyTorch tensor handling: loading a pretrained model, running a forward
+  pass in `torch.no_grad()`, moving between NumPy and tensors.
+- Familiarity with precision/recall-style evaluation. If you have not built a
+  ranked-retrieval eval before, the [Benchmark](#benchmark-caption-then-bm25-vs-cross-modal)
+  section walks the metrics from first principles.
+- No prior CLIP knowledge assumed — the [Concepts](#concepts-one-shared-space-for-two-modalities)
+  section derives what you need.
+
+## Concepts: one shared space for two modalities
+
+The entire feature rests on one idea: **a dual encoder maps images and text into
+the same vector space, trained so that a matching image–caption pair lands close
+together and a mismatched pair lands far apart.** Once that space exists, "search
+by typing" is just nearest-neighbor lookup across the modality boundary.
+
+### The dual encoder
+
+A CLIP/SigLIP-style model has two separate towers:
+
+- an **image encoder** $f_{\text{img}}: \text{image} \to \mathbb{R}^d$
+- a **text encoder** $f_{\text{txt}}: \text{text} \to \mathbb{R}^d$
+
+Both emit a $d$-dimensional vector (commonly $d = 512$ or $768$). Crucially the
+towers do **not** share weights — they share only the *output space*. The training
+objective is what glues that space together.
+
+Every embedding is L2-normalized to the unit hypersphere:
+
+$$\hat{v} = \frac{v}{\lVert v \rVert_2}, \qquad \lVert \hat{v} \rVert_2 = 1.$$
+
+On unit vectors, cosine similarity reduces to a dot product:
+
+$$\text{sim}(\hat{u}, \hat{v}) = \hat{u} \cdot \hat{v} = \cos\theta \in [-1, 1].$$
+
+That is the only scoring function you need. An image $I$ is relevant to a text
+query $q$ to the degree that $f_{\text{img}}(I) \cdot f_{\text{txt}}(q)$ is large.
+
+### Why the space is aligned (the contrastive objective)
+
+You are not training the model this week — you use a pretrained one — but you
+should understand *why* it works, because it explains the failure modes you will
+see in your benchmark. CLIP is trained with a contrastive loss over a batch of
+$N$ image–text pairs. Let $s_{ij} = \hat{I}_i \cdot \hat{T}_j / \tau$ be the scaled
+similarity between image $i$ and text $j$, with temperature $\tau$. The
+image-to-text half of the InfoNCE loss is
+
+$$\mathcal{L}_{\text{i}\to\text{t}} = -\frac{1}{N}\sum_{i=1}^{N}
+\log \frac{\exp(s_{ii})}{\sum_{j=1}^{N} \exp(s_{ij})},$$
+
+with a symmetric text-to-image term. The diagonal pairs $(i,i)$ are the true
+matches; every off-diagonal entry is treated as a negative. Minimizing this pulls
+each image toward its own caption and pushes it away from every other caption in
+the batch. SigLIP swaps the softmax for a pairwise sigmoid loss (each pair judged
+independently as match/non-match), which trains stably at larger batch sizes —
+either family works here.
+
+The practical consequence: the space is aligned for **caption-like** text —
+descriptions of visible content. It is *not* aligned for proper nouns, dates,
+or anything not visually depicted ("photos from my 2019 trip" will fail; "two
+people on a snowy mountain" will work). Your benchmark should include a few of
+these to expose the boundary honestly.
+
+### Why caption-then-BM25 is the wrong baseline to lose to
+
+The intuitive pipeline is: run an image-captioning model on every photo, store
+the captions as text, and do lexical (BM25) search over them at query time. This
+is the baseline you must **beat**, and understanding why it is weak sharpens the
+whole week:
+
+- **Lossy bottleneck.** A caption is a few dozen tokens; it discards almost
+  everything the image encoder would have preserved. "A dog" cannot later match
+  "golden retriever puppy on a red couch."
+- **Lexical brittleness.** BM25 matches tokens, not meaning. "Sunset" will not
+  retrieve a caption that says "dusk" unless you bolt on synonym expansion.
+- **Expensive to build.** Captioning is autoregressive generation per image —
+  far slower and (if hosted) far costlier than a single embedding forward pass.
+
+Cross-modal retrieval removes the captioning stage entirely: one forward pass per
+image at index time, one forward pass per query, and a dot product to rank. The
+benchmark's job is to put numbers on all three of those advantages.
+
+### Approximate nearest neighbors (the retrieval substrate)
+
+At small library sizes ($N \lesssim 10^4$) a brute-force scan — one matrix–vector
+product $X\hat{q}$ over the stacked embedding matrix $X \in \mathbb{R}^{N \times d}$
+— is exact and fast enough to be your correctness oracle. For realistic sizes you
+add an ANN index (HNSW or IVF) that trades a little recall for sublinear query
+time. Keep the brute-force path available: it is how you measure the ANN index's
+**recall loss** as a separate, named number rather than letting approximation
+silently degrade quality.
+
+### Incremental indexing is a lifecycle problem
+
+Store a content hash, embedding-model version, and index status for every item. A
+repeat import with the same hash and model version must perform no embedding work. A
+changed file invalidates only its own vector; a model-version change deliberately
+triggers a rebuild. Stage metadata and vector updates so interruption cannot leave the
+catalog claiming an item is searchable before its vector is durable.
+
+## What you're building
+
+A small media-search library plus a benchmark harness. The library ingests a
+folder of images, incrementally embeds new or changed files, and serves ranked results for free-text
+queries. The harness runs the same query set through both your cross-modal
+retriever and a caption-then-BM25 baseline and reports the comparison.
+
+### File structure
+
+```
+week16-photo-search/
+├── README.md
+├── pyproject.toml
+├── .env.example              # only if you opt into a hosted embedding API
+├── data/
+│   ├── images/               # the photo collection (git-ignored)
+│   └── qrels.jsonl           # labeled query → relevant-image-ids (ground truth)
+├── src/
+│   └── photosearch/
+│       ├── __init__.py
+│       ├── encoders.py       # image + text embedding (the dual encoder)
+│       ├── index.py          # brute-force + ANN vector index
+│       ├── catalog.py        # hashes, model version, durable lifecycle state
+│       ├── search.py         # end-to-end query → ranked image ids
+│       ├── baseline.py       # caption-then-BM25 pipeline
+│       └── metrics.py        # recall@k, mAP, latency timing
+├── scripts/
+│   ├── build_index.py        # embed the library, persist the index
+│   └── run_benchmark.py      # cross-modal vs. baseline → results table
+└── tests/
+    ├── test_metrics.py       # metric correctness on tiny hand-checked inputs
+    └── test_search.py        # a known query returns its known image
+```
+
+### Key stub interfaces
+
+Start from these signatures. Bodies are intentionally left as `...` / `# TODO` —
+the point of the week is that you fill them in.
+
+```python
+# encoders.py
+from dataclasses import dataclass
+import numpy as np
+from PIL import Image
+
+
+@dataclass
+class DualEncoder:
+    """Wraps a pretrained CLIP/SigLIP model exposing both towers.
+
+    Both methods must return L2-normalized float32 arrays so that cosine
+    similarity is a plain dot product downstream.
+    """
+    model_name: str = "ViT-B-32"          # e.g. open_clip / SigLIP checkpoint
+    device: str = "cpu"
+
+    def embed_images(self, images: list[Image.Image]) -> np.ndarray:
+        """Return shape (len(images), d), L2-normalized. Batch internally."""
+        ...  # TODO: preprocess -> image tower -> normalize
+
+    def embed_texts(self, texts: list[str]) -> np.ndarray:
+        """Return shape (len(texts), d), L2-normalized. Use the *text* tower."""
+        ...  # TODO: tokenize -> text tower -> normalize
+
+    @property
+    def dim(self) -> int:
+        """Embedding dimensionality d."""
+        ...
+```
+
+```python
+# index.py
+from typing import Protocol
+import numpy as np
+
+
+class VectorIndex(Protocol):
+    """Anything that can be built from vectors and queried for top-k."""
+
+    def add(self, ids: list[str], vectors: np.ndarray) -> None: ...
+    def search(self, query: np.ndarray, k: int) -> list[tuple[str, float]]:
+        """Return up to k (image_id, similarity) pairs, highest first."""
+        ...
+    def save(self, path: str) -> None: ...
+    @classmethod
+    def load(cls, path: str) -> "VectorIndex": ...
+
+
+class BruteForceIndex:
+    """Exact cosine search. Your correctness oracle for the ANN index."""
+
+    def __init__(self, dim: int) -> None:
+        self._ids: list[str] = []
+        self._matrix: np.ndarray | None = None   # (N, d), rows normalized
+
+    def add(self, ids: list[str], vectors: np.ndarray) -> None:
+        ...  # TODO: stack normalized rows, remember ids
+
+    def search(self, query: np.ndarray, k: int) -> list[tuple[str, float]]:
+        ...  # TODO: scores = self._matrix @ query; argsort top-k
+
+
+class AnnIndex:
+    """HNSW/IVF wrapper (e.g. hnswlib / faiss). Same interface, approximate."""
+    # TODO: build param (m / ef_construction), query param (ef_search)
+    ...
+```
+
+```python
+# search.py
+from dataclasses import dataclass
+
+
+@dataclass
+class SearchResult:
+    image_id: str
+    score: float
+
+
+class PhotoSearcher:
+    def __init__(self, encoder, index) -> None:
+        self.encoder = encoder
+        self.index = index
+
+    def query(self, text: str, k: int = 20) -> list[SearchResult]:
+        """Embed the text with the *text* tower, search the image index."""
+        ...  # TODO: encoder.embed_texts([text]) -> index.search -> wrap
+```
+
+```python
+# baseline.py
+class CaptionBM25Baseline:
+    """Caption every image once, then lexical search over the captions."""
+
+    def build(self, image_paths: list[str]) -> None:
+        # TODO: run a captioning model per image; tokenize; build BM25 stats
+        ...
+
+    def query(self, text: str, k: int = 20) -> list[tuple[str, float]]:
+        # TODO: BM25 score the query against every caption; return top-k
+        ...
+```
+
+```python
+# metrics.py
+def recall_at_k(ranked_ids: list[str], relevant: set[str], k: int) -> float:
+    """|relevant ∩ top-k| / |relevant|."""
+    ...
+
+def average_precision(ranked_ids: list[str], relevant: set[str]) -> float:
+    """AP = mean of precision@i over the ranks i where a relevant item appears."""
+    ...
+
+def mean_average_precision(per_query_ap: list[float]) -> float:
+    ...
+```
+
+## Build path
+
+Work in milestones, keeping each one independently checkable:
+
+1. **Encoders first.** Wire up `DualEncoder` around a pretrained checkpoint
+   (`open_clip` or a SigLIP model via `transformers`). Sanity-check the alignment
+   before anything else: embed one image and a handful of texts, confirm the
+   *correct* description scores highest. If it does not, your normalization or
+   tower selection is wrong — fix it here, not later.
+2. **Brute-force index.** Implement `BruteForceIndex`. Stack embeddings into
+   $X$, score a query as $X\hat{q}$, take the top-$k$. This is exact and becomes
+   your oracle.
+3. **End-to-end search.** Assemble `PhotoSearcher`. Type a query, get ranked
+   image ids back. Eyeball a dozen queries over your own photos before touching
+   metrics — obvious wins and losses tell you the pipeline is alive.
+4. **Persistence + incremental lifecycle.** Add `build_index.py`, a durable catalog,
+   and `AnnIndex`. Re-importing an unchanged folder must embed zero items; changing
+   one file must update exactly one item. Measure ANN recall *against the brute-force
+   results* so approximation is a number you own, not a hidden regression.
+5. **Baseline.** Build `CaptionBM25Baseline` — a captioning model over the same
+   images, BM25 over the captions. Keep it honest (a real captioner, reasonable
+   tokenization); a strawman baseline proves nothing.
+6. **Benchmark.** Wire `run_benchmark.py` to score both retrieval systems and compare
+   incremental imports with full rebuilds across growing batches.
+
+### The labeled query set (`qrels.jsonl`)
+
+You need ground truth to measure anything. Each line maps a query to the set of
+image ids that genuinely satisfy it:
+
+```jsonl
+{"query": "two people on a snowy mountain", "relevant": ["img_0041", "img_0207"]}
+{"query": "a golden dog on a couch", "relevant": ["img_0112"]}
+```
+
+Aim for ~30–60 queries spanning easy (single dominant object), compositional
+("red car next to a bicycle"), and deliberately hard/adversarial (proper nouns,
+non-visual attributes) cases. Label them by hand against your own collection —
+this is the most valuable hour of the week and the thing that makes every later
+number trustworthy.
+
+## Benchmark: caption-then-BM25 vs. cross-modal
+
+This is the checkable artifact. Hold the image collection and the labeled query
+set constant; vary only the retrieval mechanism.
+
+### Metrics
+
+- **Recall@k** — of all truly relevant images for a query, what fraction appear
+  in the top $k$? Report at $k \in \{1, 5, 10, 20\}$.
+- **mAP** — mean over queries of Average Precision, rewarding relevant items for
+  ranking *high*, not merely appearing. For one query,
+
+  $$\text{AP} = \frac{1}{|R|}\sum_{i=1}^{k} \text{precision@}i \cdot \mathbb{1}[\text{item}_i \in R],$$
+
+  where $R$ is the relevant set; mAP averages AP across all queries.
+- **Per-query latency** — median and p95 wall-clock for query embedding + search,
+  reported separately from index-build cost.
+- **One-time index build cost** — wall-clock and (if hosted) dollar cost to embed
+  the whole library, versus captioning the whole library for the baseline. This
+  is where cross-modal's cheapness shows up.
+- **Incremental update cost** — files embedded, wall-clock, and top-$k$ overlap with
+  a full rebuild after unchanged, added, modified, and deleted-file batches.
+
+### Expected shape of the result
+
+A single table, roughly:
+
+| System | R@1 | R@5 | R@10 | mAP | Query latency (p50) | Index build |
+| --- | --- | --- | --- | --- | --- | --- |
+| Caption → BM25 | … | … | … | … | … | … (captioning) |
+| Cross-modal (brute force) | … | … | … | … | … | … (embedding) |
+| Cross-modal (ANN) | … | … | … | … | … (faster) | … |
+
+You are looking for three effects, each of which should be visible in *your* numbers:
+
+1. **Cross-modal wins on accuracy** — higher recall@k and mAP, with the largest
+   gap on compositional and synonym queries where BM25's lexical matching breaks.
+2. **Cross-modal wins on build cost** — one embedding pass per image beats one
+   caption-generation pass per image, often by a large factor.
+3. **ANN trades a little recall for latency** — the ANN row should closely track
+   the brute-force row on quality (report the recall gap explicitly) while cutting
+   query latency at larger $N$.
+
+If cross-modal does *not* win, do not paper over it — investigate. Common causes:
+a mis-selected tower, un-normalized vectors, a query set that happens to be
+lexically easy, or an unfairly weak baseline. The closing claim of the week must
+be legible in the table, not asserted around it.
+
+### Optional ablations (stretch)
+
+- **Model size / family.** Swap ViT-B/32 → ViT-L/14, or CLIP → SigLIP; plot
+  accuracy vs. per-image embedding time.
+- **Prompt templating.** CLIP text towers were trained on caption-like strings;
+  wrapping queries as `"a photo of {query}"` sometimes lifts recall measurably.
+  Report the delta.
+- **Query-set difficulty split.** Break results out by easy / compositional /
+  adversarial buckets to show *where* the shared space helps most.
+
+## Running and testing
+
+```bash
+# build the persistent image index once
+python scripts/build_index.py --images data/images --out data/index
+
+# run the comparison and print the results table
+python scripts/run_benchmark.py --index data/index --qrels data/qrels.jsonl
+```
+
+Testing focuses on the parts where a silent bug would corrupt every downstream
+number:
+
+- **Metric correctness** (`test_metrics.py`): feed `recall_at_k`,
+  `average_precision`, and `mean_average_precision` tiny hand-constructed rankings
+  whose answers you computed by hand. A wrong metric invalidates the whole
+  benchmark, so pin these first.
+- **End-to-end smoke** (`test_search.py`): index a handful of images with one
+  obvious query each ("a red apple"), assert the intended image is returned in the
+  top result. Catches tower mix-ups and normalization bugs.
+- **ANN ≈ brute force**: on a small fixture, assert the ANN index's top-k overlaps
+  the brute-force top-k above a recall threshold — turning "approximate" into an
+  asserted bound rather than a hope.
+
+If you opt into a hosted multimodal-embedding API instead of a local model, read
+the key from the environment, ship a `.env.example` (never a real `.env`), and
+keep `data/images/` git-ignored so you never commit someone's photo library.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** A small open CLIP/SigLIP checkpoint embeds images and queries
+  locally at the library sizes used here. A GPU only speeds up the one-time bulk
+  image embedding and is never required.
+- **Cost: effectively \$0.** Running a local open embedding model incurs no
+  per-query cost, consistent with the course README's note that the photo-library
+  weeks (16–18) run local image-embedding models on CPU. Optionally spend a few
+  dollars on a hosted multimodal-embedding API if you prefer not to run one
+  locally; if you do, keep secrets in an untracked `.env` and commit only
+  `.env.example`.
+- **No subscriptions required.** No Docker, no managed database, no paid tier.
+  Keep `data/images/` out of version control.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Local photo folder fixture, CLIP/SigLIP model loader, caption+BM25 baseline, and latency/cost benchmark.
+- **Inspect or write yourself:** Dual-encoder shared-space cosine search (`text_emb @ img_embs.T`), SHA-256 content-hash incremental diffing (insert/update/delete only changed files), and durable index persistence across restarts.
+- **Break on purpose:** Modify 2 files in a 500-image library and restart the process — verify incremental hashing embeds only 2 items instead of 500, and query an uncaptioned visual detail where caption+BM25 fails.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- OpenAI Blog, [*CLIP: Connecting Text and Images*](https://openai.com/index/clip/) & Hugging Face `transformers` SigLIP guide.
+
+**Canonical paper / spec (optional 10-min check):**
+- Radford et al. (2021), [*CLIP*](https://arxiv.org/abs/2103.00020) — Figure 1 (contrastive dual-encoder matrix).

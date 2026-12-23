@@ -1,0 +1,314 @@
+---
+id: optional-electives-week-123
+title: MISC23. Model-Based RL
+status: active
+source_path: optional_electives/week123.md
+---
+# MISC23. Model-Based RL
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 4 — Beyond Standard Online RL
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Planning with a learned world model is a fundamentally different strategy from
+model-free trial and error, and it's worth experiencing directly rather than
+taking on faith. This week you learn a dynamics model from environment
+interaction and plan with it — using random shooting or MPC — instead of
+learning a value function or policy directly. Sample efficiency, measured in
+environment interactions needed to reach a target, is compared against a
+model-free baseline from an earlier week on the same or a similar task. Planning
+with a learned world model emerges as a distinct strategy with its own
+sample-efficiency profile.
+
+## Prerequisites
+
+This week is deliberately buildable from concepts alone — you do not need to
+reopen any earlier week's code. What you should carry in:
+
+- **A model-free baseline as a concept.** From Arc 2 or Arc 3 you have already
+  built at least one agent that learns purely by trial and error — a value-based
+  agent (DQN, Week 5) or a policy-gradient agent (PPO, Week 9). You need only the
+  *idea* of it here: an agent that never models the environment, only maps
+  states to values or actions from reward signal. You'll use its published
+  sample-efficiency behavior as the thing to beat, not its source.
+- **Supervised regression with PyTorch.** A learned dynamics model is ordinary
+  supervised learning: fit $f_\theta(s, a) \approx s'$ from collected
+  transitions. Comfort with a training loop, an MSE loss, and a train/validation
+  split is the whole prerequisite on the modeling side.
+- **MDP vocabulary.** State, action, transition, reward, and episode return, at
+  the intuitive level from Arc 1. You need to know what "the next state" and "the
+  cumulative reward of a rollout" mean; you do not need formal proofs.
+- **The exploration problem, informally.** Model-based control is only as good as
+  the data the model was trained on. Knowing that an agent can be confidently
+  wrong in regions it has never visited is enough motivation for the
+  data-collection loop below.
+
+## Why plan instead of learn a policy?
+
+A model-free agent treats the environment as a black box. Every improvement it
+makes is paid for in real interactions: to learn that action $a$ in state $s$ is
+bad, it must actually take $a$ in $s$ (or something close) and feel the poor
+return. That is robust — it never assumes anything false about the world — but it
+is *expensive* in environment steps, because the only channel for information is
+the reward signal itself.
+
+Model-based RL adds a second channel. Instead of only asking "what return did I
+get?", it also asks "what happened?" — and fits a predictive model of the
+dynamics from those observed transitions. Once you have even a mediocre model of
+"if I'm in state $s$ and take action $a$, I land near state $s'$", you can do
+something a model-free agent cannot: *imagine* the consequences of actions you
+have never actually taken, by rolling the model forward in your head, and pick
+the action sequence that looks best. The real environment is queried only to (a)
+collect data to improve the model and (b) execute the single action the planner
+recommends.
+
+The bet is that a transition is far more informative than a scalar reward. One
+real step teaches the model about the local geometry of the dynamics, which the
+planner can then exploit across many hypothetical futures for free. When the bet
+pays off, you reach a target performance in dramatically fewer real interactions
+than a model-free agent needs — that sample-efficiency gap is exactly what this
+week measures. The catch, which you will also see, is that planning is only as
+trustworthy as the model, and the model is only accurate where you have data.
+
+### The three objects, formally
+
+**1. The learned dynamics model.** Fit parameters $\theta$ so the model predicts
+the next state from the current state and action. Predicting the *delta* rather
+than the absolute next state is usually far easier to learn:
+
+$$
+\hat{\Delta} = f_\theta(s_t, a_t), \qquad \hat{s}_{t+1} = s_t + \hat{\Delta}.
+$$
+
+Train it as plain regression over a dataset $\mathcal{D}$ of observed
+transitions $(s_t, a_t, s_{t+1})$:
+
+$$
+\mathcal{L}(\theta) = \frac{1}{|\mathcal{D}|}
+\sum_{(s_t, a_t, s_{t+1}) \in \mathcal{D}}
+\big\lVert\, s_t + f_\theta(s_t, a_t) - s_{t+1} \,\big\rVert_2^2 .
+$$
+
+Normalize inputs and targets (subtract mean, divide by std over $\mathcal{D}$) —
+untuned scales are the most common reason a dynamics model refuses to learn.
+
+**2. The planning objective (random shooting).** At decision time, in real state
+$s_t$, you want the action sequence that the *model* predicts will earn the most
+reward over a horizon $H$. Sample $N$ candidate action sequences
+$\mathbf{a}^{(i)} = (a_0^{(i)}, \dots, a_{H-1}^{(i)})$ from some proposal
+distribution (uniform over the action space is the simplest), roll each one
+forward through $f_\theta$ from $s_t$, and score it by predicted return:
+
+$$
+\mathbf{a}^{\star} = \arg\max_{i \in \{1,\dots,N\}}
+\sum_{h=0}^{H-1} r\big(\hat{s}_h^{(i)}, a_h^{(i)}\big),
+\qquad
+\hat{s}_{0}^{(i)} = s_t,\;\;
+\hat{s}_{h+1}^{(i)} = \hat{s}_h^{(i)} + f_\theta\big(\hat{s}_h^{(i)}, a_h^{(i)}\big).
+$$
+
+Here $r(\cdot,\cdot)$ is the *known* reward function of the task (for the
+standard control environments you assume it is available; if it is not, learning
+it is an optional extra). Random shooting is embarrassingly parallel — all $N$
+sequences over all $H$ steps are one batched forward pass through the model.
+
+**3. Receding-horizon control (MPC).** You do not commit to the whole winning
+sequence. You execute only its first action in the real environment, observe the
+true next state, and then **replan from scratch** at the next step:
+
+$$
+a_t = \big(\mathbf{a}^{\star}\big)_0,
+\qquad
+s_{t+1} \sim \text{env}(s_t, a_t),
+\qquad
+\text{then replan at } s_{t+1}.
+$$
+
+This receding horizon is what keeps a rough model useful: prediction error
+compounds over a rollout, so a plan that looks great $H$ steps out is unreliable
+at its tail — but its *first* action is grounded in the true current state, so
+executing one step at a time and re-solving continually corrects for model drift.
+
+## What you're building
+
+A model-based control agent for a standard continuous- or discrete-control task
+(CartPole, Pendulum, or a similar low-dimensional Gymnasium environment), with an
+outer loop that alternates data collection and model fitting, and an MPC planner
+that acts using the learned model.
+
+### Suggested file structure
+
+```
+courses/reinforcement-learning/week12/
+├── README.md                # this guide
+├── env.py                   # task wrapper + known reward function r(s, a)
+├── dynamics.py              # DynamicsModel: (s, a) -> Δs, plus normalization
+├── data.py                  # ReplayBuffer + collect_transitions loop
+├── planner.py               # RandomShootingPlanner / MPC controller
+├── train.py                 # outer loop: collect -> fit model -> plan -> repeat
+├── evaluate.py              # sample-efficiency curve vs model-free baseline
+└── config.py                # horizon H, num samples N, model size, seeds, ...
+```
+
+### Stub interfaces
+
+Sketches, not solutions — fill in the bodies yourself.
+
+```python
+# dynamics.py
+class DynamicsModel(nn.Module):
+    """Predicts the state delta: forward(s, a) -> Δŝ, so ŝ' = s + Δŝ."""
+    def __init__(self, state_dim: int, action_dim: int, hidden: int = 256): ...
+
+    def forward(self, state, action):
+        # concat [state, action] -> MLP -> predicted delta
+        ...
+
+    def fit(self, buffer, epochs: int) -> dict:
+        # normalize inputs/targets from buffer stats; MSE on Δ; return train/val loss
+        ...
+```
+
+```python
+# data.py
+class ReplayBuffer:
+    """Stores (s, a, s', r) transitions for model fitting."""
+    def add(self, s, a, s_next, r): ...
+    def as_dataset(self): ...   # tensors for supervised fitting
+
+def collect_transitions(env, policy, n_steps, buffer):
+    """Roll `policy` (random at first, planner later) and store what happens."""
+    ...
+```
+
+```python
+# planner.py
+class RandomShootingPlanner:
+    """Chooses an action by imagining N sequences through the learned model."""
+    def __init__(self, model, reward_fn, horizon: int, num_samples: int): ...
+
+    def act(self, state):
+        # sample N action sequences of length H
+        # batched rollout through model; sum predicted reward per sequence
+        # return first action of the best-scoring sequence  (MPC / receding horizon)
+        ...
+```
+
+```python
+# train.py
+def train(config):
+    # 1. seed a buffer with random-policy transitions
+    # 2. fit dynamics model on the buffer
+    # 3. act with the MPC planner for one (or a few) episodes, logging env steps
+    # 4. add those transitions to the buffer; go to 2
+    # log cumulative ENVIRONMENT INTERACTIONS vs achieved return
+    ...
+```
+
+## How to build it
+
+Work outward from the pieces you can verify in isolation, so that when the full
+loop misbehaves you already know which parts are sound.
+
+1. **Environment + reward function.** Wrap the task so you can both step it and
+   evaluate its reward $r(s, a)$ analytically (needed by the planner). Confirm on
+   a handful of real transitions that your `reward_fn` reproduces the reward the
+   environment actually returns.
+2. **Dynamics model in isolation.** Collect a few thousand transitions under a
+   random policy, fit `DynamicsModel`, and check *open-loop* prediction quality:
+   from a real $s_t$, roll the model forward $H$ steps and compare predicted
+   states to the true trajectory. Watch how error compounds — this is why MPC
+   only trusts the first action.
+3. **Planner against the true model first.** Before trusting the learned model,
+   point the planner at the *real* environment dynamics (a "cheating" oracle
+   model) and confirm random shooting + MPC can actually solve the task. This
+   separates planner bugs from model bugs. If MPC can't solve it even with
+   perfect dynamics, raise $H$ or $N$, or improve the proposal distribution.
+4. **Close the loop.** Swap the oracle for the learned model and run the
+   collect → fit → plan cycle. Log **cumulative environment steps** on the x-axis
+   of everything — that axis is the entire point of the week.
+5. **Tune the two dials that matter most.** Horizon $H$ (too long → compounding
+   model error dominates; too short → planner is myopic) and sample count $N$
+   (more candidates → better plans, linearly more compute). Everything else is
+   secondary.
+
+Keep every random seed configurable and logged; sample-efficiency claims are
+noisy and only mean something averaged over several seeds.
+
+## The checkable artifact
+
+**A sample-efficiency comparison: environment interactions to a target
+performance, model-based vs a model-free baseline, on the same or a similar
+task.**
+
+**Methodology.**
+
+- Pick one target: a return threshold on the chosen task (e.g. "balances for
+  ≥195 average return on CartPole", or a fixed reward level on Pendulum). Use the
+  *same* target and *same* environment for both agents.
+- For the **model-based** agent, run the collect → fit → plan loop and record the
+  cumulative count of real environment steps taken at the moment evaluation
+  return first crosses (and stays above) the target. Repeat over ≥5 seeds.
+- For the **model-free baseline**, you do not need to rebuild it — use its
+  known/published interactions-to-target on the same task as the reference point,
+  or re-run a standard implementation if convenient. Either way, express it in
+  the *same unit*: real environment steps to the same target.
+- Plot **evaluation return (y) vs cumulative environment interactions (x)** for
+  both agents on one chart, with per-seed spread (min–max band or std). Mark the
+  target line and read off where each curve crosses it.
+
+**Expected result shape.** The model-based curve should rise to the target in
+**substantially fewer environment interactions** — commonly an order of
+magnitude fewer on these small tasks — because each real step feeds the model,
+which the planner then exploits across many imagined futures. Its asymptotic
+return may plateau *below* a well-tuned model-free agent's, since planning
+quality is capped by model accuracy and compounding error. So the honest headline
+is a **trade**: model-based reaches "good enough" far sooner, model-free may reach
+"best" eventually. A plausible failure mode to report if you see it: the
+model-based curve stalls or degrades because the planner exploits errors in
+under-visited regions of the model — the model is confidently wrong where it has
+no data. Documenting that (and whether more diverse data collection fixes it) is a
+legitimate result.
+
+## How to run and test it
+
+Wire up a couple of entry points and a small test layer:
+
+```
+# fit + plan, logging interactions-to-target
+python train.py --config config.py --seed 0
+
+# produce the sample-efficiency chart vs the model-free reference
+python evaluate.py --runs runs/ --baseline model_free_reference.json
+```
+
+Sanity checks worth automating before you trust any headline number:
+
+- **Model regression test.** On a held-out set of transitions, one-step
+  prediction MSE is well below the variance of the deltas themselves (the model
+  beats a "predict no change" baseline).
+- **Open-loop horizon test.** Predicted vs true trajectory error grows with
+  rollout length but stays bounded over the planning horizon $H$ you actually
+  use — if it blows up before $H$, shorten $H$.
+- **Oracle-planner test.** With the true dynamics substituted for the model, MPC
+  solves the task; this guards against planner bugs masquerading as model
+  failures.
+- **Determinism test.** Fixing the seed reproduces the same interactions-to-
+  target, so your efficiency numbers are real signal, not seed luck.
+
+Only once those pass does the cross-curve comparison against the model-free
+baseline carry weight — and that comparison, averaged over seeds with its spread
+shown, is the deliverable for the week.
+
+## Hardware, cost & subscriptions
+
+- **CPU is sufficient.** The environments are low-dimensional and the dynamics
+  model is a small MLP; the whole loop runs locally on a laptop.
+- **GPU optional.** A free Colab T4 (or similar) only speeds up dynamics-model
+  fitting and large batched planning rollouts; it is never required.
+- **Cost: \$0.** Gymnasium (or equivalent) environments run locally; no hosted
+  API calls, no cloud account, no Docker needed anywhere this week.
+- **Budget: ~15–20 hours**, AI-assisted — most of it on the dynamics model and
+  planner tuning, not boilerplate.

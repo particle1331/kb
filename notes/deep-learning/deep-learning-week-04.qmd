@@ -1,0 +1,414 @@
+---
+id: deep-learning-week-04
+title: DL04. RNN/LSTM From Scratch
+status: active
+source_path: deep-learning/week04.md
+---
+# DL04. RNN/LSTM From Scratch
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 1 — Foundations of Learning
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Understanding exactly why recurrence struggles with long sequences is what makes
+attention — the subject of the next arc — feel inevitable rather than arbitrary.
+This week builds a vanilla RNN and an LSTM by hand on a toy sequence task (a copy
+task or character-level language modeling), instrumenting gradient norms through
+time as each network trains. The resulting gradient-norm-versus-timestep plots
+show vanishing gradients emerging clearly in the RNN and LSTM gating measurably
+mitigating them on the same task. This motivates attention directly: it is the
+specific failure mode attention was invented to route around.
+
+This is the last week of Arc 1. By the end you'll have a recurrent model you can
+unroll, backpropagate through by hand (via your Week 1 autograd engine), and — most
+importantly — one whose gradient pathology you can *measure*, not just assert.
+
+## Prerequisites
+
+- **Week 1 (Autograd Engine From Scratch)** — conceptual and structural. The
+  RNN/LSTM cells are composed entirely from your reverse-mode autodiff `Tensor`
+  ops (`+`, `*`, matmul, `tanh`, `sigmoid`). If your engine only supports scalars,
+  you'll want small-tensor support here; if it already does tensors, you're ready.
+- **Week 2 (MLP + Optimizer Zoo)** — you reuse the training-loop shape and an
+  optimizer (SGD or Adam). Recurrence adds a *time* axis to the same loop.
+- **Week 3 (Regularization & Generalization)** — conceptual. You'll watch a
+  train/val gap again, and gradient clipping shows up here as a stability tool.
+- **Math comfort:** the chain rule through a *composed-over-time* function
+  (backpropagation through time is just the chain rule applied to an unrolled
+  graph), and enough linear algebra to reason about repeated multiplication by a
+  weight matrix $W_{hh}$.
+
+## Concepts and theory
+
+### Recurrence as a shared-weight deep network
+
+A recurrent network processes a sequence $x_1, \dots, x_T$ by maintaining a hidden
+state $h_t$ updated at each step from the previous state and the current input. The
+vanilla ("Elman") RNN cell is:
+
+$$
+h_t = \tanh\!\big(W_{hh}\, h_{t-1} + W_{xh}\, x_t + b_h\big), \qquad
+\hat{y}_t = W_{hy}\, h_t + b_y
+$$
+
+The single conceptual fact that drives this whole week: **unrolling recurrence over
+$T$ steps is exactly a feedforward network of depth $T$ that reuses the same weights
+at every layer.** Everything you know about deep networks — including how gradients
+can explode or vanish with depth — applies, but sharpened, because the *same* matrix
+$W_{hh}$ multiplies the signal at every layer.
+
+### Backpropagation through time (BPTT)
+
+Training minimizes a loss summed over timesteps, e.g. cross-entropy for
+char-level LM:
+
+$$
+\mathcal{L} = \sum_{t=1}^{T} \ell(\hat{y}_t, y_t)
+$$
+
+The gradient of the loss at time $t$ with respect to an earlier hidden state $h_k$
+($k < t$) flows *backward through every intervening step*:
+
+$$
+\frac{\partial \mathcal{L}_t}{\partial h_k}
+= \frac{\partial \mathcal{L}_t}{\partial h_t}
+  \left( \prod_{k < i \le t} \frac{\partial h_i}{\partial h_{i-1}} \right)
+$$
+
+For the vanilla RNN, each Jacobian factor is
+
+$$
+\frac{\partial h_i}{\partial h_{i-1}}
+= \text{diag}\!\big(\tanh'(z_i)\big)\, W_{hh},
+\qquad z_i = W_{hh} h_{i-1} + W_{xh} x_i + b_h.
+$$
+
+That product of $t-k$ near-identical matrices is the whole story.
+
+### Why gradients vanish (or explode)
+
+Take norms of the product above. Since $|\tanh'| \le 1$ everywhere (and is $< 1$
+away from the origin), and letting $\gamma$ bound the spectral norm of $W_{hh}$:
+
+$$
+\left\| \frac{\partial h_t}{\partial h_k} \right\|
+\;\le\; \big(\gamma \cdot \max_i \|\text{diag}(\tanh'(z_i))\|\big)^{\,t-k}.
+$$
+
+- If the effective per-step factor is $< 1$, the gradient shrinks **geometrically**
+  in the gap $t - k$: information from distant timesteps contributes essentially
+  nothing to the update. This is the **vanishing gradient** problem.
+- If it's $> 1$, the gradient grows geometrically and you get **exploding
+  gradients** — loud, obvious, and cheaply fixed with gradient clipping.
+
+Vanishing is the insidious one: training doesn't crash, it just silently fails to
+learn long-range dependencies. This is precisely the failure attention sidesteps by
+giving every position a *direct*, constant-length path to every other position.
+
+### How the LSTM routes around it
+
+The LSTM adds a **cell state** $c_t$ with an *additive* update gated by learned
+sigmoids, so the dominant path from $c_{t-1}$ to $c_t$ is a near-identity
+(multiplication by the forget gate) rather than a repeated $\tanh(W_{hh}\cdot)$:
+
+$$
+\begin{aligned}
+f_t &= \sigma(W_f [h_{t-1}, x_t] + b_f) & \text{(forget gate)}\\
+i_t &= \sigma(W_i [h_{t-1}, x_t] + b_i) & \text{(input gate)}\\
+o_t &= \sigma(W_o [h_{t-1}, x_t] + b_o) & \text{(output gate)}\\
+\tilde{c}_t &= \tanh(W_c [h_{t-1}, x_t] + b_c) & \text{(candidate)}\\
+c_t &= f_t \odot c_{t-1} + i_t \odot \tilde{c}_t & \text{(cell update)}\\
+h_t &= o_t \odot \tanh(c_t) & \text{(hidden output)}
+\end{aligned}
+$$
+
+The key term is $\partial c_t / \partial c_{t-1} \approx \text{diag}(f_t)$.
+When the forget gate stays near $1$, gradients flow along the cell state's
+"conveyor belt" almost undiminished across many steps — the geometric decay is
+replaced by a controllable, near-constant factor. **Bias trick:** initialize $b_f$ to
+a small positive value (e.g. $+1$) so the forget gate starts open and gradients can
+flow from the very first epoch. Your gradient-norm plots should make this
+difference visible on the *same* task.
+
+## What you're building
+
+A small, self-contained library that trains a vanilla RNN and an LSTM on a toy
+sequence task and produces the gradient-norm instrumentation that is this week's
+deliverable. No framework layers — every cell is composed from your Week 1 engine.
+
+### File structure
+
+```
+week04-rnn-lstm/
+├── README.md
+├── pyproject.toml              # or requirements.txt; numpy + matplotlib only
+├── .gitignore                  # ignore artifacts/, __pycache__, .venv
+├── src/
+│   └── rnnlstm/
+│       ├── __init__.py
+│       ├── engine.py           # your Week 1 autograd Tensor (imported/vendored)
+│       ├── layers.py           # Linear, Embedding, param init helpers
+│       ├── rnn.py              # VanillaRNNCell + sequence runner
+│       ├── lstm.py             # LSTMCell + sequence runner
+│       ├── data.py             # copy task + char-level dataset builders
+│       ├── train.py            # BPTT training loop, clipping, optimizer glue
+│       ├── instrument.py       # per-timestep gradient-norm capture
+│       └── plot.py             # gradient-norm and loss-curve figures
+├── scripts/
+│   ├── train_rnn.py            # CLI entry: train vanilla RNN
+│   ├── train_lstm.py           # CLI entry: train LSTM
+│   └── make_gradflow_plot.py   # produce the checkable artifact
+├── artifacts/                  # generated plots + metrics (gitignored)
+└── tests/
+    ├── test_cells.py           # shape + gradient-check tests
+    └── test_data.py            # task correctness (copy task labels)
+```
+
+### Key stub interfaces
+
+Signatures and shells only — the bodies are yours to fill.
+
+```python
+# rnn.py
+from dataclasses import dataclass
+from .engine import Tensor  # your Week 1 autograd tensor
+
+@dataclass
+class VanillaRNNCell:
+    """One Elman RNN step: h_t = tanh(W_hh h_{t-1} + W_xh x_t + b_h)."""
+    input_size: int
+    hidden_size: int
+
+    def __post_init__(self) -> None:
+        # TODO: init W_hh, W_xh, b_h as Tensors (small random / orthogonal W_hh)
+        ...
+
+    def step(self, x_t: Tensor, h_prev: Tensor) -> Tensor:
+        """Return h_t. Must be built only from autograd ops so grads flow."""
+        ...  # TODO
+
+    def parameters(self) -> list[Tensor]:
+        ...  # TODO
+
+
+class RNNSequenceModel:
+    """Unrolls a cell over T steps and maps hidden states to logits."""
+
+    def __init__(self, cell: VanillaRNNCell, vocab_size: int) -> None:
+        ...  # TODO: cell + output projection W_hy, b_y
+
+    def forward(self, xs: list[Tensor], h0: Tensor | None = None
+                ) -> tuple[list[Tensor], list[Tensor]]:
+        """Return (logits_per_step, hidden_states_per_step).
+
+        Keep the hidden_states list around: instrument.py reads .grad off
+        each one after backward() to build the gradient-norm-vs-timestep plot.
+        """
+        ...  # TODO
+```
+
+```python
+# lstm.py
+@dataclass
+class LSTMCell:
+    """One LSTM step with forget/input/output gates and a cell state."""
+    input_size: int
+    hidden_size: int
+    forget_bias: float = 1.0   # init b_f > 0 so the gate starts open
+
+    def __post_init__(self) -> None:
+        ...  # TODO: W_f, W_i, W_o, W_c and biases; set b_f ≈ forget_bias
+
+    def step(self, x_t: Tensor, state: "LSTMState") -> "LSTMState":
+        ...  # TODO: f, i, o, c_tilde, c_t, h_t
+
+    def parameters(self) -> list[Tensor]:
+        ...  # TODO
+
+
+@dataclass
+class LSTMState:
+    h: Tensor
+    c: Tensor
+```
+
+```python
+# data.py
+def make_copy_task(seq_len: int, n_symbols: int, delay: int, n_examples: int):
+    """Copy task: after `delay` blank steps, reproduce the input sequence.
+
+    Returns (inputs, targets). Difficulty scales with `delay`: a longer delay
+    forces the network to carry information across more timesteps — exactly the
+    regime where vanishing gradients bite. This is the primary knob for the
+    ablation.
+    """
+    ...  # TODO
+
+def make_char_lm(corpus: str, seq_len: int):
+    """Char-level next-token dataset: (window -> next char). Alternative task."""
+    ...  # TODO
+```
+
+```python
+# instrument.py
+def grad_norm_by_timestep(hidden_states: list[Tensor]) -> list[float]:
+    """After loss.backward(), return ||dL/dh_t|| for each timestep t.
+
+    Requires forward() to retain the per-step hidden Tensors so their .grad
+    is populated. This list, averaged over batches/epochs, IS the artifact.
+    """
+    ...  # TODO
+
+def clip_grad_norm(params: list[Tensor], max_norm: float) -> float:
+    """Global-norm gradient clipping; returns the pre-clip total norm.
+
+    Handles exploding gradients so you can study vanishing in isolation.
+    """
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Vendor your engine and add a sanity gradient check.** Copy your Week 1
+   autograd `Tensor` into `engine.py`. Before building anything recurrent, confirm
+   `tanh`, `sigmoid`, matmul, and broadcasting-add all pass a finite-difference
+   gradient check to your Week 1 tolerance. Recurrence multiplies errors here by
+   $T$; fix them now.
+
+2. **Build the toy task first.** Implement `make_copy_task`. Start easy
+   (`seq_len=5`, `delay=0`) so you can confirm the *training loop* works before the
+   *task* is hard. The copy task is ideal because its difficulty is a single dial
+   (`delay`) that directly controls how far gradients must travel.
+
+3. **Vanilla RNN + BPTT loop.** Implement `VanillaRNNCell.step`, unroll it in
+   `RNNSequenceModel.forward`, sum per-step cross-entropy, call `backward()`, and
+   step your optimizer. Verify it *can* learn the easy version.
+
+4. **Instrument gradient norms.** Wire up `grad_norm_by_timestep`. Confirm that on
+   an easy task the per-timestep norms are roughly flat, then increase `delay` and
+   watch the norms at early timesteps collapse toward zero. This collapse is the
+   phenomenon the whole week exists to show.
+
+5. **Add gradient clipping.** Implement `clip_grad_norm` and log pre-clip norms.
+   You want to *see* explosion (huge norms) get tamed, so that any remaining
+   failure to learn is attributable to *vanishing*, not blow-up.
+
+6. **LSTM cell.** Implement `LSTMCell.step` with the forget-bias trick. Reuse the
+   same sequence runner shape, the same task, the same optimizer, the same
+   instrumentation. Only the cell changes — that's what makes the comparison fair.
+
+7. **Run the matched comparison and plot.** Train both models to the same budget on
+   the same `delay`, capture gradient-norm-vs-timestep for each, and render the
+   figures. That's the deliverable.
+
+## The checkable artifact — Gradient-Flow Ablation
+
+**Claim to demonstrate (from the abstract):** vanishing gradients emerge clearly in
+the vanilla RNN, and LSTM gating measurably mitigates them *on the same task*.
+
+**Methodology.**
+
+- Fix everything except the cell type: same copy task, same `seq_len` and `delay`,
+  same hidden size, same optimizer/LR, same initialization scheme, same number of
+  steps, same random seed for data. Vary only RNN vs. LSTM.
+- During training, after each `backward()`, record `grad_norm_by_timestep`. Average
+  over a fixed set of held-out batches (and/or over epochs) to denoise.
+- Sweep `delay` over a small grid (e.g. `{0, 5, 10, 20}`) to show the effect
+  *strengthening* with distance — the geometric-decay prediction from the theory
+  section.
+- Track a second axis: task accuracy (copy exactness) vs. `delay` for each model,
+  so the gradient story connects to an outcome the reader cares about.
+
+**Expected shape of the result.**
+
+- **Gradient-norm-vs-timestep plot** (x = timestep from the end of the sequence back
+  to the start; y = mean $\|\partial\mathcal{L}/\partial h_t\|$, log scale). The RNN
+  curve should decay roughly geometrically toward the earliest timesteps — visibly
+  approaching the floor at large `delay`. The LSTM curve should stay far flatter
+  over the same range.
+- **Accuracy-vs-delay curve.** RNN copy accuracy should fall off as `delay` grows;
+  LSTM accuracy should hold up substantially longer before degrading.
+- A short **metrics table** (`artifacts/gradflow.json`): per model, per `delay` —
+  mean early-timestep grad norm, ratio of earliest-to-latest norm, and final copy
+  accuracy. This is the numeric backing for the plot.
+
+The plot plus the table together constitute the "Results" the abstract claims. If
+the RNN curve *doesn't* decay, your `delay` is too small or your optimizer is
+masking it — increase the delay or the sequence length until the pathology is
+unmistakable.
+
+## How to run and test it
+
+Local, CPU-only, no network. Suggested commands (adapt to your tooling):
+
+```bash
+# from week04-rnn-lstm/
+uv run python scripts/train_rnn.py  --seq-len 20 --delay 10 --epochs 30
+uv run python scripts/train_lstm.py --seq-len 20 --delay 10 --epochs 30
+uv run python scripts/make_gradflow_plot.py --delays 0,5,10,20 --out artifacts/
+```
+
+**Tests** (`tests/`), kept small and fast:
+
+- `test_cells.py`: a shape test (given `(input_size, hidden_size)`, one `step`
+  returns the right hidden shape) and a **gradient check** — finite-difference a
+  couple of cell parameters against your autograd grads to your Week 1 tolerance.
+  Do this on the cell, not just the primitives; a broadcasting bug in `step` won't
+  show up otherwise.
+- `test_data.py`: assert the copy task's targets are the delayed copy of the inputs
+  and that blank/delay steps are labeled as intended. A mislabeled task quietly
+  invalidates every downstream plot.
+
+```bash
+uv run pytest -q
+```
+
+**Determinism.** Seed NumPy (and any Python `random` use) at the top of each script
+and log the seed into `artifacts/`. The comparison is only fair if the two models
+see identical data.
+
+## Notes, asides, and stretch goals
+
+- **Mental model:** an RNN is a very deep network wearing a trench coat — same
+  matrix at every layer. Once you internalize that, vanishing/exploding gradients
+  stop being recurrence-specific and become "what repeated multiplication does."
+- **Why not just clip harder?** Clipping fixes explosion, not vanishing. There's no
+  "un-vanish" clip — the signal is already gone. That asymmetry is the point, and
+  the LSTM's additive cell path is the structural fix, not a numerical one.
+- **Stretch:** add a GRU cell and a third curve; or plot the spectral norm of
+  $W_{hh}$ over training and correlate it with where the RNN's gradients die.
+- **Stretch:** replace `tanh` with `ReLU` in the RNN and watch explosion get worse —
+  concrete evidence for why bounded nonlinearities were the historical default in
+  recurrent nets.
+- **Payoff:** keep these plots. In Arc 2, attention gives every position an
+  $O(1)$-length gradient path to every other; the contrast with this week's
+  geometric decay is exactly *why* the field switched.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The task is toy by design — small vocab, short sequences,
+  a single small hidden layer. No GPU is needed or helpful at this scale.
+- **Cost:** \$0. No hosted API, no cloud resources, no paid services.
+- **Subscriptions / services:** none. Everything runs locally from `numpy` and
+  `matplotlib`; Docker is optional and not required this week.
+- **Security:** nothing sensitive here — no model output is executed, no secrets,
+  no network service. Still, keep `artifacts/` out of version control via
+  `.gitignore` (generated plots and metrics shouldn't bloat the repo), and if you
+  ever add a config with paths or tokens, commit a `.env.example` rather than a
+  real `.env`.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Toy long-range copy/char-LM dataset, training harness, and gradient-norm-vs-timestep heatmap.
+- **Inspect or write yourself:** Vanilla RNN step ($h_t = \tanh(W_h h_{t-1} + W_x x_t)$) vs. LSTM gates ($f_t, i_t, o_t$) and the **additive cell-state highway** ($c_t = f_t \odot c_{t-1} + i_t \odot \tilde{c}_t$).
+- **Break on purpose:** Increase sequence length from 10 to 60 and plot $\|\partial L / \partial h_t\|$ vs. $t$ — watch vanilla RNN gradients vanish exponentially to $10^{-8}$ while the LSTM forget gate preserves the signal (directly motivating Attention's $O(1)$ path!).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Chris Olah, [*Understanding LSTM Networks*](https://colah.github.io/posts/2015-08-Understanding-LSTMs/) — classic 10-minute visual guide to why the cell-state highway beats vanilla recurrence.
+
+**Canonical paper / spec (optional 10-min check):**
+- Hochreiter & Schmidhuber (1997), *Long Short-Term Memory* — conceptual origin of gating; skim Bengio et al. (1994) on vanishing gradients.

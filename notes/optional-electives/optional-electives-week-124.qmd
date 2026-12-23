@@ -1,0 +1,341 @@
+---
+id: optional-electives-week-124
+title: MISC24. Offline RL
+status: active
+source_path: optional_electives/week124.md
+---
+# MISC24. Offline RL
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 4 — Beyond Standard Online RL
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Distributional shift between the data-collecting policy and the learned policy
+is the central offline RL problem, and it fails silently without an explicit
+guard against it. This week you train an agent purely from a fixed,
+pre-collected dataset with no environment interaction, implement a basic
+conservative correction (a CQL-style penalty), and compare it against naive
+off-policy Q-learning on the identical offline data. You compare performance
+directly between the naive and conservatively-corrected agents on the same
+fixed dataset, so distributional shift becomes a specific, measurable failure
+mode with a specific fix rather than an abstract warning.
+
+## Prerequisites
+
+- **Off-policy value learning**: the tabular Q-learning / SARSA update (Arc 1)
+  and DQN with a target network and replay buffer (Arc 2). Offline RL is just
+  off-policy learning where the buffer never grows.
+- **The Bellman backup as a fixed point**: value iteration as a contraction (Arc
+  1). You need to be comfortable with `Q(s,a) ← r + γ·max_a' Q(s',a')` as the
+  object every method here is approximating.
+- **Bootstrapping and overestimation bias**: why `max` over a noisy Q pushes
+  estimates upward (the Double-DQN motivation from Arc 2). Offline RL turns this
+  slow leak into a fast blowup.
+- **Comfort reading expectations over a dataset** and running a PyTorch training
+  loop on precomputed tensors (no environment stepping).
+
+## What "offline" changes, conceptually
+
+In every prior week the agent *acted*: it took a step, saw the consequence, and
+folded that fresh transition back into learning. Offline RL removes the
+environment entirely. You are handed a fixed dataset
+
+$$\mathcal{D} = \{(s_i, a_i, r_i, s'_i)\}_{i=1}^{N}$$
+
+collected by some unknown **behavior policy** $\pi_\beta$, and you must produce
+the best policy you can *without ever collecting another transition*. This is the
+setting that matters whenever interaction is expensive, slow, or dangerous —
+robotics, healthcare, recommendation, and (the reason it's in this course)
+learning a policy from a static log, which is structurally what a lot of LLM
+post-training does.
+
+The seductive move is to just run your favorite off-policy algorithm (DQN, say)
+on $\mathcal{D}$ as if it were a frozen replay buffer. It has all the right
+ingredients — off-policy, sample-based, bootstrapped. And it usually fails, often
+catastrophically, in a way that is invisible from inside the training loop.
+
+### Why distributional shift fails silently
+
+The Bellman target for a transition is
+
+$$y_i = r_i + \gamma \max_{a'} Q(s'_i, a').$$
+
+That $\max_{a'}$ ranges over **all** actions, including actions the behavior
+policy never took in state $s'_i$. For those out-of-distribution (OOD) actions,
+$Q(s'_i, a')$ is pure extrapolation — the network has no data there and no way to
+be corrected. Function approximation guarantees some of those unseen actions get
+*optimistically* high Q-values by chance. The `max` then selectively picks the
+most overestimated one and bakes it into the target.
+
+Online, this self-corrects: the agent, being greedy, would actually *try* that
+action, discover the true (low) reward, and pull the estimate back down. Offline,
+that feedback loop is severed. Nothing ever queries the environment at those OOD
+actions, so the inflated value is never contradicted. Worse, bootstrapping
+propagates it: the inflated $Q(s',a')$ becomes the target for $Q(s,a)$, which
+inflates *its* neighbors, and the error compounds backward through the dataset.
+
+The failure is silent in the exact technical sense that **your training metrics
+look great while your policy gets worse**. The Bellman (TD) loss keeps dropping —
+the network is happily fitting its own hallucinated targets — and the mean
+predicted Q-value climbs steadily, often to absurd magnitudes. Only when you
+finally roll the policy out (which, being honest, you weren't supposed to do)
+does it collapse. This is the single most important thing to internalize this
+week: **low training loss is not evidence of a good offline policy**, because the
+targets themselves are corrupted.
+
+Formally, the object you actually care about is the value of the *learned* policy
+$\pi$ under the true dynamics, but every expectation you can compute is taken over
+$\pi_\beta$'s data. The gap $\pi \ne \pi_\beta$ is the distributional shift, and
+it enters precisely through those OOD actions in the target.
+
+### The conservative fix
+
+The cure is to stop trusting the network on actions it has no data for. A
+**Conservative Q-Learning (CQL)**-style approach adds a penalty to the standard
+Bellman objective that *pushes down* Q-values on out-of-distribution actions
+while *pulling up* Q-values on the actions actually present in the dataset. The
+training objective becomes, schematically,
+
+$$
+\mathcal{L}(\theta)
+= \underbrace{\mathbb{E}_{(s,a,r,s')\sim\mathcal{D}}\Big[\big(Q_\theta(s,a) - y\big)^2\Big]}_{\text{standard Bellman error}}
+\;+\;
+\alpha \underbrace{\mathbb{E}_{s\sim\mathcal{D}}\Big[\log\!\sum_{a'} e^{Q_\theta(s,a')} \;-\; \mathbb{E}_{a\sim\mathcal{D}}\,Q_\theta(s,a)\Big]}_{\text{conservative penalty}} .
+$$
+
+Read the penalty term in two halves. The `logsumexp` over all actions is a soft
+`max` — it is large wherever *any* action (especially an over-optimistic OOD one)
+has a high Q-value, so minimizing it drives those spikes down. The subtracted
+$\mathbb{E}_{a\sim\mathcal{D}} Q_\theta(s,a)$ is the average Q-value on the
+in-dataset actions, which the objective *raises*. Together they enforce a gap:
+"the actions I actually saw should look at least as good as anything I'm
+imagining." The coefficient $\alpha$ tunes how conservative you are — $\alpha=0$
+recovers naive Q-learning; large $\alpha$ makes the agent cling tightly to the
+behavior policy.
+
+The theoretical guarantee that makes this more than a hack: for a large enough
+$\alpha$, the learned $Q_\theta$ is a **lower bound** on the true value of the
+policy. You trade optimism for a value estimate you can trust not to be inflated,
+and it's that trustworthiness — not raw magnitude — that makes the resulting
+policy safe to deploy.
+
+## What you're building
+
+Two agents that share everything except one term in the loss, trained on one
+shared frozen dataset, plus the harness that produces the head-to-head comparison.
+
+- A **dataset loader** that owns a fixed set of transitions and hands out
+  minibatches — and never, ever appends to itself.
+- A **naive off-policy Q-learning agent**: DQN-style TD backup, no correction.
+  This is the "silent failure" exhibit.
+- A **CQL-style agent**: identical network and TD backup plus the conservative
+  penalty above, gated by a single coefficient `alpha`.
+- An **evaluation harness**: because the whole point is *held-out* performance,
+  evaluation needs the environment even though training does not.
+
+### Suggested file structure
+
+```
+courses/reinforcement-learning/week13/
+├── README.md                 # this guide
+├── data/
+│   └── build_dataset.py      # generate/collect the fixed dataset once, save to disk
+├── offline_rl/
+│   ├── dataset.py            # OfflineDataset: load frozen transitions, sample batches
+│   ├── networks.py           # shared Q-network (MLP) for both agents
+│   ├── naive_agent.py        # off-policy Q-learning, no correction
+│   ├── cql_agent.py          # naive backup + conservative penalty
+│   └── evaluate.py           # roll a trained policy in the env, return mean return
+├── configs/
+│   └── default.yaml          # dataset path, alpha, lr, batch size, gradient steps
+├── train.py                  # train one agent from the fixed dataset
+├── compare.py                # train naive vs CQL on identical data, emit the table/plot
+└── tests/
+    └── test_offline.py       # buffer-is-frozen, shapes, penalty-sign checks
+```
+
+### Stub interfaces
+
+Sketch the seams; leave the bodies for you to fill in. Deliberately incomplete.
+
+```python
+# offline_rl/dataset.py
+class OfflineDataset:
+    """A frozen set of (s, a, r, s', done) transitions. Read-only by design."""
+
+    def __init__(self, path: str) -> None:
+        # Load precomputed tensors from disk. Store on CPU; move batches later.
+        # NOTE: expose no .add() / .append() method — offline means offline.
+        ...
+
+    def __len__(self) -> int:
+        ...
+
+    def sample(self, batch_size: int) -> "Batch":
+        # Uniformly sample a minibatch of transitions. Return tensors, no env calls.
+        ...
+```
+
+```python
+# offline_rl/naive_agent.py
+class NaiveQAgent:
+    """DQN-style off-policy Q-learning run on a fixed dataset. No OOD guard."""
+
+    def __init__(self, q_net, target_net, gamma: float, config=None):
+        ...
+
+    def td_loss(self, batch) -> "Tensor":
+        # y = r + gamma * (1 - done) * max_a' Q_target(s', a')
+        # return MSE(Q(s, a), y.detach())
+        ...
+
+    def update(self, batch) -> dict:
+        # One gradient step on td_loss. Periodically sync target_net.
+        # Return diagnostics: {"td_loss": ..., "q_mean": ...}  <-- watch q_mean climb.
+        ...
+```
+
+```python
+# offline_rl/cql_agent.py
+class CQLAgent(NaiveQAgent):
+    """Naive backup + conservative penalty on out-of-distribution actions."""
+
+    def __init__(self, *args, alpha: float, **kwargs):
+        # alpha == 0.0 must reduce exactly to NaiveQAgent behavior.
+        ...
+
+    def conservative_penalty(self, batch) -> "Tensor":
+        # logsumexp_a' Q(s, a')  -  Q(s, a_dataset)
+        # averaged over the batch. Positive term to be MINIMIZED.
+        ...
+
+    def update(self, batch) -> dict:
+        # loss = td_loss(batch) + alpha * conservative_penalty(batch)
+        # Return {"td_loss": ..., "penalty": ..., "q_mean": ...}.
+        ...
+```
+
+```python
+# offline_rl/evaluate.py
+def evaluate(policy, env, episodes: int = 20, seed: int = 0) -> dict:
+    """The ONLY place the environment appears. Never used during training."""
+    # Roll the greedy policy for `episodes`; return {"return_mean": ..., "return_std": ...}.
+    ...
+```
+
+## How to build it
+
+Work in this order; each step is checkable before the next.
+
+1. **Freeze a dataset first.** Pick a small environment you already trust (a
+   discrete-action classic-control task keeps the Q-network trivial). Generate the
+   dataset once in `data/build_dataset.py` and save it to disk. The *quality* of
+   the behavior policy matters and is worth controlling deliberately: a **mixed**
+   dataset (some good trajectories, some random) makes distributional shift bite
+   hardest, because there are plenty of mediocre states from which the naive agent
+   can hallucinate a great OOD action. A purely-expert or purely-random dataset
+   both mask the effect for opposite reasons. Save which policy generated it so
+   the comparison is reproducible.
+2. **Build the loader and prove it's frozen.** `OfflineDataset` loads from disk,
+   samples minibatches, and exposes no mutation method. Write the test that would
+   fail if a stray `.add()` crept in.
+3. **Implement the naive agent.** Standard DQN backup with a target network, run
+   purely on `dataset.sample(...)` — no `env.step` anywhere in `train.py`. Log
+   `td_loss` and, crucially, `q_mean` every N steps.
+4. **Watch it fail silently.** Train the naive agent and stare at the two curves:
+   `td_loss` trending down while `q_mean` diverges upward is the failure signature.
+   Only *then* run `evaluate` and confirm the rollout return is poor despite the
+   pretty loss curve. Sit with this — it's the whole lesson.
+5. **Add the conservative penalty.** Subclass to `CQLAgent`, add
+   `conservative_penalty`, and gate it with `alpha`. Verify that `alpha=0`
+   reproduces the naive agent's numbers step-for-step (same seed) — this proves
+   the only difference between your two exhibits is the penalty.
+6. **Tune `alpha` to a sensible middle.** Too small and OOD values still blow up;
+   too large and the agent just imitates the behavior policy and can't exceed it.
+   You want the value where `q_mean` stays bounded *and* eval return beats naive.
+
+## The checkable artifact
+
+**Claim to demonstrate:** on the *identical* fixed dataset, the naive agent's
+learned values diverge and its policy underperforms, while the conservatively
+corrected agent keeps bounded values and a better held-out return — and the only
+code difference between them is the conservative penalty.
+
+**Methodology.**
+
+- Fix one dataset $\mathcal{D}$, one Q-network architecture, one set of shared
+  hyperparameters, one seed schedule (run ≥5 seeds each; report mean ± std).
+- Train two agents on $\mathcal{D}$: `NaiveQAgent`, and `CQLAgent` with your
+  tuned `alpha`. Same number of gradient steps, same batch order per seed.
+- The single manipulated variable is the presence of the penalty. Everything
+  else is held identical — this is an ablation, not a hyperparameter search.
+- **Training-side metric (the silent-failure evidence):** log `q_mean` vs
+  gradient step for both agents. This never touches the environment.
+- **Evaluation-side metric (the ground truth):** every K steps, call
+  `evaluate(...)` to roll the greedy policy in the env and record mean episodic
+  return. Evaluation is the *only* environment contact and plays no part in
+  training.
+- Optional but instructive: sweep `alpha ∈ {0, small, medium, large}` to show the
+  monotone-ish story (0 diverges; large collapses toward behavior-policy return).
+
+**Expected result shape.** A short table plus one or two plots:
+
+| agent | final `q_mean` | eval return (mean ± std) |
+|-------|----------------|--------------------------|
+| naive (α = 0) | large / diverging | low, high variance |
+| CQL (tuned α) | bounded | clearly higher |
+
+- A `q_mean`-vs-step plot: naive curve climbing without bound; CQL curve
+  plateauing at a sane magnitude.
+- An eval-return-vs-step plot: CQL ending above naive, with non-overlapping error
+  bars across seeds.
+
+You do **not** need to beat a published benchmark or hit a specific score. The
+artifact succeeds if it shows (a) the naive agent's `q_mean` diverging while its
+loss looks fine, and (b) the conservative agent achieving higher held-out return
+on the same data — the *direction and separation* of the two curves is the result,
+and the seed-averaged error bars are what make it a claim rather than an anecdote.
+
+## How to run and test it
+
+```bash
+# 1. Build the frozen dataset once (writes to data/).
+python data/build_dataset.py --env CartPole-v1 --policy mixed --out data/offline.pt
+
+# 2. Train each agent from the same fixed data.
+python train.py --config configs/default.yaml --agent naive
+python train.py --config configs/default.yaml --agent cql --alpha 1.0
+
+# 3. Produce the head-to-head artifact (trains both, emits table + plots).
+python compare.py --config configs/default.yaml --seeds 5
+```
+
+Tests worth having in `tests/test_offline.py`:
+
+- **The buffer is frozen:** asserting `OfflineDataset` has no public mutation
+  method, and its length is constant across an epoch of sampling.
+- **No environment in the training path:** `train.py`'s loop touches only
+  `dataset.sample(...)` — a smoke test can monkeypatch `env.step` to raise and
+  confirm training still completes.
+- **`alpha = 0` equivalence:** `CQLAgent(alpha=0)` and `NaiveQAgent` produce
+  identical losses on a fixed batch and seed.
+- **Penalty sign/shape:** `conservative_penalty` returns a scalar and is
+  non-negative on a batch where the dataset action is the argmax (it should be
+  ~0 there and grow as OOD actions get inflated).
+- **Sanity of the backup:** a hand-constructed one-transition batch yields the
+  exact `r + γ·max Q'` target you compute by hand.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** CPU is sufficient — a discrete-action classic-control task keeps
+  the Q-network to a small MLP and the dataset to something that fits comfortably
+  in memory. A free Colab T4 or similar GPU only shortens wall-clock on the
+  gradient-step loop; it changes nothing about the method.
+- **Dataset:** generated locally in `data/build_dataset.py`, or swapped for a
+  small public offline-RL dataset if you'd rather not roll your own. Either way it
+  lives on disk and is read-only during training.
+- **Cost:** \$0. No hosted API calls, no cloud account, no Docker required
+  anywhere in this week.
+- **Time budget:** ~15–20 hours, AI-assisted.

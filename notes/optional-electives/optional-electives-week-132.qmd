@@ -1,0 +1,251 @@
+---
+id: optional-electives-week-132
+title: 'MISC32. A Full-Stack App: UI, API, and Database Migrations'
+status: active
+source_path: optional_electives/week132.md
+---
+# MISC32. A Full-Stack App: UI, API, and Database Migrations
+
+- **Course:** [Foundations of AI Engineering](../foundations/README.md)
+- **Arc:** E — Full-Stack & Productionization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a small notes application with a Flet interface, a FastAPI service, and a PostgreSQL
+database accessed through SQLModel. Create a note through the interface, restart the
+service, and read the same note back. Then add a starred flag through a versioned database
+migration and check that existing notes and the older request shape still work.
+
+The result is a complete request path, a tested data change, and a short record of what
+happens when saving fails. Database query plans and index tradeoffs belong in Foundations
+34; this week focuses on connecting components and changing an application with existing data.
+
+## Prerequisites and scope
+
+- Interface concepts from [Guide 17](week131.md): input, loading, error, and
+  displayed-result state. Build a fresh minimal screen; no previous implementation is imported.
+- HTTP request concepts from [Guide 33](../foundations/week33.md), and tables, SQL, constraints,
+  and transactions from [Guide 34](../foundations/week34.md), or equivalent experience.
+- Python type hints, exceptions, tests, and basic command-line use. Vector search,
+  language models, and completing the rest of Foundations are not prerequisites.
+
+Use Python 3.13, Flet, FastAPI, Uvicorn, SQLModel, Psycopg, Alembic, HTTPX, and pytest.
+Run PostgreSQL 17 in Docker Compose. Resolve compatible packages into this lesson's
+lockfile and record the database image digest. Use the same database engine in integration
+and migration tests rather than assuming SQLite tests establish PostgreSQL behavior.
+
+This is a local single-user exercise with synthetic notes, not a deployed multi-user
+application. Bind the API and published database port to loopback. Authentication and
+resource permissions are the subject of [Guide 35](../foundations/week35.md). No portfolio
+project, hosted model, cloud account, or polished interface is required.
+
+## Follow one save operation
+
+The user enters a title and body. The **user interface (UI)** sends an HTTP request to
+an **application programming interface (API)**. The API validates the request, starts
+work through a repository function, and commits the database change before reporting
+success. The UI renders the response and can later reload the note by ID.
+
+```text
+Flet screen -> HTTP client -> FastAPI route -> repository -> SQLModel session -> PostgreSQL
+```
+
+A **repository** here is a small collection of data-access functions, not a second
+framework. The UI imports its HTTP client and view models, never the database engine or
+repository. The server owns persistence and validation even when the UI also validates
+for convenience.
+
+An **object-relational mapping** library maps Python objects to relational records.
+SQLModel combines table declarations with validation models. Keep table models distinct
+from input and output models: a client should not set the generated ID, creation time,
+or internal fields. A database **session** manages an operation's database interactions;
+create one per request and close it afterward instead of sharing a global session across
+requests. [FastAPI database tutorial](https://fastapi.tiangolo.com/tutorial/sql-databases/)
+
+Use synchronous database functions inside normal `def` FastAPI routes for this lab.
+FastAPI runs such route functions in its thread pool; directly calling blocking database
+code inside an async handler would still block that handler's event loop. The UI can
+use asynchronous HTTP to remain responsive. [FastAPI concurrency guidance](https://fastapi.tiangolo.com/async/)
+
+## A bounded API contract
+
+Start with a notes table containing `id`, `title`, `body`, and `created_at`. Titles contain
+1–120 characters after trimming; bodies contain at most 4,000 characters. IDs and creation
+times are server-owned. Reject unexpected input fields rather than accepting an attempted
+client override. Use parameter binding through SQLModel/SQLAlchemy for query values.
+
+| Endpoint | Behavior |
+|---|---|
+| `POST /notes` | Accept title/body; commit and return the created note with status 201 |
+| `GET /notes/{id}` | Return a note or 404 |
+| `PATCH /notes/{id}` | Change supplied title/body fields; omitted fields remain unchanged; return 404 if absent |
+| `DELETE /notes/{id}` | Delete and return 204, or 404 if absent |
+| `GET /notes?after_id=...&limit=...` | Return notes ordered by ID with a maximum limit of 50 |
+| `GET /ready` | Return success only when the database can be queried |
+
+For this small fixture, ID-based forward pagination is sufficient; no pagination benchmark
+is required. For PATCH, distinguish an omitted field from an explicit null. Title/body
+cannot be null, while omitting either leaves it untouched. Missing resources, invalid
+input, and temporary database failure should not all become the same generic response.
+Use 422 for validation failures and a sanitized 503 for the controlled database outage.
+
+The screen needs a list, title/body inputs, save/delete controls, and a visible status
+message. Disable duplicate clicks while a save is pending, preserve typed text after a
+failure, and show success only after an acknowledged response. This is not exactly-once
+submission: if the server commits and the response is lost, a blind POST retry can create
+another note. Do not automatically retry writes in this lesson; document that ambiguity.
+Give the HTTP client and database connections explicit finite timeouts so the controlled
+outage produces an observable failure instead of an indefinitely disabled save button.
+
+## One migration on populated data
+
+A **migration** is a versioned change to database structure. Define an initial Alembic
+revision for the notes table and a second revision adding non-null `starred` with a
+database-side default of false. Apply both fresh database creation and later upgrades
+through the revision history. Creating tables from model metadata alone does not describe
+how to alter existing tables.
+
+Review generated migrations before applying them. Alembic autogeneration produces a
+candidate migration, not a guaranteed correct description of the intended data change.
+[Alembic autogeneration](https://alembic.sqlalchemy.org/en/latest/autogenerate.html)
+
+Seed 20 notes under the initial revision and record their IDs, titles, bodies, and
+creation times. Upgrade a disposable populated fixture to the new revision. Verify those
+fields are unchanged and every existing row has `starred=false`. Add the optional flag
+to the new request/response models and demonstrate changing one note to true.
+
+Keep a frozen old client request containing only title/body. It must still create a note
+with a false flag. The new UI accepts responses with the flag and handles older payloads
+that omit it where the test requires that compatibility. A legacy response parser used
+in the lab reads its known fields and tolerates additive fields; record that assumption.
+This checks compatibility for those clients, not every possible strict external client.
+
+Do not require a destructive downgrade as proof of success. Dropping `starred` would lose
+any true/false choices made after the upgrade even if all note rows survived. Returning
+to an older application version and restoring lost data are different operations.
+[Systems Guide 12](../systems-security/week12.md) studies those recovery boundaries.
+
+## Project shape and incomplete interfaces
+
+The following files and commands are implementation targets, not an existing starter app.
+
+```text
+week18/
+├── pyproject.toml
+├── compose.yaml
+├── .env.example          # variable names/placeholders only
+├── alembic.ini
+├── migrations/
+│   ├── env.py
+│   └── versions/         # initial notes table; additive starred flag
+├── notes_app/
+│   ├── __init__.py
+│   ├── api.py
+│   ├── db.py
+│   ├── models.py
+│   ├── repository.py
+│   ├── client.py         # HTTP only
+│   ├── ui.py
+│   └── cli.py
+├── tests/
+│   ├── test_api.py
+│   ├── test_client.py
+│   └── test_migration.py
+└── artifacts/
+```
+
+```python
+from typing import Any
+from sqlmodel import Session
+
+def create_note(session: Session, title: str, body: str,
+                starred: bool = False) -> dict[str, Any]: ...
+
+def update_note(session: Session, note_id: int,
+                changes: dict[str, Any]) -> dict[str, Any] | None: ...
+
+def list_notes(session: Session, after_id: int | None,
+               limit: int) -> list[dict[str, Any]]: ...
+
+async def save_from_ui(client, title: str, body: str,
+                       starred: bool = False) -> dict[str, Any]: ...
+
+def verify_migration(before_rows: list[dict], after_rows: list[dict]) -> dict: ...
+```
+
+Define request, response, and table models separately with explicit validation. Choose
+one owner for commit/rollback in the request path and document it. Convert results to
+response data while the request session is usable; a successful HTTP response must not
+precede a failed commit. Roll back on write errors and close the session on all paths.
+
+## Build sequence — 18 hours
+
+1. **Initial schema and contracts, 3 hours.** Declare the models, create the initial
+   migration, and define expected requests/statuses. Start one local database and create
+   the table through Alembic. No ORM-generated implicit startup migration is needed.
+2. **API and repository, 4 hours.** Implement create/read/update/delete and the bounded
+   list. Verify input rejection, missing IDs, and transaction cleanup through HTTP tests.
+3. **Minimal screen, 3 hours.** Connect the Flet UI through HTTPX. Create/edit/delete a
+   note, refresh, and restart the API. Check that acknowledged changes remain visible.
+4. **Populated migration, 4 hours.** Seed the initial revision, snapshot old fields,
+   apply the additive migration, update the app, and compare old/new client behavior.
+5. **Failure path, 2 hours.** Stop the disposable database before a save, observe the
+   error and preserved form input, then restart it and perform an explicit new save.
+6. **Evidence and cleanup, 2 hours.** Save the migration comparison, HTTP checks, and
+   screen walkthrough. Stop the stack without deleting evidence.
+
+## Commands and verification
+
+From this lesson directory, implement the CLI and migration revisions before running:
+
+```bash
+uv sync
+# Set DATABASE_URL locally using an ignored file or your shell environment.
+docker compose up -d --wait postgres
+uv run alembic upgrade head
+uv run pytest tests -q
+uv run uvicorn notes_app.api:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, run `uv run python -m notes_app.ui`. The UI's API base URL is
+configuration, not a database credential. The commands below reproduce the evidence:
+
+```bash
+uv run python -m notes_app.cli migration-experiment --database week18_migration_test --out artifacts/migration.json
+uv run python -m notes_app.cli smoke --base-url http://127.0.0.1:8000 --out artifacts/http.json
+```
+
+`migration-experiment` creates a separately marked disposable database, applies the initial
+revision, seeds 20 records, snapshots, upgrades, and verifies. It must refuse a nonempty
+or unmarked target; it never downgrades the main notes database to manufacture a fixture.
+The ordinary app role must not require database-creation privileges just because the
+test setup uses them. End the session with `docker compose down`; preserve the named
+volume until you intentionally discard the lab data.
+
+Tests cover the whole create/read/update/delete path using FastAPI's test client against
+PostgreSQL, not mocked repository returns. Test pagination bounds, extra-field rejection,
+PATCH omission/null behavior, and missing IDs. Test the UI's HTTP client behavior for
+validation errors and connection failure. A recorded manual screen walkthrough completes
+the UI check; API tests alone do not demonstrate that the visible save button works.
+
+The migration test compares individual IDs and old values, not just row counts. It checks
+existing false defaults, an old create request, a new starred write, and a fresh database
+built through the same revisions. Do not impose database-speed targets on this integration
+exercise.
+Seed and snapshot the initial revision with revision-appropriate SQL or frozen old models;
+the latest table model already expects a column that does not exist before the upgrade.
+
+## What to record, cost, and optional depth
+
+Write a short `artifacts/report.md` with the request-path diagram, migration revisions,
+before/after comparison, old-client assumptions, UI walkthrough, and the observed failure.
+Include Python/package/database versions and one remaining limitation, such as ambiguous
+write completion after a client timeout. A partially working migration or UI flow belongs
+in the report with its failure evidence rather than a claim that it passed.
+
+CPU, Docker, and a few GB of memory/disk suffice; target cost is $0. Keep credentials out
+of source, logs, and screenshots. A static HTML client can replace Flet if that is already
+your familiar interface, but use one UI implementation. Full-text search, additional
+indexes, login, deployment, and backup restoration are optional or later lessons, not
+extra requirements for this week.

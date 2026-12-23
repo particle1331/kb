@@ -1,0 +1,457 @@
+---
+id: optional-electives-week-115
+title: 'MISC15. Capstone: Design Doc + Non-Technical Pitch'
+status: active
+source_path: optional_electives/week115.md
+---
+# MISC15. Capstone: Design Doc + Non-Technical Pitch
+
+- **Course:** [Enterprise AI Engineering](../enterprise-ai/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** This communication exercise is outside the 99-build core. Systems Guide 15
+> provides the active operations synthesis and includes a short technical explanation.
+
+## Abstract
+
+This document, not the code, is usually the actual gate a project has to pass
+before it ships in an enterprise. This capstone takes one earlier week's system and
+writes a full design doc — problem statement, alternatives considered, chosen
+approach and why, rollout plan, risks — as if it needs sign-off from a VP who isn't
+an engineer, paired with a one-page ROI summary for a non-technical stakeholder. The
+proof is a blind review: a non-engineer reviewer is able to approve or reject the
+doc with specific, addressable feedback rather than confusion. The result is the
+artifact that actually gates enterprise AI projects, produced and rehearsed once,
+end to end.
+
+This is the synthesis week for the whole course. Weeks 1–8 taught you to build the
+enforcement, compliance, isolation, reliability, cost, and lifecycle layers that
+enterprise buyers gate on; Week 9 taught you to compare options against a written
+rubric and defend a recommendation. Here you do the thing all of that was in service
+of: **get a real project approved by someone who will never read your code.** You
+write nothing new in Python. You write the document that decides whether the code
+ever ships — and then you rehearse saying it out loud in five minutes to a skeptic
+who controls the budget.
+
+## Prerequisites
+
+- **Course-level:** the [Enterprise AI Engineering prerequisites](../enterprise-ai/README.md#prerequisites)
+  — you can already build agents/RAG/serving, and you're comfortable writing
+  structured prose (a memo, a rubric, a design doc). That last one is the actual
+  skill this week exercises.
+- **One earlier week's system, conceptually, as your subject.** Pick exactly one and
+  reuse it as the thing being proposed. Good candidates (referenced by title only —
+  you do not rebuild them):
+  - **Week 1 — SSO/RBAC-Gated Agent:** a clean "why authorization lives outside the
+    model" story a VP already half-believes.
+  - **Week 3 — Permission-Aware RAG:** a leak-prevention story with an obvious
+    business-risk framing.
+  - **Week 6 — SLA-Driven Reliability and Rollback:** reliability/uptime maps
+    directly onto revenue and trust.
+  - **Week 8 — Data Lifecycle and Right-to-Delete:** a compliance/GDPR story with a
+    hard regulatory deadline behind it.
+- **Week 7 — Cost Attribution and Chargeback** and **Week 9 — Build-vs-Buy Vendor
+  Evaluation**, conceptually, feed this week directly. Week 7's dollar-framing is the
+  spine of your ROI one-pager; Week 9's rubric scores are the raw material for your
+  "alternatives considered" section. If you did them, mine them.
+- **A non-engineer reviewer, ideally.** Ask a PM, manager, finance/ops friend, or
+  non-technical relative for an asynchronous one-hour review before you start. If no
+  one is available within 48 hours, use the fallback below, record that limitation,
+  and continue rather than blocking the course.
+
+## Core scope, fallback, and timebox
+
+Budget 15–20 hours. Slides are optional. One design doc,
+one ROI page, one review round, one revision pass, and one five-minute rehearsal are
+the core.
+
+The preferred evidence is a blind human review. The momentum fallback is to put the
+draft away for 24 hours, review it cold using the same rubric while role-playing the
+named stakeholder, and mark the result `self-review`. This is weaker evidence, not a
+failed week. Choose “obtain an external review” as the next step and move on.
+
+## Why the document is the real gate
+
+Every other week in this course ended in something a machine can check: a denied
+tool call, an audit-log replay, a zero-egress trace, a rollback run. This week ends
+in something only a *person* can check, and that's the point. In an enterprise, the
+sequence that actually ships a project is almost never "the demo worked." It's:
+
+1. An engineer proposes a thing.
+2. A **design doc** circulates to people who won't read the code — a VP, a security
+   lead, a finance partner, a legal reviewer.
+3. Those people either approve, reject, or (most often) send it back with questions.
+4. Only after sign-off does the thing get budget, headcount, and a production slot.
+
+The failure mode this week inoculates you against is the strong engineer whose great
+system dies at step 2 because the doc assumed the reader already agreed it was worth
+doing. The doc is where you lose — or win — the argument. Treat writing it as
+engineering, not paperwork: it has a spec (the reader can decide), an interface (the
+template), and a test (the blind review).
+
+A blunt reframe worth internalizing: **the reader is not evaluating your system.
+They are evaluating whether to spend money and reputation on it, using only your
+document.** Every section below exists to answer a question that reader is actually
+asking.
+
+## Anatomy of a design doc
+
+A design doc is not a spec, a README, or a research paper. It is a **decision
+record aimed at an approver.** Its job is to make one specific person comfortable
+saying yes. The canonical enterprise shape — and the one this week requires — has
+five load-bearing sections, each answering a question the VP is really asking:
+
+| Section | The question it answers | Failure if you skip it |
+| --- | --- | --- |
+| **Problem statement** | "Why are we spending anything on this?" | Reader can't tell if the problem is real or worth money. |
+| **Alternatives considered** | "Did you actually think, or just build your favorite?" | Reader suspects you're an unexamined advocate, not an engineer. |
+| **Chosen approach & why** | "What exactly am I approving, and why this?" | Reader approves a vague thing and feels tricked later. |
+| **Rollout plan** | "How does this reach production without breaking prod?" | Reader assumes the risk lands on them, and says no. |
+| **Risks & mitigations** | "What goes wrong, and have you thought about it?" | Reader's own risk radar fires; unaddressed, it's a veto. |
+
+The order matters. **Problem first, solution last.** A doc that opens with the
+architecture diagram has already lost the reader who hasn't yet agreed there's a
+problem. Earn the "yes, that's a real problem" before you spend a word on your clever
+answer.
+
+### Writing for a non-technical VP
+
+The single hardest muscle this week trains: **explaining a technical decision to
+someone who is smart, busy, skeptical, and non-technical.** Concrete rules:
+
+- **Lead with the business consequence, not the mechanism.** Not "we filter
+  retrieval by ACL"; instead "an employee can never surface a document they aren't
+  cleared to see — even if it's the best answer to their question." The mechanism is
+  a supporting detail, not the headline.
+- **Every acronym is a tax on the reader.** Define RBAC, RAG, SLA, PII, TTL, egress
+  on first use in one plain clause, or don't use them. A VP who has to Google your
+  jargon is a VP who stops reading.
+- **Quantify the problem in their units.** Dollars, hours, headcount, regulatory
+  fines, customer churn, audit findings. "Slow" is an engineering word; "each
+  support ticket takes 12 extra minutes across 40 agents" is a business fact.
+- **Say what you're NOT doing.** A scoped "out of scope: X, Y" paragraph signals
+  judgment and prevents the reader from imagining you're boiling the ocean.
+- **One diagram, maximum, and it must be legible to a non-engineer.** A boxes-and-
+  arrows flow of *who touches what* beats a class diagram every time.
+- **Cut every sentence that only an engineer would enjoy.** If it's there to show you
+  know a thing rather than to help the reader decide, delete it.
+
+A useful test while drafting: read each paragraph and ask *"would my reviewer act
+differently after reading this?"* If not, it's decoration.
+
+## ROI framing: turning a system into a dollar argument
+
+The one-page ROI summary is a *separate* deliverable from the design doc, aimed at
+an even more impatient reader (finance, a budget owner). It answers one question:
+**does the money make sense?** You did the mechanics of this in spirit in Week 7
+(cost attribution) — here you point it forward at a proposed investment instead of
+backward at usage.
+
+Keep the math honest and simple. Two numbers a budget owner actually recognizes:
+
+**Net benefit** over a period is the value delivered minus the cost to deliver it:
+
+$$
+\text{Net benefit} = \underbrace{B}_{\text{annual benefit}} - \underbrace{C_{\text{run}}}_{\text{annual run cost}}
+$$
+
+**Return on investment**, as a percentage, against the one-time build cost:
+
+$$
+\text{ROI} = \frac{B - C_{\text{run}}}{C_{\text{build}}} \times 100\%
+$$
+
+**Payback period** — the single number budget owners fixate on — is how long until
+cumulative benefit repays the one-time build cost:
+
+$$
+T_{\text{payback}} = \frac{C_{\text{build}}}{\,B - C_{\text{run}}\,}
+\quad\text{(only meaningful when } B > C_{\text{run}}\text{)}
+$$
+
+A worked, deliberately small example you can adapt (all numbers are illustrative —
+yours must be defensible, not precise):
+
+- Benefit $B$: 40 support agents each save ~10 min/day; at a loaded rate of \$40/hr
+  over ~220 working days, that's $40 \times \tfrac{10}{60} \times 40 \times 220 \approx \$58{,}600/\text{yr}$.
+- Run cost $C_{\text{run}}$: hosted LLM tokens + a small always-on service ≈
+  \$6,000/yr.
+- Build cost $C_{\text{build}}$: ~6 engineer-weeks ≈ \$30,000 one-time.
+
+Then $B - C_{\text{run}} \approx \$52{,}600/\text{yr}$, so
+$T_{\text{payback}} \approx 30{,}000 / 52{,}600 \approx 0.57\text{ yr}$ (about 7
+months), and first-year $\text{ROI} \approx 75\%$. Whether those numbers survive
+scrutiny is exactly what your reviewer is there to pressure-test.
+
+**Honesty rules that keep the ROI credible:**
+
+- State your assumptions *on the page*, not in your head. A reviewer can accept a
+  stated assumption; they can only reject a hidden one.
+- Give a **range or a conservative case**, not a single hero number. "Payback in
+  7–14 months depending on adoption" reads as honest; a suspiciously precise number
+  reads as invented.
+- Separate **hard** savings (a license you cancel, a vendor you drop) from **soft**
+  savings (time saved that may or may not become fewer hires). Label them.
+- Never let the benefit depend on a claim you can't defend when the VP asks "how do
+  you know?"
+
+## Risk and rollout: the two sections engineers skip and VPs read first
+
+An experienced approver reads **risks** and **rollout** before the architecture,
+because those two sections tell them whether *their* neck is on the line.
+
+**Rollout plan** answers "how does this get to production without a bad day?" A
+credible one is phased and reversible:
+
+- **Shadow / dry-run** — the system runs but its output isn't trusted; you compare
+  it to the current process.
+- **Limited pilot** — one team, one region, or a small % of traffic, with a defined
+  success metric and an exit criterion.
+- **General availability** — full rollout, only after the pilot's metric is met.
+- **A rollback trigger and owner** — the one sentence that most reassures a VP:
+  *"if metric X crosses threshold Y, we revert to the current process within Z, and
+  here's who has the button."* (If you built Week 6, you already have a playbook to
+  point at.)
+
+**Risks & mitigations** answers "what goes wrong, and have you thought about it?"
+List them as a small table — a risk with no mitigation is a veto; a risk you named
+*first*, before the reviewer did, is trust earned:
+
+| Risk | Likelihood | Impact | Mitigation |
+| --- | --- | --- | --- |
+| Model surfaces data a user shouldn't see | Med | High | ACL-filter at retrieval; audit log; pilot on non-sensitive corpus first |
+| Cost overruns as usage grows | Med | Med | Per-team token budget + alert (Week 7 pattern); monthly review |
+| Adoption stalls; benefit never lands | Med | High | Pilot success metric gates GA; exit criterion defined up front |
+
+The move that separates a senior doc from a junior one: **name the risk the reviewer
+is about to raise, before they raise it.** It converts their objection into your
+foresight.
+
+## The non-technical pitch
+
+The final artifact is spoken, not written: a **five-minute pitch** you can deliver to
+a non-engineer, and a set of slides (optional) to support it. The pitch is the ROI
+one-pager and design doc compressed to what a busy executive retains from a hallway
+conversation. A workable shape:
+
+1. **The problem, in one sentence, in their units.** (30 sec)
+2. **What we'll do, in one sentence, no jargon.** (30 sec)
+3. **Why this over the alternatives — the one comparison that matters.** (60 sec)
+4. **The money — payback period and the single number that anchors it.** (60 sec)
+5. **How we ship it safely — phased rollout + the rollback sentence.** (60 sec)
+6. **The ask — exactly what you want them to approve.** (30 sec)
+
+The pitch is done when you can give it once through, out loud, in under five minutes,
+without reading, and answer three skeptical follow-ups without flinching. "Rehearse"
+below is the run step for this.
+
+## What you're producing & how it's organized
+
+No `src/`. The deliverables are documents. Keep them in one small, self-contained
+folder so the whole capstone travels as a portfolio artifact:
+
+```
+week10/
+├── README.md                     # this guide
+├── design-doc.md                 # the full design doc (five load-bearing sections)
+├── roi-one-pager.md              # the one-page ROI / pitch summary
+├── pitch-notes.md                # 5-minute spoken outline + likely Q&A
+├── review/
+│   ├── rubric.md                 # the blank rubric you hand the reviewer
+│   ├── review-round-1.md         # reviewer's filled-in rubric + freeform feedback
+│   └── revision-log.md           # what each piece of feedback changed (or why not)
+├── slides/                       # optional; export or a simple markdown deck
+│   └── pitch.md
+└── assets/
+    └── flow.png                  # the single non-engineer-legible diagram
+```
+
+Nothing here is generated for you — you write each document. The stubs below are
+*templates to fill*, the writing equivalent of function signatures with `# TODO`
+bodies.
+
+### Template — `design-doc.md`
+
+```markdown
+# Design Doc: <system name> — <one-line what it does>
+
+**Author:** <you>   **Reviewers:** <VP, security, finance>   **Status:** Draft
+**One-line summary:** <plain-language sentence a VP could repeat in a meeting>
+
+## 1. Problem statement
+<!-- What's broken/costly TODAY, quantified in business units. No solution yet.
+     Who feels the pain, how often, what it costs. Earn "yes, that's real." -->
+
+## 2. Alternatives considered
+<!-- 2-3 real options incl. "do nothing" and "buy it." One paragraph each:
+     what it is, why it's plausible, why it loses here. Pull from a Wk9-style
+     rubric if you have one. Fairness here is what makes your pick credible. -->
+
+## 3. Chosen approach & why
+<!-- Exactly what you're proposing, at a level the VP can approve. ONE legible
+     diagram. State the key decision and the one reason it beats the runner-up.
+     Explicit "out of scope" list. -->
+
+## 4. Rollout plan
+<!-- Phased + reversible: shadow -> pilot (metric + exit criterion) -> GA.
+     Name the rollback trigger, threshold, time-to-revert, and owner. -->
+
+## 5. Risks & mitigations
+<!-- Table: risk | likelihood | impact | mitigation. Name the reviewer's
+     objection before they do. No unmitigated high-impact risks. -->
+
+## Appendix (optional)
+<!-- Links to the earlier week's system, deeper technical detail the VP can skip. -->
+```
+
+### Template — `roi-one-pager.md`
+
+Hard constraint: it fits on **one page**. If it doesn't, cut until it does.
+
+```markdown
+# <system name> — Investment Summary (1 page)
+
+**The ask:** <one sentence: approve $X / N weeks to do Y>
+
+**Problem (business terms):** <1-2 sentences, quantified>
+
+**What we'll do:** <1-2 sentences, no jargon>
+
+**The numbers** (state assumptions inline; ranges over false precision):
+| | Value | Assumption |
+|---|---|---|
+| Annual benefit (B)        | $<...> | <who saves what, how measured> |
+| Annual run cost (C_run)   | $<...> | <tokens + infra> |
+| One-time build (C_build)  | $<...> | <eng-weeks × rate> |
+| **Payback period**        | <~N months> | B − C_run vs C_build |
+| **First-year ROI**        | <~N%>  | (B − C_run) / C_build |
+
+**Why now / why this option:** <one sentence>
+
+**How we de-risk it:** <phased rollout + rollback in one sentence>
+```
+
+### Template — `review/rubric.md`
+
+This is what you hand the reviewer. Keep it in *their* language, not yours.
+
+```markdown
+# Reviewer rubric — score each 1 (no) / 2 (unsure) / 3 (yes)
+
+You do NOT need to be technical. Score only whether the DOCUMENT let you decide.
+
+1. Could you tell what problem this solves and why it's worth money?      [ ]
+2. Were you convinced the chosen approach beats the alternatives?         [ ]
+3. Did the ROI numbers make sense, with assumptions you could accept?     [ ]
+4. Did the rollout/rollback plan make you comfortable it won't break prod?[ ]
+5. Were the risks the ones YOU worried about — and were they addressed?   [ ]
+6. Was there jargon you had to skip or Google?  (list it)                  [ ]
+
+**Overall: APPROVE / APPROVE-WITH-CHANGES / REJECT**
+**The single thing that most made you hesitate:** ____________________
+**One change that would move you toward approve:** ___________________
+```
+
+## How to build it — milestones
+
+1. **Pick the subject.** Choose exactly one earlier week's system (see
+   Prerequisites). Write its one-line summary first — if you can't say what it does
+   in a plain sentence, you can't pitch it. (~1 hr)
+2. **Draft the design doc.** Fill `design-doc.md` in section order, problem first.
+   Resist writing the solution until the problem section would convince a skeptic.
+   (~4–5 hrs)
+3. **Build the ROI one-pager.** Do the payback/ROI math with your own defensible
+   numbers; state every assumption on the page; keep it to one page. (~2–3 hrs)
+4. **Write the pitch + optional slides.** Compress to the six-beat spoken outline in
+   `pitch-notes.md`; list the three skeptical questions you most fear and your
+   answers. (~2 hrs)
+5. **Blind review — the gate.** Hand the reviewer *only* the two documents plus
+   `rubric.md`, with no verbal preamble and no you-in-the-room explanation. Have them
+   fill the rubric and give freeform feedback. Capture it in `review-round-1.md`.
+   (~1 hr of their time). If scheduling fails after 48 hours, use the documented
+   cold self-review fallback.
+6. **Revise against the feedback.** For each piece of feedback, record in
+   `revision-log.md` what you changed — or a defensible reason you didn't. Feedback
+   you can't address is itself a finding. (~2–3 hrs)
+7. **Rehearse the pitch.** Deliver it out loud, timed, until it's under five minutes
+   and the three follow-ups don't rattle you. (~1–2 hrs)
+
+## Checkable artifact — the blind non-engineer review
+
+The "Results" claim from the abstract — *a non-engineer can approve or reject with
+specific, addressable feedback rather than confusion* — is verified by one
+methodology, preferably run on a live human. Label the fallback honestly when used.
+
+**Setup.** Give the reviewer three files and nothing else: `roi-one-pager.md`,
+`design-doc.md`, and the blank `rubric.md`. Critically: **you are not in the room and
+you do not explain anything.** The document must stand on its own, exactly as it
+would when it circulates in an enterprise without you attached.
+
+**What "pass" looks like** — the outcome, not a score you assign yourself:
+
+- The reviewer reaches a **clear verdict**: APPROVE, APPROVE-WITH-CHANGES, or
+  REJECT. Any of the three is a pass *for the artifact* — what matters is that the
+  document enabled a decision.
+- Their feedback is **specific and addressable**, e.g. *"I didn't believe the 40
+  agents number"* or *"section 3's diagram lost me at the second box."* Each maps to
+  a concrete edit.
+- The **confusion signal is low**: the jargon list (rubric item 6) is short, and no
+  rubric item is left blank because the reader couldn't tell what you meant.
+
+**What "fail" looks like** — and it's a *useful* fail, the whole point of doing it
+before an interview: the reviewer gives up, hedges everything to "unsure," or their
+feedback is *"I don't really understand what this is."* That's confusion, not a
+decision — the document didn't do its job, and `revision-log.md` becomes your record
+of fixing it. A capstone that gets sent back once and revised is worth more than one
+that was never tested on a real reader.
+
+**Expected shape of the result.** `review/review-round-1.md` contains the filled-in
+rubric (six scored items + verdict + the two freeform prompts), and
+`revision-log.md` contains a short table: *feedback → change made (or reasoned
+decline)*. Those two files, plus the revised documents, are the portfolio evidence
+that you closed the loop a real approver would have forced you to close.
+
+## How to run it — rehearse the pitch
+
+There's no server to start; "running" this week is **delivering the pitch out loud.**
+
+- Give the five-minute pitch from `pitch-notes.md`, timed, to a live listener (ideally
+  the same non-engineer, or a fresh one for a second cold read).
+- Have them interrupt with the three skeptical questions you pre-listed — plus one
+  you didn't expect. Answering the unexpected one calmly is the real test.
+- **Done when:** you land it in under five minutes without reading, the listener can
+  restate your ask and your payback number back to you, and the follow-ups don't
+  derail you.
+
+Passing the pitch is the spoken twin of passing the blind review: two different
+non-engineers, two different formats, both reaching a decision from your work alone.
+
+## Why this is the capstone
+
+Everything upstream in this course produced a machine-checkable proof — a denied
+call, a replayed audit trail, a zero-egress trace, a rollback, a chargeback report.
+This week produces the only proof that a *person* signs: a document and a pitch that
+move a non-engineer from "I don't get it" to "approved." That is the actual gate an
+enterprise AI project passes, and it's the artifact almost no engineer's portfolio
+has. Build one system across ten weeks if you like — but the thing you'll be asked to
+do on the job, over and over, is the thing you did here: **make the case, in writing
+and out loud, to someone who will decide with your words and never your code.**
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** none of its own. This week's deliverable is written and spoken work;
+  it runs on whatever you write and rehearse with. If you re-run the earlier week's
+  system to gather real numbers or a screenshot, that system's original CPU-only
+  requirement applies — nothing new.
+- **Cost:** effectively \$0 for the capstone itself. Any spend is incidental —
+  re-running the chosen earlier week's system to source a real metric, or a small
+  hosted-LLM allowance if you use one to help draft or critique prose. Stays well
+  within the course's under-\$50 total.
+- **Subscriptions / secrets:** none required. No new API keys, no network service, no
+  cloud resource. If you reuse an earlier system that had secrets, keep them in an
+  uncommitted `.env` with a committed `.env.example`, per the course convention — do
+  not paste live credentials or real customer data into the design doc or ROI page.
+- **Preferred human resource:** an hour of a non-engineer's honest attention for the
+  blind review and a few minutes for the pitch. Ask before starting, but use the
+  labeled cold self-review fallback rather than blocking the curriculum.

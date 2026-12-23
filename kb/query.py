@@ -447,11 +447,13 @@ def get_collection(root: Path, collection_id: str) -> dict[str, Any]:
         }
         curriculum = raw_meta.get("_curriculum")
         if isinstance(curriculum, dict):
-            for key in ("code", "school", "start"):
+            for key in ("code", "school", "path"):
                 if key in curriculum:
                     collection[key] = curriculum[key]
 
             if lessons := curriculum.get("lessons"):
+                # Keep the response field for clients, but lesson order owns it.
+                collection["start"] = lessons[0]["id"]
                 lesson_items: dict[str, list[dict[str, Any]]] = {
                     lesson["id"]: [] for lesson in lessons
                 }

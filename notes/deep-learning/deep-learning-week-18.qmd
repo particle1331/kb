@@ -1,0 +1,528 @@
+---
+id: deep-learning-week-18
+title: DL18. Mixture-of-Experts and Model Merging
+status: active
+source_path: deep-learning/week18.md
+---
+# DL18. Mixture-of-Experts and Model Merging
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 5 — Compression & Composition
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Scaling capability without scaling inference cost or retraining is the shared goal
+behind two very different mechanisms, and this week builds both against the
+transformer stack constructed earlier in the course. You implement a sparse
+mixture-of-experts (MoE) layer with top-k gating and a load-balancing auxiliary
+loss, so parameter count grows while active FLOPs per token stay roughly fixed;
+expert utilization and quality are measured against a dense layer with matched
+active parameters, and the load-balancing term is ablated to show experts
+collapsing onto a few without it. Separately, you implement weight-space model
+merging — task arithmetic and spherical interpolation (SLERP) over two checkpoints
+fine-tuned on different tasks — and evaluate the merged model on both tasks against
+each parent and against a jointly-trained baseline, with no gradient steps taken to
+produce it. The result puts both mechanisms on measured footing: MoE buys capacity
+at constant active compute only when routing stays balanced, and merging recovers
+multi-task behavior for free when the parents are compatible — each a concrete
+weight-space operation on the residual stream rather than a diagram in a paper.
+
+## Prerequisites
+
+- **The transformer block and residual stream** (Guides 6–7): both mechanisms read
+  from and write to the residual stream. MoE replaces the block's feed-forward
+  sublayer; merging averages the weights of two whole blocks. You need to be
+  comfortable with where the MLP sublayer sits and what its input/output shapes are.
+- **Post-training / fine-tuning** (Weeks 13–16): the merging half combines two
+  checkpoints that were each SFT'd on a *different* task starting from the same base.
+  You should understand what a fine-tuned checkpoint is and how it differs from its
+  base by a small delta.
+- **Softmax and cross-entropy** (Arc 1): the gate is a softmax over experts, and the
+  quality metric is the same loss you have used since Week 2.
+- **Basic linear algebra on weight tensors**: vectorizing a full state dict into one
+  flat vector, taking dot products and norms, and interpolating between two vectors.
+  SLERP needs the angle between two weight vectors via $\cos\theta = \frac{\langle
+  w_a, w_b\rangle}{\lVert w_a\rVert\,\lVert w_b\rVert}$.
+
+You do **not** need a large model or a GPU. Everything here is designed to be legible
+at toy scale on CPU.
+
+---
+
+## Part 0 — Two ideas, one theme
+
+The week has two independent halves. Build them in either order; they share a theme
+(more capability, ~same inference cost) but no code beyond the shared eval harness.
+
+| | **Mixture-of-Experts** | **Model Merging** |
+| --- | --- | --- |
+| When it acts | Train time (routing is learned) | After training (no gradients) |
+| What grows | Total parameters | Nothing — same size as a parent |
+| What stays fixed | Active FLOPs per token | Everything (it's just an average) |
+| Failure mode | Expert collapse (all tokens → one expert) | Incompatible parents (destructive interference) |
+| The knob | Load-balancing aux-loss weight | Merge coefficient / interpolation angle |
+
+Keep this table in mind: the two halves are answers to the same question asked at two
+different points in a model's life.
+
+---
+
+## Part 1 — Sparse Mixture-of-Experts
+
+### 1.1 The idea
+
+A dense feed-forward sublayer applies the *same* MLP to every token. An MoE layer
+holds $E$ separate expert MLPs and, per token, routes to only the top-$k$ of them
+(typically $k \in \{1, 2\}$). A small **gating network** produces a score per expert;
+the token is processed by its top-$k$ experts and their outputs are combined,
+weighted by the (renormalized) gate probabilities.
+
+The payoff is decoupling: total parameters scale with $E$, but the compute per token
+scales with $k$, not $E$. With $E = 8$ experts and $k = 2$, you carry roughly $8\times$
+the FFN parameters while doing roughly $2\times$ the FFN FLOPs — and the whole point
+of the week is to *verify* that trade empirically rather than assert it.
+
+### 1.2 The math
+
+For a token with hidden state $x \in \mathbb{R}^{d}$, the gate is a linear map into
+expert-logit space followed by softmax:
+
+$$
+g(x) = \mathrm{softmax}(W_g\, x), \qquad W_g \in \mathbb{R}^{E \times d}.
+$$
+
+Let $\mathcal{T}(x) \subset \{1, \dots, E\}$ be the indices of the top-$k$ entries of
+$g(x)$. The layer output renormalizes the gate over just those $k$ experts:
+
+$$
+y = \sum_{i \in \mathcal{T}(x)} \tilde{g}_i(x)\, E_i(x),
+\qquad
+\tilde{g}_i(x) = \frac{g_i(x)}{\sum_{j \in \mathcal{T}(x)} g_j(x)},
+$$
+
+where $E_i(\cdot)$ is the $i$-th expert MLP.
+
+**Why a load-balancing loss is mandatory.** Routing is discrete (top-$k$), so gradients
+only flow to chosen experts. Early in training a few experts get chosen slightly more,
+improve faster, and get chosen even more — a rich-get-richer collapse that leaves most
+experts dead. The standard fix (Switch Transformer) adds an auxiliary loss that
+penalizes imbalance between how often each expert is *chosen* and how much gate
+*probability* it receives. For a batch $\mathcal{B}$ of $T$ tokens:
+
+$$
+f_i = \frac{1}{T} \sum_{x \in \mathcal{B}} \mathbb{1}\![\,i \in \mathcal{T}(x)\,],
+\qquad
+P_i = \frac{1}{T} \sum_{x \in \mathcal{B}} g_i(x),
+$$
+
+$$
+\mathcal{L}_{\text{aux}} = \alpha \cdot E \sum_{i=1}^{E} f_i \, P_i .
+$$
+
+$f_i$ is the fraction of tokens dispatched to expert $i$ (non-differentiable, a count);
+$P_i$ is the mean gate mass on expert $i$ (differentiable). The product is minimized
+when load is uniform ($f_i = P_i = 1/E$), giving $\mathcal{L}_{\text{aux}} = \alpha$. The
+total training loss is $\mathcal{L} = \mathcal{L}_{\text{task}} + \mathcal{L}_{\text{aux}}$,
+with $\alpha$ typically around $10^{-2}$.
+
+Track the **coefficient of variation** of the per-expert load as your one-number
+balance summary:
+
+$$
+\mathrm{CV}(f) = \frac{\mathrm{std}(f)}{\mathrm{mean}(f)}.
+$$
+
+$\mathrm{CV} \to 0$ means perfectly balanced; a large CV means collapse.
+
+### 1.3 What you build (MoE half)
+
+Replace the feed-forward sublayer of your Week 7 transformer block with a drop-in MoE
+layer. Everything around it (attention, residual add, norm) is unchanged — that's the
+point of building on the residual stream.
+
+```python
+# moe/layer.py
+import torch
+import torch.nn as nn
+
+class Expert(nn.Module):
+    """A single feed-forward expert: Linear -> activation -> Linear.
+
+    Identical in shape to your Week 7 FFN sublayer so an MoE layer is a
+    drop-in replacement for one dense FFN.
+    """
+    def __init__(self, d_model: int, d_ff: int) -> None:
+        ...  # TODO: two linears + a nonlinearity
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        ...  # (T, d_model) -> (T, d_model)
+
+
+class MoELayer(nn.Module):
+    """Top-k gated mixture of `num_experts` experts.
+
+    forward returns (output, aux_loss, stats) so the training loop can add the
+    auxiliary loss and log routing statistics.
+    """
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        num_experts: int = 8,
+        k: int = 2,
+        aux_weight: float = 1e-2,
+    ) -> None:
+        super().__init__()
+        self.gate = nn.Linear(d_model, num_experts, bias=False)
+        self.experts = nn.ModuleList(...)  # TODO: num_experts x Expert
+        ...  # TODO: store k, aux_weight
+
+    def forward(self, x: torch.Tensor):
+        # x: (T, d_model) — flatten batch/time before calling this.
+        # 1. logits = self.gate(x); probs = softmax(logits)
+        # 2. topk_vals, topk_idx = probs.topk(self.k, dim=-1)
+        # 3. renormalize topk_vals so they sum to 1 per token
+        # 4. dispatch each token to its k experts, weight + sum outputs
+        # 5. aux = load_balancing_loss(probs, topk_idx, num_experts)
+        # 6. stats = {"load": f_i, "cv": cv(f_i)}
+        ...  # TODO
+        return output, aux_loss, stats
+
+
+def load_balancing_loss(
+    probs: torch.Tensor,      # (T, E) full softmax gate
+    topk_idx: torch.Tensor,   # (T, k) chosen expert indices
+    num_experts: int,
+) -> torch.Tensor:
+    """Switch-Transformer aux loss: E * sum_i f_i * P_i.
+
+    f_i = fraction of tokens routed to expert i (from topk_idx, a count)
+    P_i = mean gate probability on expert i (from probs, differentiable)
+    """
+    ...  # TODO
+```
+
+A naive `for`-loop over experts is completely fine at this scale and far easier to get
+correct than a scatter/gather dispatch — write the loop first, optimize only if you
+feel like it.
+
+**Matched-active-parameter baseline.** To make the comparison fair, the dense baseline
+must have the *same active parameters per token* as the MoE, not the same total. With
+$k = 2$ experts active, the dense FFN should have roughly the compute of 2 experts. Size
+it deliberately:
+
+```python
+# moe/dense_baseline.py
+def matched_dense_ffn(d_model: int, expert_d_ff: int, k: int) -> nn.Module:
+    """Dense FFN whose FLOPs/token match a top-k MoE's active FLOPs.
+
+    Active FFN params in the MoE ~ k * (2 * d_model * expert_d_ff).
+    Choose the dense d_ff so its params match that, NOT the MoE total.
+    """
+    ...  # TODO: return an nn.Sequential FFN with the matched width
+```
+
+### 1.4 FLOPs accounting
+
+You need a defensible number for "active FLOPs per token" or the headline claim is
+just a vibe. For a two-linear FFN of width $d_{ff}$ acting on $d_{model}$, the
+forward multiply-accumulates per token are approximately
+
+$$
+\text{FLOPs}_{\text{FFN}} \approx 2 \cdot (2\, d_{model}\, d_{ff}),
+$$
+
+so a top-$k$ MoE's active FFN cost is $\approx k \cdot 2 \cdot (2\, d_{model}\,
+d_{ff}^{\text{expert}})$ plus a negligible gate term $2\, d_{model}\, E$. Write a tiny
+analytic counter rather than profiling — it's more legible and it's what the ablation
+table reports.
+
+```python
+# moe/flops.py
+def ffn_flops_per_token(d_model: int, d_ff: int) -> int: ...        # TODO
+def moe_active_flops_per_token(d_model, expert_d_ff, k, num_experts): ...  # TODO
+```
+
+---
+
+## Part 2 — Weight-space model merging
+
+### 2.1 The idea
+
+You have two checkpoints, $\theta_A$ and $\theta_B$, each fine-tuned from the *same*
+base $\theta_0$ on a different task. Merging asks: can we produce a single model good
+at *both* tasks by combining the weights directly — no data, no gradient steps, just
+arithmetic on tensors?
+
+Two flavors:
+
+**Task arithmetic.** Define a *task vector* as the delta a fine-tune added:
+
+$$
+\tau_A = \theta_A - \theta_0, \qquad \tau_B = \theta_B - \theta_0.
+$$
+
+A multi-task model is the base plus a scaled sum of task vectors:
+
+$$
+\theta_{\text{merge}} = \theta_0 + \lambda\,(\tau_A + \tau_B), \qquad \lambda \in (0, 1].
+$$
+
+Task vectors are composable: adding both deltas moves the base toward both tasks at
+once. The scalar $\lambda$ trades off how far you push (too far and the deltas
+interfere).
+
+**SLERP (spherical linear interpolation).** Interpolate between $\theta_A$ and
+$\theta_B$ along the arc on the hypersphere rather than the straight chord — this
+preserves vector norm, which matters when weights are better described by direction
+than by magnitude. Flatten each model to a vector, and for interpolation factor
+$t \in [0, 1]$ with angle $\theta$ between them:
+
+$$
+\mathrm{slerp}(w_A, w_B; t) =
+\frac{\sin\!\big((1-t)\theta\big)}{\sin\theta}\, w_A +
+\frac{\sin\!\big(t\theta\big)}{\sin\theta}\, w_B .
+$$
+
+As $\theta \to 0$ the two models are nearly identical and SLERP degenerates to linear
+interpolation (LERP) — guard that case numerically to avoid dividing by $\sin\theta
+\approx 0$.
+
+### 2.2 What you build (merging half)
+
+```python
+# merge/task_vectors.py
+from typing import Dict
+import torch
+
+StateDict = Dict[str, torch.Tensor]
+
+def task_vector(finetuned: StateDict, base: StateDict) -> StateDict:
+    """theta_finetuned - theta_base, key by key. Skip non-float buffers."""
+    ...  # TODO
+
+def task_arithmetic_merge(
+    base: StateDict,
+    task_vectors: list[StateDict],
+    lam: float = 0.5,
+) -> StateDict:
+    """theta_0 + lam * sum(task_vectors)."""
+    ...  # TODO
+```
+
+```python
+# merge/slerp.py
+def flatten(sd: StateDict) -> torch.Tensor: ...        # TODO: cat all params
+def unflatten(vec: torch.Tensor, like: StateDict) -> StateDict: ...  # TODO
+
+def slerp_merge(sd_a: StateDict, sd_b: StateDict, t: float = 0.5,
+                eps: float = 1e-7) -> StateDict:
+    """Spherical interpolation of two flattened state dicts.
+
+    If the angle between them is < eps, fall back to LERP to stay numerically
+    stable. Reshape back to a state dict before returning.
+    """
+    ...  # TODO
+```
+
+**Producing the parents.** You need two compatible checkpoints. The cheapest legible
+setup: take one small base LM (your Week 7 char-LM, or a tiny pretrained checkpoint
+from Arc 3) and SFT two copies on two different toy tasks — e.g. "reverse the string"
+vs. "uppercase the string", or two disjoint character distributions. Keep them small so
+the whole experiment runs in minutes on CPU. Reuse the Week 13 SFT loop conceptually;
+do **not** copy code from that week — re-derive the tiny training loop here.
+
+```python
+# merge/tasks.py
+def make_task_a_dataset(n: int) -> list[tuple[str, str]]: ...  # TODO
+def make_task_b_dataset(n: int) -> list[tuple[str, str]]: ...  # TODO
+def finetune(base_model, dataset, steps: int): ...            # TODO: returns state dict
+```
+
+---
+
+## Part 3 — File structure
+
+You are writing this repo from scratch. Nothing below ships with the week.
+
+```
+week18-moe-and-merging/
+├── README.md
+├── pyproject.toml
+├── .env.example              # only if you add any optional config; no secrets
+├── moe/
+│   ├── __init__.py
+│   ├── layer.py              # MoELayer, Expert, load_balancing_loss
+│   ├── dense_baseline.py     # matched-active-param dense FFN
+│   ├── block.py              # Week-7 block with FFN swapped for MoELayer
+│   └── flops.py              # analytic FLOPs counters
+├── merge/
+│   ├── __init__.py
+│   ├── task_vectors.py       # task_vector, task_arithmetic_merge
+│   ├── slerp.py              # flatten/unflatten, slerp_merge
+│   └── tasks.py              # two toy tasks + a tiny finetune loop
+├── eval/
+│   ├── __init__.py
+│   ├── harness.py            # perplexity / accuracy on a task, shared by both halves
+│   └── report.py             # builds the two result tables
+├── experiments/
+│   ├── run_moe_ablation.py   # dense vs MoE, and aux-weight sweep
+│   └── run_merge_eval.py     # parents vs merged vs joint-trained baseline
+└── tests/
+    ├── test_moe.py           # shape, top-k, aux-loss, balance-improves
+    ├── test_flops.py         # active FLOPs ~ k * expert, not E * expert
+    └── test_merge.py         # task_vector round-trip, slerp endpoints
+```
+
+---
+
+## Part 4 — Build path (milestones)
+
+Aim for roughly this order; each milestone is independently testable.
+
+1. **Expert + gate forward pass.** `MoELayer.forward` returning the right shape for
+   random input, ignoring the aux loss at first. Assert output shape equals input
+   shape and that exactly $k$ experts are active per token.
+2. **Load-balancing loss.** Implement `load_balancing_loss`; unit-test that a uniform
+   routing gives $\mathcal{L}_{\text{aux}} = \alpha$ and a collapsed routing gives a
+   larger value.
+3. **Swap into the block.** Replace the FFN in a Week-7 block with `MoELayer`; train the
+   toy char-LM. Log per-expert load and CV each step.
+4. **Matched dense baseline.** Build `matched_dense_ffn`; confirm via `flops.py` that its
+   FLOPs/token match the MoE's *active* FLOPs (within a few percent), and that MoE total
+   params are much larger.
+5. **MoE ablation.** Train three configs: dense baseline, MoE with aux loss, MoE with
+   aux weight $=0$. Record final loss, active FLOPs, and CV of load.
+6. **Two parents.** Fine-tune two task-specific checkpoints from one base.
+7. **Merge operators.** Implement task arithmetic and SLERP; unit-test endpoints
+   (`slerp(t=0)=A`, `slerp(t=1)=B`; task vector added back reconstructs the fine-tune).
+8. **Merge eval.** Evaluate parent-A, parent-B, task-arithmetic merge, SLERP merge, and a
+   jointly-trained baseline on *both* tasks. Sweep $\lambda$ / $t$.
+
+---
+
+## Part 5 — The checkable artifact: two ablation reports
+
+The week's abstract makes two measurable claims. Each gets its own small table.
+
+### Report A — MoE buys capacity only when routing stays balanced
+
+**Methodology.** Hold active FLOPs/token roughly constant across rows. Train each config
+for the same number of steps from the same seed, on the same toy corpus. Report final
+validation loss/perplexity, total parameters, analytic active FLOPs/token, and the CV of
+expert load at the end of training.
+
+Expected shape of the result (illustrative — your numbers will differ):
+
+| Config | Total params | Active FLOPs/tok | Val loss ↓ | Load CV ↓ |
+| --- | ---: | ---: | ---: | ---: |
+| Dense (matched active) | 1.0× | 1.0× | baseline | — |
+| MoE, $\alpha = 10^{-2}$ | ~4–8× | ~1.0× | **below dense** | small (balanced) |
+| MoE, $\alpha = 0$ (ablated) | ~4–8× | ~1.0× | ≈ dense or worse | **large (collapsed)** |
+
+The claim is demonstrated if the balanced MoE beats the dense baseline at ~equal active
+FLOPs, **and** the $\alpha = 0$ row shows a large CV (a few experts hogging the tokens)
+with the quality advantage gone. Confirm collapse visually with a bar chart of per-expert
+token counts.
+
+### Report B — merging recovers multi-task behavior for free
+
+**Methodology.** Evaluate every model on Task A and Task B with the same `eval/harness.py`
+metric. The parents should each be strong on their own task and weak on the other; a good
+merge should be *decent on both*, approaching the jointly-trained upper bound — with zero
+gradient steps spent to create it.
+
+Expected shape of the result:
+
+| Model | Task A | Task B | Gradient steps to make |
+| --- | ---: | ---: | ---: |
+| Parent A | high | low | (fine-tuned) |
+| Parent B | low | high | (fine-tuned) |
+| Task-arithmetic merge ($\lambda^\*$) | mid–high | mid–high | **0** |
+| SLERP merge ($t = 0.5$) | mid–high | mid–high | **0** |
+| Jointly trained (upper bound) | high | high | full |
+
+The claim is demonstrated if at least one merge is clearly better than either parent on
+that parent's *weak* task while barely regressing on its strong task, landing between the
+parents and the jointly-trained baseline. Plot the $\lambda$ (and $t$) sweep as a Task-A
+vs Task-B trade-off curve; the sweet spot is the knee of that curve.
+
+---
+
+## Part 6 — How to run and test
+
+```bash
+# environment (uv or plain venv both fine)
+uv venv && uv pip install -e .
+
+# MoE half
+python -m experiments.run_moe_ablation      # trains dense / MoE / MoE-no-aux, prints Report A
+# Merging half
+python -m experiments.run_merge_eval        # fine-tunes 2 parents, merges, prints Report B
+
+# tests
+pytest -q
+```
+
+**Tests worth writing (`tests/`):**
+
+- `test_moe.py`: output shape equals input shape; exactly $k$ experts active per token;
+  `load_balancing_loss` is minimized at uniform load and rises under collapse; over a
+  handful of training steps on a biased input, CV of load *decreases* with the aux loss on
+  and stays high with it off.
+- `test_flops.py`: `moe_active_flops_per_token` scales with $k$, not $E$ — doubling the
+  expert count at fixed $k$ leaves active FLOPs unchanged.
+- `test_merge.py`: `task_vector` then adding it back to base reconstructs the fine-tune
+  (allclose); `slerp_merge(t=0)` returns A and `t=1` returns B; the near-parallel case
+  falls back to LERP without a NaN.
+
+**Security & hygiene.** This week trains and merges only models you built — no untrusted
+model output is executed, no network service is exposed, and no API keys are needed. Keep
+it that way: if you later add any config, ship a `.env.example` and never commit real
+secrets or downloaded checkpoints; load third-party checkpoints only with
+`weights_only=True` in `torch.load` (a pickled checkpoint is arbitrary-code-execution if
+you trust the wrong file).
+
+---
+
+## Mental model to keep
+
+MoE and merging are the same trick applied at opposite ends of training. MoE keeps *many*
+specialized sub-networks around and picks a couple per token at run time — capacity is
+sparse and *chosen* on the fly. Merging collapses many specialized networks into *one* set
+of weights ahead of time — capacity is dense and *baked in*. One pays with routing
+complexity and a balancing loss; the other pays with the risk that the parents interfere.
+Both are edits to the residual stream you have been building since Arc 2, and both are
+worth their while only when you measure them, which is what Reports A and B are for.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU is enough for the whole week at toy scale — small experts, a tiny
+  char-LM, minute-long fine-tunes. A single consumer GPU (or a free Colab T4 / RunPod
+  spot instance) only speeds iteration; nothing here requires it.
+- **Cost:** effectively **$0**. If you choose to use rented GPU time it's a few cents of
+  spot capacity, well within the course's under-$50 total budget.
+- **Subscriptions:** none. No hosted LLM API is required — every model involved is one
+  you built or fine-tuned earlier in this course.
+- **Docker:** optional; useful only if you want a reproducible environment, in line with
+  the course's training-loop-focused (not service-focused) stance.
+- **Budget:** ~15–20 hours of AI-assisted engineering. Split it roughly evenly between the
+  two halves, reserving the last few hours for the two ablation reports — they are the
+  deliverable, not an afterthought.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Expert-utilization histogram plotter, multi-task checkpoint trainer, and merge-eval table.
+- **Inspect or write yourself:** Top-$k$ router gating + **load-balancing auxiliary loss** (preventing expert collapse) for MoE, plus **Task Arithmetic** ($\theta_0 + \lambda_1 \Delta_1 + \lambda_2 \Delta_2$) and **SLERP** weight interpolation.
+- **Break on purpose:** Set the MoE load-balancing auxiliary coefficient to `0` and inspect the expert routing histogram — watch 90%+ of tokens collapse onto 1–2 experts while the others starve unused!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face Blog, [*Mixture of Experts Explained*](https://huggingface.co/blog/moe) — outstanding visual walkthrough of sparse routing, capacity factor, and load balancing.
+- Maxime Labonne, [*Merge Large Language Models with mergekit*](https://huggingface.co/blog/mlabonne/merge-models) (TIES, DARE, SLERP, Task Arithmetic).
+
+**Canonical paper / spec (optional 10-min check):**
+- Fedus et al. (2022), [*Switch Transformers*](https://arxiv.org/abs/2101.03961) — Figure 2 & Equation 4 (load-balancing loss).
+- Ilharco et al. (2023), [*Task Arithmetic*](https://arxiv.org/abs/2212.04089) — Figure 1.

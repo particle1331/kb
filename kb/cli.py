@@ -337,6 +337,8 @@ def _cmd_collection(root: Path, args: argparse.Namespace) -> int:
     print(f"{collection_data['urn']} - {collection_data['title']} [{collection_data['status']}]")
     if collection_data.get("school"):
         print(f"  course: {collection_data['code']} | {collection_data['school']['title']}")
+    if path := collection_data.get("path"):
+        print(f"  path: {path['title']} ({path['position']} of {len(path['courses'])})")
     if collection_data.get("importance") is not None:
         print(f"  importance: {collection_data['importance']}/6")
     if collection_data["description"]:
@@ -354,10 +356,18 @@ def _cmd_collection(root: Path, args: argparse.Namespace) -> int:
         print("  lessons:")
         for number, lesson in enumerate(lessons, start=1):
             duration = f" ({lesson['minutes']} min)" if lesson["minutes"] is not None else ""
-            entry = " [suggested start]" if lesson["id"] == collection_data.get("start") else ""
-            print(f"    {number}. {lesson['title']}{duration}{entry}")
+            print(f"    {number}. {lesson['title']}{duration}")
+            if question := lesson.get("question"):
+                print(f"       {question}")
+            if body := lesson.get("body"):
+                for line in body.splitlines():
+                    print(f"       {line}")
             print(f"       {lesson['objective']}")
             print_items(lesson["items"], indent="       ")
+            if resources := lesson.get("resources"):
+                print("       Resources:")
+                for line in resources.splitlines():
+                    print(f"         {line}")
         if further_items := [item for item in collection_data["items"] if "lesson" not in item]:
             print("  further material:")
             print_items(further_items)
@@ -745,6 +755,8 @@ def _cmd_learn(root: Path, args: argparse.Namespace) -> int:
                 print(f"{school['title']}: Choose a question.")
             else:
                 print(f"{school['title']}: {lesson['course_code']} · {lesson['title']}")
+                if question := lesson["question"]:
+                    print(f"  {question}")
                 print(f"  {lesson['course_id']}/{lesson['lesson_id']}")
                 print(f"  Next: {lesson['next_action']}")
     return 0

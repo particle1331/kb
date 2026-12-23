@@ -317,22 +317,31 @@ def build_index(root: Path, repo: RepositoryData | None = None) -> IndexStats:
                         "purpose": school.purpose,
                         "start": school.start,
                     }
-                    for course in school.courses:
-                        if not course.is_outline:
+                    for path_index, (path, entries) in enumerate(school.paths):
+                        authored = [course for course in entries if not course.is_outline]
+                        for position, course in enumerate(authored, 1):
                             course_metadata[course.id] = {"code": course.code, "school": school_metadata}
+                            if path:
+                                course_metadata[course.id]["path"] = {
+                                    "title": path.title, "outcome": path.outcome, "main": path_index == 0,
+                                    "position": position, "courses": [entry.id for entry in authored],
+                                }
 
             for col in data.collections:
                 col_body = "\n\n".join(p for p in (col.description, col.overview) if p)
                 curriculum_meta = dict(course_metadata.get(col.id, {}))
-                if col.start is not None:
-                    curriculum_meta["start"] = col.start
                 if col.lessons:
                     curriculum_meta["lessons"] = [
                         {
                             "id": lesson.id,
                             "title": lesson.title,
+                            "question": lesson.question,
+                            **({"abstract": lesson.abstract} if lesson.abstract else {}),
+                            **({"body": lesson.body} if lesson.body else {}),
+                            **({"answer": lesson.answer} if lesson.answer else {}),
                             "objective": lesson.objective,
                             "minutes": lesson.minutes,
+                            "resources": lesson.resources,
                         }
                         for lesson in col.lessons
                     ]
@@ -344,7 +353,7 @@ def build_index(root: Path, repo: RepositoryData | None = None) -> IndexStats:
                     }
                 fts_extra_body = "\n".join(
                     [curriculum_meta.get("code", "")]
-                    + [f"{lesson.title}\n{lesson.objective}" for lesson in col.lessons]
+                    + ["\n".join(filter(None, (lesson.title, lesson.abstract, lesson.question, lesson.body, lesson.objective))) for lesson in col.lessons]
                 ).strip()
                 metadata = col.raw_metadata
                 if curriculum_meta:
@@ -374,10 +383,11 @@ def build_index(root: Path, repo: RepositoryData | None = None) -> IndexStats:
                         position=pos,
                         note=item.note,
                     )
-                if col.overview:
-                    for link in extract_wikilinks(col.overview):
+                prose = "\n\n".join(filter(None, (col.overview, *(lesson.body for lesson in col.lessons))))
+                if prose:
+                    for link in extract_wikilinks(prose):
                         _insert_edge(conn, col.urn, link.urn, "links_to")
-                    for citekey in extract_citations(col.overview):
+                    for citekey in extract_citations(prose):
                         _insert_edge(conn, col.urn, f"ref:{citekey}", "cites")
 
             # 3. Projects

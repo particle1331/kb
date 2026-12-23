@@ -115,7 +115,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "get_collection",
         "description": (
             "Retrieve an ordered collection manifest with resolved titles, summaries, and item annotations. "
-            "Includes any school and course code, suggested start, and ordered lessons with objectives and materials."
+            "Includes any school and course code, and ordered lessons with guiding questions, objectives and materials. "
+            "Start with lesson 1."
         ),
         "inputSchema": {
             "type": "object",

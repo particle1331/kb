@@ -1,0 +1,374 @@
+---
+id: deep-learning-week-02
+title: DL02. MLP + the Optimizer Zoo
+status: active
+source_path: deep-learning/week02.md
+---
+# DL02. MLP + the Optimizer Zoo
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 1 — Foundations of Learning
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Adaptive optimizers converge faster than plain gradient descent, but they can
+also misbehave in specific, predictable ways that SGD doesn't. This week trains
+an MLP on a small tabular or image task using SGD, momentum, and Adam — each
+implemented by hand on top of the Week 1 autograd engine — and visualizes the
+loss landscape along with each optimizer's trajectory through it. The resulting
+trajectory plots and convergence-speed comparison, run from identical
+initializations, make each optimizer's behavior around sharp minima and saddle
+points directly visible. The result is a first-hand account of why adaptive
+optimizers converge faster, and exactly where that speed can misbehave.
+
+## Prerequisites
+
+- **Week 1 (Autograd Engine From Scratch)** — this week is built entirely on top
+  of that engine. You need a `Tensor`/`Value` type that records a computation
+  graph and a `.backward()` that populates `.grad` on every leaf. Every optimizer
+  here consumes those `.grad` fields; nothing calls a framework's autograd.
+- **Calculus you already used in Week 1** — the gradient $\nabla_\theta L$ is a
+  vector pointing uphill in loss; all three optimizers are different rules for
+  stepping downhill along (a transformation of) it.
+- **Comfort with a plotting library** (`matplotlib` is enough). Half of this
+  week's payoff is visual: contour plots of a loss surface with trajectories
+  drawn on top.
+- **Light linear algebra** — element-wise vector ops, and the idea that a
+  parameter vector $\theta \in \mathbb{R}^d$ lives in a high-dimensional space
+  whose loss surface has curvature you can't see directly but can probe.
+
+You do **not** need anything from the attention/transformer arcs; this is a
+pure optimization week on a small feed-forward net.
+
+## What you're building
+
+A tiny, self-contained repo that:
+
+1. defines an **MLP** (a couple of linear layers + a nonlinearity) using only
+   Week 1 primitives,
+2. implements **three optimizers by hand** — vanilla SGD, SGD with momentum, and
+   Adam — behind one common interface,
+3. trains the MLP on a **small task** (2-D toy classification, a tabular set like
+   Iris/breast-cancer, or a downsampled MNIST) from a **fixed initialization**,
+   and
+4. produces the checkable artifact: **loss-landscape trajectory plots** plus a
+   **convergence-speed comparison table**, all from identical starting weights so
+   the only variable is the optimizer.
+
+The intellectual core is not the MLP — it's the optimizer trio and the
+apparatus that makes their *differences* visible.
+
+### File structure
+
+```
+mlp-optimizer-zoo/
+├── README.md
+├── pyproject.toml            # or requirements.txt; numpy + matplotlib
+├── src/
+│   ├── engine.py             # Week 1 autograd (copied in / re-derived)
+│   ├── nn.py                 # Linear, MLP, parameter iteration
+│   ├── optim.py              # SGD, Momentum, Adam behind one interface
+│   ├── data.py               # toy/tabular/MNIST loaders + fixed seeds
+│   ├── train.py              # single training loop, optimizer-agnostic
+│   └── landscape.py          # loss-surface sampling + trajectory projection
+├── experiments/
+│   ├── run_compare.py        # trains all 3 from identical init, logs history
+│   └── plot_landscape.py     # contour + trajectory overlays, convergence table
+├── artifacts/                # generated plots + convergence.csv (gitignored)
+└── tests/
+    ├── test_optim.py         # step math on hand-checkable cases
+    └── test_reproducible.py  # identical init ⇒ identical first step
+```
+
+> Re-derive `engine.py` from your Week 1 understanding rather than reaching for a
+> framework. If you literally copy your own Week 1 file in, that's fine — the
+> point is that no gradient in this repo comes from `torch.autograd`.
+
+## The theory you need
+
+### Gradient descent, and why we dress it up
+
+Plain (batch) gradient descent updates every parameter against the loss gradient:
+
+$$
+\theta_{t+1} = \theta_t - \eta \, \nabla_\theta L(\theta_t)
+$$
+
+with learning rate $\eta$. It's correct but slow, and its slowness is
+**structured**: in a valley that's steep in one direction and shallow in another
+(a high *condition number* $\kappa = \lambda_{\max}/\lambda_{\min}$ of the local
+Hessian), a single $\eta$ either oscillates across the steep axis or crawls along
+the shallow one. You can't win both with one scalar step size. Momentum and Adam
+are two different fixes for exactly this pathology.
+
+### SGD (mini-batch)
+
+Same rule, but $\nabla_\theta L$ is estimated from a mini-batch, so the gradient
+is a noisy estimate of the true one. The noise is not purely a nuisance — it lets
+the iterate escape shallow saddle points that a noiseless method could stall on.
+
+### Momentum
+
+Momentum accumulates an exponentially-decayed running average of past gradients
+and steps along *that*:
+
+$$
+v_{t+1} = \mu \, v_t + \nabla_\theta L(\theta_t), \qquad
+\theta_{t+1} = \theta_t - \eta \, v_{t+1}
+$$
+
+with momentum coefficient $\mu \in [0, 1)$ (typically $0.9$). Oscillations across
+a steep axis cancel in the running average while consistent progress along a
+shallow axis accumulates — so momentum "builds speed" down long shallow valleys
+and damps the zig-zag SGD shows on ill-conditioned surfaces.
+
+### Adam
+
+Adam keeps two running averages — first moment (mean) $m$ and second moment
+(uncentered variance) $v$ — and scales each coordinate by its own recent gradient
+magnitude:
+
+$$
+\begin{aligned}
+m_{t} &= \beta_1 m_{t-1} + (1-\beta_1)\, g_t, &
+v_{t} &= \beta_2 v_{t-1} + (1-\beta_2)\, g_t^2, \\
+\hat m_t &= \frac{m_t}{1-\beta_1^{\,t}}, &
+\hat v_t &= \frac{v_t}{1-\beta_2^{\,t}},
+\end{aligned}
+$$
+
+$$
+\theta_{t+1} = \theta_t - \eta \, \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon}
+$$
+
+where $g_t = \nabla_\theta L(\theta_t)$, defaults $\beta_1 = 0.9$,
+$\beta_2 = 0.999$, $\epsilon = 10^{-8}$. The bias-correction terms
+$1 - \beta_i^{\,t}$ matter early: without them $m$ and $v$ start biased toward
+zero (they're initialized at zero) and the first several steps are wrong in a way
+that's easy to observe if you disable them. The per-coordinate $1/\sqrt{\hat v}$
+scaling is what makes Adam robust to bad conditioning — each parameter effectively
+gets its own adaptive step size.
+
+**Where the speed misbehaves.** That same per-coordinate rescaling can drive Adam
+confidently into a *sharp* minimum that generalizes worse than the wider basin SGD
+settles into, and it can take large steps in low-gradient regions where the
+$\sqrt{\hat v}$ denominator is tiny. Your landscape plots should be designed to
+make at least one of these visible — e.g. Adam overshooting a narrow valley SGD
+approaches cautiously, or converging to a different, sharper basin from the same
+start.
+
+## Stub interfaces
+
+Signatures and shells only — fill the bodies yourself.
+
+```python
+# src/nn.py
+from dataclasses import dataclass, field
+from engine import Tensor  # your Week 1 type
+
+class Module:
+    def parameters(self) -> list[Tensor]:
+        """Return every trainable Tensor (leaves the optimizer will update)."""
+        ...
+
+    def zero_grad(self) -> None:
+        """Reset .grad to zero on every parameter before each backward pass."""
+        ...
+
+class Linear(Module):
+    def __init__(self, in_features: int, out_features: int, *, seed: int) -> None:
+        # TODO: init weight/bias deterministically from `seed`
+        ...
+
+    def __call__(self, x: Tensor) -> Tensor:
+        ...  # x @ W + b
+
+class MLP(Module):
+    def __init__(self, sizes: list[int], *, seed: int) -> None:
+        # TODO: stack Linear layers with a nonlinearity between them
+        ...
+
+    def __call__(self, x: Tensor) -> Tensor:
+        ...
+```
+
+```python
+# src/optim.py
+class Optimizer:
+    def __init__(self, params: list[Tensor], lr: float) -> None:
+        self.params = params
+        self.lr = lr
+
+    def step(self) -> None:
+        """Apply one update using each param's current .grad."""
+        raise NotImplementedError
+
+class SGD(Optimizer):
+    def step(self) -> None:
+        # TODO: p.data -= lr * p.grad
+        ...
+
+class Momentum(Optimizer):
+    def __init__(self, params, lr: float, mu: float = 0.9) -> None:
+        super().__init__(params, lr)
+        # TODO: allocate a velocity buffer per param, zero-initialized
+        ...
+
+    def step(self) -> None:
+        # TODO: v = mu*v + grad ; p -= lr*v
+        ...
+
+class Adam(Optimizer):
+    def __init__(self, params, lr: float = 1e-3,
+                 betas: tuple[float, float] = (0.9, 0.999),
+                 eps: float = 1e-8) -> None:
+        super().__init__(params, lr)
+        # TODO: m, v buffers per param; step counter t for bias correction
+        ...
+
+    def step(self) -> None:
+        # TODO: update m, v; bias-correct; p -= lr * m_hat / (sqrt(v_hat) + eps)
+        ...
+```
+
+```python
+# src/train.py
+@dataclass
+class History:
+    losses: list[float] = field(default_factory=list)
+    param_snapshots: list[list[float]] = field(default_factory=list)  # for trajectory
+
+def train(model, optimizer, data, *, steps: int, seed: int) -> History:
+    """One optimizer-agnostic loop: forward, loss, backward, optimizer.step().
+
+    Record loss and a low-dim projection of params each step so the
+    landscape plot can draw the trajectory. Must be deterministic given seed.
+    """
+    ...
+```
+
+```python
+# src/landscape.py
+def sample_surface(model, data, center, basis, extent, resolution):
+    """Evaluate loss on a 2-D grid spanned by `basis` around `center`.
+
+    `basis` is two directions in parameter space (e.g. from PCA over the
+    concatenated trajectories, or two random orthonormal vectors). Returns
+    a Z grid for a contour/heatmap.
+    """
+    ...
+
+def project(param_snapshot, center, basis):
+    """Project a full parameter vector onto the 2-D plot basis."""
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Port the engine + MLP (2–3 hrs).** Bring in Week 1's `Tensor`, write
+   `Linear`/`MLP`, and confirm a forward pass and `.backward()` populate grads.
+   Sanity-check one linear layer's gradient against finite differences (reuse your
+   Week 1 gradient checker) so you *trust* the grads before optimizing with them.
+2. **SGD first, end to end (2 hrs).** Implement `SGD.step()`, wire `train()`, and
+   get the loss to fall on the toy task. This validates the whole loop before you
+   add optimizer complexity.
+3. **Momentum, then Adam (3–4 hrs).** Add the velocity buffer, then Adam's `m`/`v`
+   buffers and bias correction. Unit-test each `step()` on a hand-computed case
+   (see Testing) — Adam's bias correction is the most common silent bug.
+4. **Fixed-init harness (2 hrs).** Make `run_compare.py` construct the model once
+   from a fixed seed, then train a fresh copy with each optimizer from that *same*
+   starting weights. Log a `History` per optimizer. The identical-init discipline
+   is what makes the comparison honest.
+5. **Landscape + trajectories (3–4 hrs).** Build `landscape.py`, pick a 2-D basis
+   (PCA over the pooled trajectories reads best), sample the surface, and overlay
+   each optimizer's projected path on the contour plot.
+6. **Convergence table + write-up (2 hrs).** Emit `convergence.csv` and a short
+   results paragraph interpreting what the plots show.
+
+## Checkable artifact — Optimizer Benchmark & Landscape
+
+This is the deliverable that would substantiate the abstract's claims. Two parts:
+
+**A. Convergence-speed comparison (table).** From the *identical* initialization
+and identical data ordering, train each optimizer for a fixed step budget and
+record:
+
+| optimizer | steps to reach loss ≤ τ | final loss | wall-clock (s) |
+| --- | --- | --- | --- |
+| SGD | … | … | … |
+| Momentum | … | … | … |
+| Adam | … | … | … |
+
+Pick the threshold $\tau$ from SGD's achievable loss so every row is comparable.
+**Expected shape:** Momentum reaches $\tau$ in meaningfully fewer steps than SGD;
+Adam typically reaches it fastest on the ill-conditioned toy surface. Report
+mean ± spread over a handful of seeds so the ordering isn't a fluke of one init.
+
+**B. Loss-landscape trajectories (figure).** A contour/heatmap of the loss over a
+2-D slice of parameter space, with all three optimizers' paths drawn from the
+shared start. **Expected shape:** SGD zig-zags across the steep axis of an
+ill-conditioned valley; Momentum's path is smoother and overshoots slightly at
+turns; Adam takes a differently-shaped, per-coordinate-scaled route and may
+settle in a distinct (often sharper) basin. The figure should let a reader *see*
+"why adaptive optimizers converge faster, and where that speed misbehaves"
+without reading the numbers.
+
+Design at least one configuration where the ordering is *not* clean — e.g. Adam
+converging fast but to a worse/sharper minimum than Momentum — since "adaptive is
+always better" is the misconception this week exists to puncture.
+
+## How to run and test it
+
+```bash
+# reproduce the benchmark and figures
+python experiments/run_compare.py --seed 0 --steps 400
+python experiments/plot_landscape.py   # writes artifacts/*.png + convergence.csv
+
+# tests
+pytest -q
+```
+
+**Testing strategy.** Optimizer math is the part most worth locking down with
+tests, because a wrong update rule still "trains" and hides the bug:
+
+- `test_optim.py` — feed a known parameter and a known `.grad` into one `step()`
+  and assert the new value matches the formula computed by hand. Do this for all
+  three; for Adam, include $t = 1$ so bias correction is exercised (this is where
+  bugs hide).
+- `test_reproducible.py` — assert that the same seed produces byte-identical
+  initial weights and an identical first update, so your "identical init"
+  comparison is actually identical.
+- Optional: a finite-difference gradient check on the MLP loss (reused from Week
+  1) to confirm the grads feeding the optimizers are correct in the first place.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. Everything runs on a laptop; the task is toy scale by
+  design (2-D toy set, small tabular set, or downsampled MNIST). No GPU.
+- **Cost:** \$0. No hosted LLM API, no cloud compute, no paid services — this
+  matches the course constraint of preferring $0/local/CPU wherever the concept
+  allows, and this week's concept (optimizer dynamics) needs nothing more.
+- **Subscriptions:** none. Docker is optional (only if you want a reproducible
+  environment) and not required.
+- **Security:** nothing here executes model-generated code, handles secrets/API
+  keys, or exposes a network service, so there's no attack surface to harden. If
+  you download a dataset (e.g. MNIST), fetch it over HTTPS from a trusted source
+  and verify it rather than piping an arbitrary URL into your loader blindly. Keep
+  generated artifacts out of version control (`artifacts/` gitignored).
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** 2D loss-landscape contour plotter, multi-seed experiment runner, and convergence-speed table.
+- **Inspect or write yourself:** Hand-written `SGD`, `Momentum`, `Adam`, and **decoupled `AdamW`** updates (including bias correction $\hat{m}_t = m_t / (1 - \beta_1^t)$ and $\hat{v}_t = v_t / (1 - \beta_2^t)$).
+- **Break on purpose:** Drop Adam's bias correction on step 1–10 (watch initial steps explode or stall) and compare coupled L2 regularization vs. decoupled weight decay (`AdamW`) on an anisotropic valley.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Sebastian Ruder, [*An Overview of Gradient Descent Optimization Algorithms*](https://www.ruder.io/optimizing-gradient-descent/) — clear intuitive tour of SGD, momentum, RMSProp, and Adam.
+- Distill.pub, [*Why Momentum Really Works*](https://distill.pub/2017/momentum/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Kingma & Ba (2014), [*Adam*](https://arxiv.org/abs/1412.6980) — Algorithm 1 (8 lines).
+- Loshchilov & Hutter (2017), [*Decoupled Weight Decay Regularization (AdamW)*](https://arxiv.org/abs/1711.05101) — Algorithm 2.

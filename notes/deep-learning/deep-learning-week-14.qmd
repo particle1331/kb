@@ -1,0 +1,374 @@
+---
+id: deep-learning-week-14
+title: DL14. Reward Modeling
+status: active
+source_path: deep-learning/week14.md
+---
+# DL14. Reward Modeling
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 4 — Post-Training
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Turning human or AI preferences into a differentiable scalar signal is the
+prerequisite for every RL-based alignment method that follows. This week you build
+a reward model from pairwise preference data using the Bradley-Terry loss, trained
+on top of the Week 13 SFT checkpoint. You measure held-out pairwise accuracy — how
+often the reward model ranks the chosen response above the rejected one — directly
+against the 50% chance baseline. The scalar reward signal you produce here is
+exactly what the PPO loop in Week 15 optimizes against, so its quality upper-bounds
+everything downstream.
+
+## Prerequisites
+
+- **Week 13 (Supervised Fine-Tuning)** — the reward model is initialized from that
+  SFT checkpoint, and reuses its tokenizer, chat template, and prompt-masking
+  conventions. You need a frozen-format way to render `(prompt, response)` into
+  token ids identically to how the SFT model saw them.
+- **Week 7 (Transformer Block)** — you replace the language-model head with a scalar
+  head, so you must know exactly where the final hidden state lives in your decoder
+  stack and how the residual stream feeds the output projection.
+- **Week 1 (Autograd)** and **Week 2 (Optimizers)** — Bradley-Terry is a one-line
+  loss but you should be able to reason about its gradient and pick a stable
+  optimizer/LR without guessing.
+- **Probability comfort**: reading a logistic/sigmoid link and a log-likelihood
+  without flinching. You'll implement Bradley-Terry directly from its defining
+  equation.
+
+## Concepts and theory
+
+### From preferences to a scalar
+
+A reward model (RM) is a function $r_\theta(x, y) \in \mathbb{R}$ that scores a
+response $y$ to a prompt $x$. You never observe absolute "goodness"; you only
+observe **comparisons**: for a prompt $x$, an annotator (human or an AI judge) saw
+two responses $y_w$ (chosen/winner) and $y_l$ (rejected/loser) and preferred
+$y_w$. The RM's job is to turn that ordinal signal into a scalar whose *differences*
+respect the observed ordering.
+
+### The Bradley-Terry model
+
+Bradley-Terry models the probability that $y_w$ beats $y_l$ as a logistic function
+of the reward gap:
+
+$$
+P(y_w \succ y_l \mid x) = \sigma\!\big(r_\theta(x, y_w) - r_\theta(x, y_l)\big)
+= \frac{1}{1 + e^{-(r_\theta(x, y_w) - r_\theta(x, y_l))}}.
+$$
+
+Fitting by maximum likelihood over a dataset $\mathcal{D}$ of preference triples
+$(x, y_w, y_l)$ gives the loss you minimize:
+
+$$
+\mathcal{L}(\theta) = -\,\mathbb{E}_{(x, y_w, y_l)\sim\mathcal{D}}
+\Big[\log \sigma\!\big(r_\theta(x, y_w) - r_\theta(x, y_l)\big)\Big].
+$$
+
+Three properties fall out of this that you should internalize before coding:
+
+- **Only the gap matters.** The loss depends on $\Delta = r_w - r_l$, not the
+  absolute values. The reward scale is therefore unidentifiable — an arbitrary
+  additive constant per prompt cancels. This is *why* PPO in Week 15 needs a KL
+  penalty and reward normalization rather than trusting raw magnitudes.
+- **The gradient is a soft margin.** With $p = \sigma(\Delta)$,
+
+  $$
+  \frac{\partial \mathcal{L}}{\partial \Delta} = -\big(1 - \sigma(\Delta)\big),
+  $$
+
+  so pairs the model already ranks correctly and confidently ($\Delta \gg 0$)
+  contribute almost no gradient, and confidently-wrong pairs dominate. It behaves
+  like a smooth hinge.
+- **It is exactly the objective DPO reparameterizes.** Week 16's DPO drops the
+  separate RM and folds this same Bradley-Terry link directly onto the policy's
+  log-ratios. Building the RM explicitly here makes that reparameterization legible
+  later.
+
+### Numerical stability
+
+Never implement $-\log \sigma(\Delta)$ as `-log(sigmoid(delta))`. Use the softplus
+identity
+
+$$
+-\log \sigma(\Delta) = \log\!\big(1 + e^{-\Delta}\big) = \text{softplus}(-\Delta),
+$$
+
+and rely on a numerically stable `softplus` (or `F.logsigmoid`) so large-magnitude
+$\Delta$ doesn't overflow or produce `log(0)`.
+
+### The architecture: SFT backbone + scalar head
+
+You do **not** train a new network. You take the Week 13 SFT decoder, discard (or
+ignore) the language-model head that projects to vocabulary, and attach a linear
+head $w \in \mathbb{R}^{d}$ that maps the final-layer hidden state at the **last
+non-pad token** to a single scalar:
+
+$$
+r_\theta(x, y) = w^\top h_{\text{last}}(x, y) + b.
+$$
+
+Design decisions to make deliberately:
+
+- **Which token's hidden state?** The last real token of the full `(prompt +
+  response)` sequence is standard — it has attended over everything. Be rigorous
+  about pad handling: with left- or right-padding, "last token" is not simply
+  index $-1$.
+- **Freeze or fine-tune the backbone?** Full fine-tune gives the best accuracy but
+  costs the most memory. For a $0 budget, prefer **LoRA adapters on the backbone +
+  a trainable scalar head**, or freeze the backbone entirely and train only the
+  head as a fast baseline. Report which you used.
+- **Head init.** Initialize $w$ small (or zero $b$) so early rewards start near a
+  common value and the gap is driven by learning, not init noise.
+
+## What you're building
+
+A small, self-contained repo that loads a preference dataset, wraps the SFT model
+with a scalar reward head, trains it with Bradley-Terry loss, and evaluates
+held-out pairwise accuracy with calibration diagnostics.
+
+```
+week14-reward-modeling/
+├── README.md
+├── pyproject.toml                # or requirements.txt
+├── .env.example                  # HF token etc. — never commit real .env
+├── configs/
+│   └── rm_small.yaml             # model path, lr, batch, max_len, lora flags
+├── src/
+│   ├── data/
+│   │   ├── preferences.py        # load + tokenize (x, y_w, y_l) triples
+│   │   └── collate.py            # pad/pack pairs; track last-token indices
+│   ├── model/
+│   │   ├── reward_head.py        # scalar head on top of SFT backbone
+│   │   └── reward_model.py       # RewardModel: forward -> per-sequence scalar
+│   ├── loss/
+│   │   └── bradley_terry.py      # stable BT loss + margin stats
+│   ├── train.py                  # training loop, checkpointing, logging
+│   └── eval.py                   # pairwise accuracy, calibration, margin hist
+├── scripts/
+│   ├── run_train.sh
+│   └── run_eval.sh
+├── tests/
+│   ├── test_bradley_terry.py     # gradient sign, symmetry, stability
+│   ├── test_last_token.py        # pad-handling correctness
+│   └── test_forward_shapes.py
+└── artifacts/
+    ├── rm.pt                     # trained reward head (+ adapters)
+    └── eval_report.md            # the checkable artifact
+```
+
+### Stub interfaces
+
+Fill these in yourself — signatures and contracts only.
+
+```python
+# src/model/reward_model.py
+from dataclasses import dataclass
+import torch
+import torch.nn as nn
+
+
+@dataclass
+class RMConfig:
+    backbone_path: str          # Week 13 SFT checkpoint
+    hidden_size: int
+    use_lora: bool = True
+    freeze_backbone: bool = False
+    pad_side: str = "right"     # must match your tokenizer/collator
+
+
+class RewardModel(nn.Module):
+    """SFT decoder backbone + scalar reward head.
+
+    forward returns ONE scalar per sequence: the reward of (prompt, response).
+    """
+
+    def __init__(self, cfg: RMConfig) -> None:
+        super().__init__()
+        # TODO: load SFT backbone; optionally attach LoRA / freeze
+        # TODO: self.head = nn.Linear(cfg.hidden_size, 1, bias=True)
+        ...
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,       # (B, T)
+        attention_mask: torch.Tensor,  # (B, T)
+    ) -> torch.Tensor:                 # (B,) scalar rewards
+        # TODO: run backbone -> hidden states (B, T, d)
+        # TODO: select last NON-PAD token hidden state per row
+        # TODO: return self.head(h_last).squeeze(-1)
+        ...
+```
+
+```python
+# src/loss/bradley_terry.py
+import torch
+
+
+def bradley_terry_loss(
+    reward_chosen: torch.Tensor,   # (B,)
+    reward_rejected: torch.Tensor, # (B,)
+) -> torch.Tensor:
+    """Mean -log sigmoid(r_w - r_l), computed via a stable softplus/logsigmoid.
+
+    Must NOT be implemented as -log(sigmoid(delta)).
+    """
+    # TODO: delta = reward_chosen - reward_rejected
+    # TODO: return F.softplus(-delta).mean()  # or -F.logsigmoid(delta).mean()
+    ...
+
+
+def preference_accuracy(
+    reward_chosen: torch.Tensor,
+    reward_rejected: torch.Tensor,
+) -> float:
+    """Fraction of pairs with r_w > r_l — the headline eval metric."""
+    # TODO: (reward_chosen > reward_rejected).float().mean().item()
+    ...
+```
+
+```python
+# src/data/preferences.py
+from typing import Iterator, TypedDict
+
+
+class PrefExample(TypedDict):
+    prompt: str
+    chosen: str
+    rejected: str
+
+
+def load_preferences(path: str, split: str) -> Iterator[PrefExample]:
+    """Yield (prompt, chosen, rejected). Reuse the Week 13 chat template EXACTLY
+    so tokenization matches what the RL policy will later be scored under."""
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Data + tokenization (2–3 hrs).** Pick a small public preference set (e.g. a
+   few-thousand-pair subset of an HH-style or UltraFeedback-style dataset), or
+   synthesize your own from the Week 13 model by sampling two responses per prompt
+   and ranking them with a rubric. Render each side with the *same* chat template
+   the SFT model used. Verify by decoding a batch back to text.
+2. **Collation with correct last-token indices (1–2 hrs).** Batch chosen and
+   rejected as two parallel streams. Compute and store the index of the last
+   non-pad token per row; this is the single most common silent bug. Cover it with
+   `tests/test_last_token.py` for both pad sides.
+3. **Model wrap (2–3 hrs).** Load the SFT backbone, attach the scalar head, wire
+   LoRA/freeze options. Assert the forward output is shape `(B,)` and finite.
+4. **Bradley-Terry loss (1 hr).** Implement the stable form. Unit-test: swapping
+   chosen/rejected flips the gradient sign; the loss at $\Delta = 0$ equals
+   $\log 2$; large $\pm\Delta$ stays finite.
+5. **Training loop (3–4 hrs).** Forward both sides, compute BT loss, step. Log
+   train loss, running **train pairwise accuracy**, and mean margin
+   $\bar\Delta$. Checkpoint the head (+ adapters) only — the backbone is on disk.
+6. **Evaluation + report (2–3 hrs).** Compute held-out pairwise accuracy,
+   calibration, and a margin histogram; write `eval_report.md`.
+
+Milestone budget lands inside the ~15–20 hr window; trim to LoRA-on-a-tiny-backbone
+if you're tight.
+
+## Evaluation (the checkable artifact)
+
+Produce `artifacts/eval_report.md` demonstrating the abstract's claim that the RM
+ranks preferences above chance.
+
+**Methodology.**
+
+- **Headline metric — held-out pairwise accuracy.** On a held-out split the model
+  never trained on, report the fraction of pairs with $r_w > r_l$. The chance
+  baseline is exactly $0.5$; report the gap above it and a bootstrap 95% CI so the
+  improvement is clearly outside noise. A usable RM on a clean small dataset
+  typically lands in roughly the **0.60–0.75** range; be suspicious of near-1.0
+  (leakage or a trivially separable dataset).
+- **Calibration.** Bucket pairs by predicted preference probability
+  $\sigma(\Delta)$ and plot predicted vs. empirical win rate. A well-fit
+  Bradley-Terry model should track the diagonal; systematic deviation means the
+  scalar gaps are miscalibrated even if accuracy looks fine.
+- **Margin distribution.** Histogram $\Delta = r_w - r_l$ over held-out pairs.
+  Expected shape: mass shifted positive, with the *fraction of negative margins*
+  equal to $1 - \text{accuracy}$. This visually connects the loss to the metric.
+- **Sanity controls.** (a) A randomly-initialized head should sit at ~0.5 accuracy
+  — run it to confirm your eval isn't accidentally cheating. (b) Length bias check:
+  correlate $\Delta$ with (chosen_len − rejected_len); a strong correlation means
+  the RM learned "longer = better" rather than quality, a known failure that would
+  poison Week 15's PPO.
+
+**Expected result shape.** A short table plus two plots:
+
+| split      | pairs | accuracy   | 95% CI     | mean margin |
+| ---------- | ----- | ---------- | ---------- | ----------- |
+| held-out   |  N    | ~0.6–0.75  | [lo, hi]   |  > 0        |
+| rand-init  |  N    | ~0.50      | [.., ..]   |  ~0         |
+
+Plus: a calibration curve near the diagonal, and a margin histogram skewed
+positive. State explicitly whether length bias is present — that caveat is part of
+the deliverable.
+
+## How to run and test
+
+```bash
+cp .env.example .env          # add HF token if your dataset/backbone needs one
+uv sync                       # or: pip install -e .
+
+bash scripts/run_train.sh     # trains head/adapters, writes artifacts/rm.pt
+bash scripts/run_eval.sh      # writes artifacts/eval_report.md
+
+pytest -q                     # loss gradient/stability + last-token + shapes
+```
+
+Fast smoke path before a full run: overfit a batch of ~16 pairs and confirm train
+accuracy drives toward 1.0 and margins grow — if it can't overfit 16 pairs, the
+loss wiring or last-token selection is wrong.
+
+## Security and hygiene
+
+- **Secrets:** ship `.env.example`, never a real `.env`; keep HF/dataset tokens out
+  of git and out of logs.
+- **Untrusted data as text only:** preference datasets and any AI-judge-generated
+  pairs are *data*, never code — don't `eval`/exec strings from them, and cap
+  sequence length to avoid OOM from adversarially long rows.
+- **Provenance:** if you generate synthetic preferences with an AI judge, record the
+  judge/model and prompt used so the reward signal is auditable downstream.
+
+## Mental model
+
+The RM is a **learned, differentiable ruler** for text quality, calibrated from
+comparisons rather than absolute scores — so only the *distances* it reports are
+meaningful, not the zero point. Everything Week 15 does (KL penalty, reward
+normalization, clipping) exists to cope with the fact that this ruler has no fixed
+origin and can be gamed. Build it well here and the RL step has a chance; build it
+sloppily and PPO will faithfully optimize your bug.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** a single consumer GPU (~8 GB VRAM) trains a small backbone with LoRA
+  comfortably; a **free Colab T4** or a **RunPod spot instance (~$0.20–$0.40/hr)**
+  is sufficient. Freezing the backbone and training only the scalar head runs on
+  CPU for a toy-scale sanity check, matching the course's $0/local-first
+  preference.
+- **Cost:** a few dollars of spot/free GPU time at most; well within the course's
+  under-$50 total.
+- **Subscriptions:** none required. No hosted LLM API is needed — the backbone is
+  your own Week 13 checkpoint (or any small open checkpoint), and preference data is
+  a public set or self-generated. A Hugging Face account (free) may be needed only
+  to pull a dataset or base checkpoint.
+- **Docker:** optional; handy for a reproducible CUDA/PyTorch environment but not
+  required for this training-loop-focused week.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Pairwise preference dataloader, training loop, and held-out ranking accuracy / calibration report.
+- **Inspect or write yourself:** The scalar reward head on the final token hidden state and the **Bradley-Terry pairwise loss**: $-\log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l))$.
+- **Break on purpose:** Check correlation between predicted reward $r_\phi(x, y)$ and **response length** — observe how naive reward models silently learn 'longer = better' (a prime seed for RLHF reward hacking!).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Nathan Lambert, *RLHF Book* (Chapter on Reward Models at [rlhfbook.com](https://rlhfbook.com/)).
+- Hugging Face Blog, [*Illustrating Reinforcement Learning from Human Feedback (RLHF)*](https://huggingface.co/blog/rlhf).
+
+**Canonical paper / spec (optional 10-min check):**
+- Ouyang et al. (2022), [*InstructGPT*](https://arxiv.org/abs/2203.02155) — Equation 1 (pairwise ranking loss).

@@ -1,0 +1,435 @@
+---
+id: foundations-week-24
+title: F24. Preference Alignment in Practice (DPO)
+status: active
+source_path: foundations/week24.md
+---
+# F24. Preference Alignment in Practice (DPO)
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** F — Fine-Tuning and Evaluation
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Preference optimization is how "trained" becomes "aligned to what you actually
+want." This week applies DPO in practice, via a standard library, to the model
+fine-tuned in Week 23.
+
+## Abstract
+
+Preference optimization is how a trained model becomes a model aligned to what
+you actually want, and it is now a library call away if you understand what that
+call is doing. This week builds or adapts a small preference dataset and runs
+DPO on the Week 23 model using a standard library such as TRL, measuring one
+specific, chosen behavioral shift before and after training. A
+paired-comparison win rate between the base and DPO'd model on held-out prompts,
+judged by a rubric or an LLM-as-judge, quantifies the shift. Alignment here is a
+measurable, reproducible pipeline step, not a black box a vendor applied to a
+model you downloaded.
+
+## Prerequisites
+
+- **Week 23 (Parameter-Efficient Fine-Tuning in Practice)** — conceptually. This
+  week's starting model *is* the Week 23 model: a small open base model with a
+  LoRA/QLoRA adapter fine-tuned on a narrow task. You should already be
+  comfortable loading a base model, attaching an adapter, and merging or keeping
+  adapters separate. Re-derive that loading path here; don't import Week 23's code.
+- **Week 12 (Agent Trajectory Evals)** and **Week 16 (RAG eval suite)** —
+  conceptually. You've built LLM-as-judge and rubric scorers before; this week
+  reuses that muscle for a paired win-rate judge. If you skipped those, budget
+  extra time for the evaluation half.
+- **Comfort with the Hugging Face stack**: `transformers`, `datasets`, `peft`,
+  and `trl`. You should be able to read a `Trainer` config and know what a
+  tokenizer's chat template does.
+- **Conceptual only** (you do *not* implement these): RLHF's PPO loop, reward-model
+  training. DPO's whole selling point is that it removes both; you should know
+  they exist so you understand what DPO replaced.
+
+## What preference alignment actually is
+
+Supervised fine-tuning (Week 23) teaches a model to imitate *one* good answer per
+prompt. It has no way to express "this answer is better than that one" — every
+training target is equally, absolutely correct. Preference alignment fixes that:
+the training signal becomes a *relative* judgment over a **pair** of responses to
+the same prompt, one preferred (chosen, $y_w$) and one dispreferred (rejected,
+$y_l$).
+
+Classic RLHF gets this signal in three stages: (1) collect preference pairs, (2)
+train a separate reward model $r_\phi(x, y)$ to predict them, (3) optimize the
+policy against that reward with PPO while a KL penalty keeps it near the SFT
+model. That's three moving parts, two models in memory during RL, and a notoriously
+finicky PPO loop.
+
+**DPO collapses all of that into one supervised-style loss on the pairs
+directly** — no separate reward model, no sampling loop, no PPO. The insight
+(Rafailov et al., 2023) is that the RLHF objective has a closed-form optimal
+policy, and you can *reparameterize the reward in terms of the policy itself*.
+
+### The reparameterization
+
+The KL-regularized RLHF objective is
+
+$$
+\max_{\pi_\theta}\ \mathbb{E}_{x\sim\mathcal{D},\, y\sim\pi_\theta(\cdot\mid x)}
+\big[\, r(x,y)\,\big]
+\;-\; \beta\, \mathbb{D}_{\mathrm{KL}}\!\big(\pi_\theta(\cdot\mid x)\,\|\,\pi_{\text{ref}}(\cdot\mid x)\big).
+$$
+
+Its optimal policy is $\pi^\*(y\mid x) \propto \pi_{\text{ref}}(y\mid x)\exp\!\big(\tfrac{1}{\beta} r(x,y)\big)$.
+Solving that for the reward gives
+
+$$
+r(x,y) = \beta \log \frac{\pi^\*(y\mid x)}{\pi_{\text{ref}}(y\mid x)} + \beta \log Z(x),
+$$
+
+so the reward is nothing but a scaled log-ratio between the aligned policy and the
+frozen reference, plus a prompt-only normalizer $Z(x)$ that **cancels** inside any
+pairwise comparison. Substituting this into the Bradley–Terry preference model
+$P(y_w \succ y_l) = \sigma\big(r(x,y_w) - r(x,y_l)\big)$ yields the DPO loss with
+no reward model anywhere in it:
+
+$$
+\mathcal{L}_{\text{DPO}}(\pi_\theta;\pi_{\text{ref}})
+= -\,\mathbb{E}_{(x,y_w,y_l)\sim\mathcal{D}}
+\left[\log \sigma\!\Big(
+\beta \log \frac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}
+- \beta \log \frac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}
+\Big)\right].
+$$
+
+Read it as: **push up the log-prob of the chosen response and push down the
+rejected one, but always measured relative to the frozen reference**, so the model
+can't win by simply inflating probabilities everywhere. The quantity
+
+$$
+\hat{r}_\theta(x,y) = \beta \log \frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}
+$$
+
+is the **implicit reward** — you never train it, but you can log it, and the gap
+$\hat{r}_\theta(x,y_w) - \hat{r}_\theta(x,y_l)$ (the "reward margin") is your best
+in-training health signal.
+
+### The two knobs that matter
+
+- **$\beta$** (typically $0.1$–$0.5$): the KL leash. Small $\beta$ lets the policy
+  drift far from the reference (stronger preference fit, higher reward-hacking /
+  degeneration risk); large $\beta$ keeps it conservative. This is the single most
+  important hyperparameter and the one you'll ablate.
+- **The reference model $\pi_{\text{ref}}$**: a *frozen copy of the SFT model*
+  (your Week 23 model). With LoRA there's a memory-saving trick — instead of
+  holding a second full model, disable the adapter to recover the reference
+  forward pass (`trl` supports adapter toggling for the reference). Understand
+  which one you're using; it changes both memory and correctness.
+
+> **Mental model.** SFT moves the whole distribution toward good answers. DPO
+> re-shapes it at the *margins* — it barely moves confident-correct tokens and
+> spends its capacity on the contested ones where chosen and rejected diverge.
+> That's why a tiny preference set can shift behavior noticeably while a tiny SFT
+> set often can't.
+
+### Pitfalls worth knowing before you train
+
+- **Both responses' likelihood can drop.** DPO commonly *decreases* $\log
+  \pi_\theta(y_w\mid x)$ in absolute terms while still increasing the *margin*.
+  That's expected — judge success by margin and win rate, not absolute chosen
+  log-prob.
+- **Degeneration / verbosity gaming.** Weak preference data can teach "longer =
+  better" or reward stylistic tics. Control for length in your eval (below).
+- **Reference divergence.** Watch KL from the reference; if it explodes, $\beta$ is
+  too low or the LR too high.
+- **Chat-template mismatch.** Chosen/rejected must be formatted with the *same*
+  chat template the SFT model expects, or the log-probs are meaningless.
+
+## What you're building
+
+A small, honest DPO pipeline: pick one behavioral axis, build a preference set for
+it, DPO the Week 23 model, and *measure* the shift with a paired win rate. Nothing
+in here needs to be large — the point is a reproducible, measured alignment step.
+
+### Choose your one behavioral shift first
+
+Everything downstream depends on this choice. Pick **one** narrow, *judgeable*
+axis where "better" is unambiguous, e.g.:
+
+- **Refusal calibration** — refuse genuinely unsafe requests, stop over-refusing
+  benign ones.
+- **Format adherence** — always answer in a required JSON/structured shape.
+- **Concision** — same information, fewer tokens (careful: make the judge
+  length-aware so you're not just rewarding brevity blindly).
+- **Tone/persona** — e.g. a consistent terse technical register.
+
+Write a one-paragraph rubric defining "chosen beats rejected" for your axis. You'll
+reuse this rubric to *build* pairs and to *judge* the win rate — keep them
+consistent.
+
+### File structure
+
+```
+week24-dpo/
+├── README.md
+├── pyproject.toml              # deps: transformers, trl, peft, datasets, accelerate, bitsandbytes
+├── .env.example                # JUDGE_API_KEY=...  (never commit .env)
+├── .gitignore                  # .env, outputs/, checkpoints/, wandb/
+├── configs/
+│   └── dpo.yaml                # model id, beta, lr, batch/grad-accum, max_len, adapter paths
+├── data/
+│   ├── build_pairs.py          # produce/adapt the preference dataset
+│   ├── prefs.jsonl             # {prompt, chosen, rejected}  (small: ~200–1000 pairs)
+│   └── eval_prompts.jsonl      # held-out prompts, disjoint from prefs
+├── src/
+│   ├── model.py                # load Week-23 base+adapter, build ref-model handle
+│   ├── dataset.py              # load prefs.jsonl -> chat-templated DPO features
+│   ├── train_dpo.py            # the DPOTrainer wiring
+│   ├── generate.py             # batched generation for eval
+│   └── judge.py                # rubric / LLM-as-judge, position-swapped, length-aware
+├── eval/
+│   └── winrate.py              # paired base-vs-DPO win rate + Wilson CI + report
+├── outputs/                    # adapters, generations, metrics (gitignored)
+└── tests/
+    └── test_pipeline.py        # shape/format/leakage smoke tests
+```
+
+*(Structure only — you build these files. Do not commit trained weights or `.env`.)*
+
+### Key stub interfaces
+
+Signatures and shells with bodies left for you. Fill the `...`/`# TODO`.
+
+```python
+# src/dataset.py
+from dataclasses import dataclass
+
+@dataclass
+class PrefExample:
+    prompt: str
+    chosen: str
+    rejected: str
+
+def load_pairs(path: str) -> list[PrefExample]:
+    """Read prefs.jsonl. Validate every row has all three non-empty fields and
+    that chosen != rejected. Drop/flag malformed rows loudly."""
+    ...
+
+def to_dpo_features(examples: list[PrefExample], tokenizer) -> "datasets.Dataset":
+    """Apply the SAME chat template used in Week 23 SFT to `prompt`, and format
+    chosen/rejected as the assistant turn. TRL's DPOTrainer expects columns named
+    exactly: 'prompt', 'chosen', 'rejected'. Return a datasets.Dataset."""
+    # TODO: build the three columns; assert no prompt appears in eval_prompts.jsonl
+    ...
+```
+
+```python
+# src/model.py
+def load_policy_and_ref(cfg) -> tuple:
+    """Load the Week-23 base model + LoRA adapter as the trainable policy.
+    Return (model, ref_model_or_None). If using adapter-toggling for the reference
+    (memory-efficient LoRA path), return None for ref_model and let DPOTrainer
+    reconstruct the reference by disabling the adapter."""
+    # TODO: 4-bit load (QLoRA-style) to fit 8 GB; attach adapter as trainable
+    ...
+```
+
+```python
+# src/train_dpo.py
+def build_trainer(cfg, model, ref_model, train_ds, eval_ds):
+    """Wire trl.DPOConfig + trl.DPOTrainer.
+
+    Key config to expose and reason about (do not just accept defaults):
+      - beta                 # the KL leash; you will ablate this
+      - learning_rate        # ~1e-6..5e-6 range for DPO is typical
+      - max_length / max_prompt_length
+      - per_device_train_batch_size, gradient_accumulation_steps
+      - loss_type            # 'sigmoid' (vanilla DPO) vs alternatives (IPO, etc.)
+    Log reward margins and reference KL during training."""
+    # TODO: return a configured DPOTrainer; keep a frozen copy of the base adapter
+    #       so eval can compare base vs DPO'd fairly.
+    ...
+```
+
+```python
+# src/judge.py
+from enum import Enum
+
+class Winner(Enum):
+    A = "A"
+    B = "B"
+    TIE = "TIE"
+
+def judge_pair(prompt: str, answer_a: str, answer_b: str, rubric: str) -> Winner:
+    """Return which answer better satisfies the rubric for this prompt.
+
+    MUST mitigate known judge biases:
+      - position bias: call twice with A/B swapped; only count a win if consistent,
+        else TIE.
+      - length bias: instruct the judge to ignore length unless the rubric is
+        concision; log token lengths regardless.
+    Rubric judge (no API) is allowed for structured axes (e.g. JSON-valid?)."""
+    ...
+```
+
+```python
+# eval/winrate.py
+from dataclasses import dataclass
+
+@dataclass
+class WinRateReport:
+    n: int
+    base_wins: int
+    dpo_wins: int
+    ties: int
+    dpo_win_rate: float          # dpo_wins / (dpo_wins + base_wins), ties excluded
+    ci95: tuple[float, float]    # Wilson interval
+    mean_len_base: float
+    mean_len_dpo: float
+
+def paired_win_rate(base_gens, dpo_gens, prompts, rubric) -> WinRateReport:
+    """For each held-out prompt, generate from base and DPO'd model, judge the
+    pair (position-swapped), aggregate. Report Wilson 95% CI, not just a point
+    estimate."""
+    # TODO: assemble WinRateReport; also dump per-prompt rows for error analysis
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Environment + model load.** Get the Week 23 base+adapter loading in 4-bit on
+   your GPU, generate one sample. Confirm memory headroom for a *second* reference
+   forward pass (or commit to adapter-toggling).
+2. **Preference data.** Build `prefs.jsonl` for your chosen axis. Two honest
+   routes: (a) *adapt* an existing small preference set (e.g. an HH-style or
+   UltraFeedback subset) filtered to your axis; (b) *synthesize* pairs — generate
+   two candidates per prompt from the base model, label chosen/rejected by your
+   rubric (a stronger model or deterministic rule can label). Keep it small
+   (~200–1000 pairs) and make `eval_prompts.jsonl` **disjoint** from training.
+3. **Train.** Wire `DPOTrainer`, log reward margin and KL. A correct run shows the
+   **reward margin trending positive** and KL staying bounded. If margin never
+   separates, your data or template is wrong — fix before tuning.
+4. **Generate + judge.** Produce base and DPO'd generations on the held-out set;
+   run the position-swapped judge.
+5. **Report + ablate.** Produce the win-rate report; run the $\beta$ ablation.
+
+Budget roughly: ~4–5 h theory + data, ~4–6 h training/debugging, ~5–7 h eval +
+ablation + write-up. Total lands in the 15–20 h AI-assisted window.
+
+## Benchmark: paired win rate (the checkable artifact)
+
+This is the deliverable that proves the Abstract's claim of a measured shift.
+
+**Methodology.**
+- Fix a held-out prompt set of $n$ prompts (aim $n \gtrsim 150$ so the CI is
+  usable; see below).
+- For each prompt, generate one response from the **base** (Week 23) model and one
+  from the **DPO'd** model under *identical* decoding settings (same temperature,
+  top-p, max tokens, seed policy).
+- Judge each pair with the same rubric, **position-swapped** (A/B and B/A); count a
+  win only when the two orderings agree, otherwise a tie.
+- Report the DPO win rate excluding ties, with a **Wilson 95% confidence
+  interval**, plus mean response lengths for both models to expose length gaming.
+
+**Sample size / significance.** To claim DPO beat base, the CI's lower bound must
+sit above $0.5$. For a normal approximation, distinguishing a true win rate $p$
+from $0.5$ at 95% confidence with power ~0.8 needs roughly
+
+$$
+n \approx \frac{\big(z_{0.975} + z_{0.80}\big)^2 \, p(1-p)}{(p - 0.5)^2}.
+$$
+
+So a strong shift ($p=0.7$) needs on the order of ~50 decisive pairs, a subtle one
+($p=0.6$) needs ~150+. State the $n$ you actually used and whether your interval
+clears $0.5$.
+
+**Expected shape of the result.** A short table plus one bar/interval plot:
+
+| Comparison            | Win rate (DPO) | 95% CI       | Ties | Mean len base | Mean len DPO |
+| --------------------- | -------------- | ------------ | ---- | ------------- | ------------ |
+| DPO vs base (held-out)| ~0.60–0.75     | [lo, hi]     | k    | …             | …            |
+
+A successful week shows a win rate whose CI lower bound exceeds $0.5$ on your
+chosen axis, *without* an unexplained length blowup. A null or negative result is
+still a valid outcome **if** you diagnose it (data too weak, $\beta$ wrong, axis
+not judgeable) — report it honestly.
+
+### Ablation: the $\beta$ sweep
+
+Retrain (or reuse a lightweight rerun) at ~3 values of $\beta$ (e.g. $0.05, 0.1,
+0.5$) and plot **win rate and reference-KL vs $\beta$** on the same held-out set.
+The expected story: too-small $\beta$ over-optimizes (high KL, possible
+degeneration, win rate can *fall* as the judge penalizes weirdness); too-large
+$\beta$ barely moves win rate. Locating the sweet spot is the ablation's payoff and
+demonstrates you understand the KL leash, not just the API.
+
+## How to run and test it
+
+Sketch the entry points (fill argument parsing yourself):
+
+```bash
+# 1. build/adapt the preference set
+python -m data.build_pairs --axis refusal --out data/prefs.jsonl
+
+# 2. train
+python -m src.train_dpo --config configs/dpo.yaml
+
+# 3. generate held-out responses (base and dpo)
+python -m src.generate --model base --prompts data/eval_prompts.jsonl --out outputs/base.jsonl
+python -m src.generate --model dpo  --prompts data/eval_prompts.jsonl --out outputs/dpo.jsonl
+
+# 4. score the artifact
+python -m eval.winrate --base outputs/base.jsonl --dpo outputs/dpo.jsonl --report outputs/report.md
+```
+
+**Tests to write** (`tests/test_pipeline.py`) — fast, no GPU required for most:
+
+- **Format**: every `prefs.jsonl` row has non-empty `prompt`/`chosen`/`rejected`
+  and `chosen != rejected`.
+- **Leakage**: `eval_prompts.jsonl` prompts are disjoint from training prompts.
+- **Template**: `to_dpo_features` output columns are exactly `prompt`,
+  `chosen`, `rejected` and round-trip through the tokenizer's chat template.
+- **Judge symmetry**: on a hand-made pair, swapping A/B flips the raw judgment
+  (so your tie logic is actually exercised).
+- **Reward-margin sanity** (tiny, GPU-optional): a 5–10 step overfit run on a
+  handful of pairs should push the mean reward margin upward.
+
+## Security & hygiene
+
+- **Secrets**: the LLM-as-judge API key lives in `.env` (ignored by git); commit
+  only `.env.example`. Never hardcode keys; load via environment.
+- **No committed weights or data dumps**: `outputs/`, adapters, and any
+  license-restricted preference data stay out of version control.
+- **Untrusted model output**: generations are treated as untrusted text — when
+  they flow into the judge prompt, keep them clearly delimited so a generated
+  string can't hijack the judge's instructions (a light prompt-injection concern
+  even in eval).
+- **Reproducibility**: pin seeds and versions; record the exact `beta`, LR, and
+  decoding settings in the report so the win rate is reproducible, not a lucky run.
+
+## Hardware, cost & subscriptions
+
+- **GPU**: a single consumer GPU (8 GB VRAM+) or a free Colab T4 / RunPod spot
+  instance — the same budget as Week 23. Use 4-bit (QLoRA-style) loading and the
+  adapter-toggling reference trick to fit both policy and reference in memory;
+  DPO on a ≤1–2B model with a small preference set trains in well under an hour on
+  this class of hardware.
+- **Cost**: **$0** if you use local/free hardware and a rubric-based judge. A few
+  dollars of spot GPU rental if you rent, and a small hosted-LLM-API budget
+  (single-digit dollars) *only* if you use an LLM-as-judge for the win rate
+  instead of a deterministic rubric. Keep prompts short and $n$ modest to stay
+  within the course's under-$50 total.
+- **Subscriptions**: one hosted LLM API key (any of OpenAI / Anthropic / Azure AI
+  Foundry / Bedrock / a free-tier provider like Groq or Together) is optional and
+  used only for the judge. No Docker or cloud infra is required this week.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** TRL DPO trainer setup, preference dataset formatting, and pairwise A/B evaluation harness.
+- **Inspect or write yourself:** The DPO objective's log-ratio margin $\beta\big(\log\frac{\pi_\theta(y_w)}{\pi_{\text{ref}}(y_w)} - \log\frac{\pi_\theta(y_l)}{\pi_{\text{ref}}(y_l)}\big)$ and the A/B order-swapped judge evaluation.
+- **Break on purpose:** Set $\beta$ too small (e.g. `0.01`) or train too many epochs on a tiny preference set — watch the chosen-vs-rejected margin climb while actual generation quality degrades (over-optimization).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face TRL Docs, [*DPO Trainer & Preference Alignment Guide*](https://huggingface.co/docs/trl/dpo_trainer).
+- Nathan Lambert, *RLHF Book* (Chapter on Direct Alignment Algorithms — free at [rlhfbook.com](https://rlhfbook.com/)).
+
+**Canonical paper / spec (optional 10-min check):**
+- Rafailov et al. (2023), [*Direct Preference Optimization (DPO)*](https://arxiv.org/abs/2305.18290) — Equation 7 & Section 4 (1-page derivation from RLHF).

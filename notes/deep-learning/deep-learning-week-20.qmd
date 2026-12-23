@@ -1,0 +1,465 @@
+---
+id: deep-learning-week-20
+title: DL20. Synthetic Data Generation and Curation
+status: active
+source_path: deep-learning/week20.md
+---
+# DL20. Synthetic Data Generation and Curation
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 6 — Verifiable Rewards and Synthetic Data
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Post-training quality is bounded by data quality far more than by the optimizer,
+and most of the gain separating a mediocre fine-tune from a good one comes from
+generating the right data and then throwing most of it away — not from tuning
+learning rates. This week builds the data side of post-training end to end: a
+teacher model generates candidate instruction/response (or preference) pairs, and
+a curation pipeline deduplicates them, quality-filters with a scorer or rubric,
+balances for difficulty and diversity, and — critically — decontaminates the set
+against the evaluation benchmark so the measured gains are real. You retrain the
+Week 13 SFT (or Week 16 DPO) recipe on raw synthetic data versus the same volume
+after curation, isolating curation's contribution to downstream eval, and a
+separate experiment shows how much apparent accuracy evaporates once the training
+set is decontaminated against the eval. Data curation emerges as the
+highest-leverage and most underrated lever in post-training: each filtering
+stage's individual contribution is measured rather than assumed, with a concrete
+demonstration of why an undecontaminated pipeline reports numbers it hasn't
+earned.
+
+## Prerequisites
+
+- **Week 12 (A Pretraining Eval Harness)** — conceptually. Every curation stage is
+  judged by whether it moves a downstream metric, so you need a fixed, automatable
+  eval (held-out perplexity plus a few-shot task) as the yardstick. The
+  decontamination experiment is defined *relative to this eval set*.
+- **Week 13 (Supervised Fine-Tuning)** — conceptually. The curated data feeds this
+  exact recipe (prompt-token loss masking included). You'll rerun it unchanged on
+  different data, so the SFT loop is a fixed function here, not something you
+  re-derive.
+- **Week 16 (DPO)** — conceptually, if you generate *preference* pairs rather than
+  SFT pairs. The curation stages are identical; only the record shape and the
+  training recipe differ.
+- **Week 9 (A Real Data Pipeline)** — conceptually. The near-duplicate detection
+  you built there (min-hash / n-gram overlap) is reused here at the *example*
+  level to dedup generated pairs and, more importantly, to detect train↔eval
+  contamination.
+- General comfort with sampling from a small language model (temperature, top-p),
+  n-gram hashing, and reading a KL/accuracy curve — all from earlier arcs.
+
+## What you're building
+
+A standalone, mostly-CPU pipeline that turns a small teacher model into a curated
+post-training dataset, plus the harness that proves curation and decontamination
+matter. Four logical stages, each independently measurable:
+
+1. **Generate** — sample candidate `(instruction, response)` or
+   `(prompt, chosen, rejected)` records from a teacher (your own Arc 3/4 model, or
+   an optional hosted API).
+2. **Curate** — a composable chain of filters: exact/near-dedup → quality score →
+   difficulty + diversity balancing.
+3. **Decontaminate** — remove any training example that overlaps the eval set
+   above an n-gram threshold. This stage is separate on purpose; it's the one
+   people skip.
+4. **Evaluate** — retrain the fixed SFT/DPO recipe on each dataset variant and
+   score it with the Week 12 harness, producing the ablation table.
+
+The teacher, the SFT/DPO trainer, and the eval harness are treated as **fixed
+dependencies** you wire in (stubbed below). The *new* code this week is the
+generation and curation machinery and the ablation driver.
+
+### File structure
+
+```
+synth-curation/
+├── README.md
+├── pyproject.toml
+├── .env.example              # TEACHER_API_KEY=... (only if using a hosted teacher)
+├── configs/
+│   ├── generate.yaml         # teacher, sampling params, N candidates, task mix
+│   └── curate.yaml           # filter thresholds, target difficulty/diversity mix
+├── data/
+│   ├── seeds.jsonl           # seed instructions / topics to prompt the teacher
+│   ├── raw/                  # generated, uncurated candidates
+│   ├── curated/              # after dedup + quality + balance
+│   ├── decontaminated/       # curated minus eval overlaps
+│   └── eval/                 # held-out eval set (from Week 12) — read-only
+├── src/
+│   ├── schema.py             # record dataclasses + JSONL (de)serialization
+│   ├── teacher.py            # Teacher protocol: local model OR hosted API
+│   ├── generate.py           # seed -> candidate records
+│   ├── filters/
+│   │   ├── base.py           # Filter protocol + FilterStats
+│   │   ├── dedup.py          # exact hash + near-dup (min-hash / n-gram Jaccard)
+│   │   ├── quality.py        # rubric/heuristic/model scorer -> keep/drop
+│   │   └── balance.py        # difficulty binning + diversity subsampling
+│   ├── decontaminate.py      # n-gram overlap vs eval set -> contamination report
+│   ├── pipeline.py           # compose filters; emit per-stage funnel stats
+│   └── recipes.py            # thin adapters to the fixed SFT/DPO trainer + eval
+├── scripts/
+│   ├── run_generate.py
+│   ├── run_curate.py
+│   └── run_ablation.py       # raw vs curated vs decontaminated -> results table
+└── tests/
+    ├── test_dedup.py
+    ├── test_decontaminate.py # known injected overlaps must be caught
+    └── test_pipeline.py
+```
+
+## Concepts and theory
+
+### Why data dominates
+
+Hold the optimizer, architecture, and compute budget fixed and vary only the
+training set: the downstream metric still moves more than any hyperparameter
+sweep would move it. The mechanism is simple — SFT and preference optimization
+teach *behavior and format* over a distribution you hand them, so the ceiling is
+whatever that distribution supports. Generation is cheap; the value is in the
+*selection function* applied afterward. A useful mental model: you are estimating
+a keep-probability $q(x)\in[0,1]$ for each candidate $x$ and training on a
+reweighted distribution
+
+$$
+p_{\text{train}}(x) \;\propto\; q(x)\, p_{\text{gen}}(x),
+$$
+
+where $p_{\text{gen}}$ is what the teacher emitted. Curation is the design of
+$q$. Throwing most data away is not waste; it is the point — you are sharpening
+$p_{\text{train}}$ toward high-quality, diverse, uncontaminated mass.
+
+### Near-duplicate detection
+
+Exact dedup (hash the normalized string) is trivial but misses paraphrases and
+templated near-copies, which a sampling teacher produces in bulk. Represent each
+record as a set of token n-grams $S(x)$ and score similarity by Jaccard:
+
+$$
+J(x, y) \;=\; \frac{|S(x) \cap S(y)|}{|S(x) \cup S(y)|}.
+$$
+
+Computing $J$ over all pairs is $O(n^2)$. Approximate it with **MinHash + LSH**:
+$k$ independent hash permutations give a signature whose expected agreement equals
+$J$, and banding those signatures buckets likely-similar records so you only
+compare within buckets — near-linear in practice. Drop any candidate with
+$J \ge \tau_{\text{dup}}$ against an already-kept record.
+
+### Quality scoring
+
+A quality filter maps a record to a scalar and thresholds it. Three tiers, cheap
+to expensive:
+
+- **Heuristic** — length bounds, response non-empty, no degenerate repetition,
+  format/schema validity (e.g. answer parses). Catches the obvious garbage for
+  free.
+- **Rubric** — a small checklist scored 0/1 per criterion (relevant to the
+  instruction, self-consistent, complete), summed. Cheap and transparent.
+- **Model scorer** — a reward model (your Week 14 model) or an LLM-as-judge
+  emitting a scalar. Strongest signal, highest cost; run it *last*, only on what
+  survived the cheap filters.
+
+Keep record $x$ iff $\text{score}(x) \ge \tau_{\text{qual}}$. Sweeping
+$\tau_{\text{qual}}$ later traces a quality/quantity trade-off curve.
+
+### Difficulty and diversity balancing
+
+Even high-quality data can be lopsided — all easy, all one topic. Bin candidates
+by a difficulty proxy (response length, reasoning-step count, teacher perplexity
+on its own answer) and by a diversity key (task type, topic cluster from cheap
+embeddings or n-gram signatures). Then subsample toward a **target mix** rather
+than taking the natural distribution. Concretely, cap per-bin counts so no bin
+dominates; the goal is coverage, since a model can only learn behaviors present
+in the data.
+
+### Decontamination — the load-bearing stage
+
+If a training example is a near-copy of an eval example, the eval no longer
+measures generalization — it measures memorization, and the reported number is
+inflated. Define contamination by n-gram overlap between a train record and *any*
+eval record:
+
+$$
+\text{contaminated}(x) \;=\; \mathbb{1}\!\left[\;\max_{e \in \text{Eval}} O_n(x, e) \;\ge\; \tau_{\text{contam}}\right],
+$$
+
+where $O_n$ is n-gram containment (fraction of $x$'s $n$-grams present in $e$,
+which unlike Jaccard is robust to length mismatch). Remove every contaminated
+$x$ *before* training. This is separate from dedup: dedup compares candidates to
+each other; decontamination compares candidates to the held-out eval. Skipping it
+is the single most common way a synthetic-data pipeline reports numbers it hasn't
+earned — the experiment below quantifies exactly that.
+
+## Key stub interfaces
+
+Signatures and shells only — you fill the bodies. This is the contract the
+pipeline is built against.
+
+```python
+# src/schema.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class SFTRecord:
+    instruction: str
+    response: str
+    meta: dict          # provenance: seed id, teacher, sampling params, scores
+
+@dataclass(frozen=True)
+class PrefRecord:
+    prompt: str
+    chosen: str
+    rejected: str
+    meta: dict
+
+def read_jsonl(path: str) -> list: ...
+def write_jsonl(path: str, records: list) -> None: ...
+```
+
+```python
+# src/teacher.py
+from typing import Protocol
+
+class Teacher(Protocol):
+    def sample(self, prompt: str, n: int, temperature: float, top_p: float) -> list[str]:
+        """Return n candidate completions for a prompt."""
+        ...
+
+class LocalTeacher:
+    """Wraps your Arc 3/4 model. Default path — keeps the week at $0."""
+    def __init__(self, checkpoint: str, device: str = "cpu"): ...
+    def sample(self, prompt, n, temperature, top_p): ...  # TODO decode loop
+
+class ApiTeacher:
+    """Optional stronger teacher. Reads key from env — never hard-code it."""
+    def __init__(self, model: str): ...  # key via os.environ, not a literal
+    def sample(self, prompt, n, temperature, top_p): ...  # TODO API call + retry
+```
+
+```python
+# src/filters/base.py
+from typing import Protocol
+from dataclasses import dataclass
+
+@dataclass
+class FilterStats:
+    name: str
+    seen: int
+    kept: int
+    @property
+    def drop_rate(self) -> float: ...
+
+class Filter(Protocol):
+    name: str
+    def apply(self, records: list) -> tuple[list, FilterStats]:
+        """Return (surviving records, stats). Pure w.r.t. its config."""
+        ...
+```
+
+```python
+# src/filters/dedup.py
+class NearDuplicateFilter:
+    def __init__(self, n: int = 5, threshold: float = 0.8,
+                 num_perm: int = 128): ...
+    def _signature(self, text: str) -> "MinHash": ...      # TODO n-gram MinHash
+    def apply(self, records): ...  # TODO exact hash pass, then LSH near-dup pass
+```
+
+```python
+# src/decontaminate.py
+from dataclasses import dataclass
+
+@dataclass
+class ContaminationReport:
+    total: int
+    contaminated: int
+    removed_ids: list
+    @property
+    def contamination_rate(self) -> float: ...
+
+def containment(train_ngrams: set, eval_ngrams: set) -> float:
+    """Fraction of train n-grams present in an eval record. TODO."""
+    ...
+
+def decontaminate(records: list, eval_records: list, *, n: int = 8,
+                  threshold: float = 0.5) -> tuple[list, ContaminationReport]:
+    """Drop any record overlapping the eval set above `threshold`. TODO."""
+    ...
+```
+
+```python
+# src/pipeline.py
+class CurationPipeline:
+    def __init__(self, filters: list): ...   # ordered, cheap -> expensive
+    def run(self, records: list) -> tuple[list, list["FilterStats"]]:
+        """Apply filters in order; return survivors + per-stage funnel stats. TODO."""
+        ...
+```
+
+```python
+# src/recipes.py  — thin adapters to FIXED dependencies (do not reimplement here)
+def train_sft(dataset_path: str, base_ckpt: str, out_dir: str) -> str:
+    """Call the Week 13 SFT recipe unchanged; return trained checkpoint path. TODO."""
+    ...
+
+def evaluate(ckpt: str, eval_dir: str) -> dict:
+    """Call the Week 12 harness; return {'perplexity': ..., 'few_shot_acc': ...}. TODO."""
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Schema + I/O first.** Nail down `SFTRecord`/`PrefRecord` and JSONL round-trip
+   with a `meta` provenance dict. Every downstream stage depends on stable
+   records, and `meta` is where you stash scores and seed lineage for later
+   analysis. Ship `tests/test_pipeline.py` skeletons now.
+2. **Local teacher + generation.** Implement `LocalTeacher.sample` over your Arc 3/4
+   checkpoint and `generate.py`: for each seed in `data/seeds.jsonl`, sample `n`
+   candidates at a chosen temperature/top-p, tag provenance, write to `data/raw/`.
+   Confirm you get bulk output with visible redundancy — that redundancy is what
+   curation exists to remove.
+3. **Dedup filter.** Exact-hash pass, then MinHash+LSH near-dup. Verify on
+   hand-crafted paraphrase pairs (`test_dedup.py`) that near-copies are caught and
+   genuinely distinct records survive.
+4. **Quality + balance filters.** Heuristic → rubric → (optional) model scorer,
+   ordered cheap-to-expensive so the expensive scorer sees the fewest records.
+   Then difficulty binning + diversity-capped subsampling toward a target mix.
+   Each filter returns `FilterStats` so the funnel is visible.
+5. **Compose the pipeline.** `CurationPipeline.run` chains filters and emits a
+   per-stage funnel (seen/kept/drop-rate). Output → `data/curated/`.
+6. **Decontamination.** Implement n-gram containment and `decontaminate` against
+   `data/eval/`. This is a *separate* script/stage producing a
+   `ContaminationReport`. Output → `data/decontaminated/`.
+7. **Ablation driver.** `run_ablation.py` retrains the fixed SFT/DPO recipe on
+   `raw`, `curated`, and `decontaminated` at **matched example count**, evaluates
+   each with the Week 12 harness, and emits the results table.
+
+Keep generation and curation on CPU; only the retraining runs in milestone 7 want
+the GPU.
+
+## Checkable artifact — Curation & decontamination ablation
+
+The claim to demonstrate: curation lifts downstream quality at matched data
+volume, and skipping decontamination inflates the reported number. Two linked
+experiments.
+
+**Experiment A — curation contribution (matched volume).**
+Fix a training budget of $N$ examples. Build three sets *of the same size $N$*:
+
+| Variant | How it's built |
+| --- | --- |
+| `raw@N` | $N$ candidates sampled straight from `data/raw/` |
+| `curated@N` | run the full curation pipeline, then subsample to $N$ |
+| per-stage | ablate one filter at a time (dedup-only, +quality, +balance) |
+
+Matched $N$ is essential — otherwise you're measuring data quantity, not quality.
+Retrain the fixed SFT/DPO recipe on each, evaluate with Week 12, and read off the
+funnel + metric table.
+
+**Experiment B — decontamination effect.**
+Take `curated@N` (still eval-contaminated) and `decontaminated@N` (curated with
+overlaps removed, then topped back up to $N$ from clean survivors). Train and
+evaluate both on the *same* eval set.
+
+**Expected shape of the results.**
+
+- A **funnel table** — each stage's `seen → kept` and cumulative drop rate; most
+  candidates are gone by the end (that's healthy).
+- A **metric table**, monotone-ish improvement as filters stack:
+
+  | Dataset | Few-shot acc | Perplexity |
+  | --- | --- | --- |
+  | `raw@N` | baseline | baseline |
+  | dedup-only | ≥ raw | ≤ raw |
+  | + quality | > dedup | < dedup |
+  | `curated@N` (+ balance) | best of the four | lowest |
+
+- A **contamination report** — measured contamination rate of the curated set,
+  and the reported-accuracy gap between `curated@N` and `decontaminated@N`. The
+  expected finding: `curated@N` reports *higher* eval accuracy, and a visible
+  chunk of that evaporates under decontamination. The size of that gap is the
+  headline result — it's the accuracy the pipeline "hadn't earned."
+
+Report each per-stage delta with a fixed seed and, ideally, 2–3 seeds so the
+deltas aren't noise. The point is the *direction and rough magnitude*, not chasing
+a specific number at toy scale.
+
+## How to run and test
+
+```bash
+# 0. Setup (local teacher = $0 path)
+cp .env.example .env            # only needed if you opt into a hosted teacher
+uv sync                          # or: pip install -e .
+
+# 1. Generate candidates from the local teacher
+python scripts/run_generate.py --config configs/generate.yaml
+
+# 2. Curate (dedup -> quality -> balance) with a per-stage funnel report
+python scripts/run_curate.py --config configs/curate.yaml
+
+# 3. Decontaminate against the held-out eval set
+python -m src.decontaminate --in data/curated --eval data/eval --out data/decontaminated
+
+# 4. Run the ablation (retrain fixed recipe on each variant, evaluate)
+python scripts/run_ablation.py --N 2000 --seeds 0 1 2
+```
+
+Tests focus on the two stages where a silent bug corrupts every downstream
+number:
+
+- `tests/test_dedup.py` — injected paraphrase/near-copy pairs are dropped; a
+  distinct control pair survives; exact duplicates collapse to one.
+- `tests/test_decontaminate.py` — inject known train↔eval overlaps and assert the
+  `ContaminationReport` catches exactly those; assert clean records are untouched.
+- `tests/test_pipeline.py` — funnel arithmetic is consistent (each stage's `kept`
+  equals the next stage's `seen`); order-independence where filters are meant to
+  commute.
+
+```bash
+pytest -q
+```
+
+## Security & reproducibility notes
+
+- **You are executing model output.** If a quality filter *runs* generated code
+  (e.g. to check that a solution passes tests), execute it in a sandbox —
+  subprocess with a timeout, no network, restricted filesystem, resource caps.
+  Never `exec`/`eval` teacher output in-process. For instruction/response text
+  with no execution, treat it as untrusted input and validate before parsing.
+- **Never commit secrets.** A hosted teacher key lives in `.env` (git-ignored);
+  ship only `.env.example`. Load via `os.environ`, never a string literal.
+- **Provenance is reproducibility.** Record teacher id, sampling params, seed, and
+  every filter's decision in each record's `meta`, so any curated set can be
+  traced back to how it was made and regenerated deterministically.
+- **Decontaminate before you report.** Treat an eval number from an
+  undecontaminated set as unpublishable to yourself — that's the entire lesson of
+  Experiment B.
+
+## Hardware, cost & subscriptions
+
+- **CPU is enough for the data side.** Generation with a local teacher, dedup,
+  quality/rubric filtering, balancing, and decontamination all run on CPU. This
+  is the $0 default path and matches the course's local-first constraint.
+- **A single consumer GPU only for retraining.** The ablation's SFT/DPO reruns
+  (Experiment A/B) want a free Colab T4 or a RunPod spot instance
+  (~\$0.20–\$0.40/hr); they reuse the Week 13/16 recipe unchanged, so no new
+  large-scale training is introduced.
+- **Hosted LLM API is optional.** A stronger hosted teacher can improve raw
+  candidate quality, but a local model works and keeps the week at $0. If you use
+  one, budget only a few dollars and keep the key in `.env`.
+- **Target: $0–a few dollars**, consistent with the course's under-$50 total and
+  no-required-API stance.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Teacher generation pipeline, MinHash/embedding dedup scripts, and raw-vs-curated SFT comparison.
+- **Inspect or write yourself:** Multi-stage curation filter (deduplication, rubric/verifier quality filter, difficulty balancing) and **n-gram / semantic benchmark decontamination** against the held-out eval set.
+- **Break on purpose:** Intentionally inject 5% contaminated eval paraphrases into the training set and measure how much *fake* benchmark accuracy evaporates the moment decontamination removes them!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face FineWeb & Cosmopedia / OpenThoughts Blogs — real production recipes for synthetic data generation, filtering, and decontamination.
+
+**Canonical paper / spec (optional 10-min check):**
+- Gunasekar et al. (2023), [*Textbooks Are All You Need (Phi-1)*](https://arxiv.org/abs/2306.11644) — Section 2 (why curated synthetic data beats 10× more raw data).

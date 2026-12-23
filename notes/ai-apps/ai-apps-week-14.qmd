@@ -1,0 +1,407 @@
+---
+id: ai-apps-week-14
+title: AI14. Sequential Testing and the Peeking Trap
+status: active
+source_path: ai-apps/week14.md
+---
+# AI14. Sequential Testing and the Peeking Trap
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+The naive way most teams run prompt A/B tests is p-hacking by another name,
+and this week proves it before fixing it. You build an experimentation harness
+that compares two prompt/model configurations using a proper sequential testing
+procedure — always-valid p-values — alongside a separate simulation of peeking
+at a fixed-horizon A/B test early and stopping the moment it looks significant.
+The simulated false-positive rate under naive peeking is measured against the
+sequential procedure across many null-effect trials. The result is a quantified
+case for why most "we A/B tested the prompt and it won" claims are statistically
+unreliable as commonly practiced — and a drop-in procedure that isn't.
+
+## Prerequisites
+
+- Comfort calling a hosted LLM API and scoring its output against a labeled set
+  (any Foundations eval week is enough background).
+- Introductory statistics: what a p-value, type I error rate ($\alpha$), power,
+  and a confidence interval *are*. You don't need measure theory — this guide
+  builds the sequential machinery from the likelihood ratio up.
+- No prior week in this course is required; weeks here are independent.
+
+## Why this week exists
+
+Every other week in this course ends with an A/B comparison: constrained vs.
+prompted JSON, layout-aware vs. naive chunking, sequential vs. fixed. Those
+comparisons are only worth anything if the *test itself* is sound. This week is
+the meta-week: it audits the statistical procedure you've been implicitly
+trusting every time you said "the new prompt won."
+
+The specific failure is **peeking**. A classical fixed-horizon test — "collect
+$n$ samples, then compute one p-value" — controls $\alpha$ *only if you look
+exactly once, at $n$.* Real teams don't. They watch a dashboard, and they stop
+as soon as $p < 0.05$ flashes green. That single behavioral change silently
+turns a 5% false-positive test into a 20–40% one. The fix is not "peek less"
+(nobody will); it's to use a statistic that stays valid no matter how often, or
+when, you look.
+
+## Concepts and theory
+
+### The peeking problem, precisely
+
+Let each observation be a per-example outcome for one arm — e.g. a binary
+"passed the eval" indicator, or a continuous score difference between arms on a
+paired prompt. Under the null hypothesis $H_0$ (the two configs are equally
+good), a fixed-horizon test statistic $Z_n$ at the planned horizon $n$ satisfies
+
+$$\Pr_{H_0}\!\left(|Z_n| \ge z_{1-\alpha/2}\right) = \alpha.$$
+
+That guarantee is about the *single* random variable $Z_n$. Peeking asks a
+different question — the probability that the trajectory $Z_1, Z_2, \dots, Z_n$
+*ever* crosses the boundary:
+
+$$\Pr_{H_0}\!\left(\exists\, t \le n : |Z_t| \ge z_{1-\alpha/2}\right) \;\gg\; \alpha.$$
+
+By the law of the iterated logarithm the running statistic $|Z_t|$ crosses any
+fixed boundary infinitely often as $t \to \infty$ under $H_0$ — so a continuously
+monitored fixed-horizon test rejects $H_0$ **with probability 1** eventually,
+even when nothing is happening. That is the whole trap in one line.
+
+### Sequential probability ratio test (SPRT)
+
+Wald's SPRT is the classical escape. For a simple null $H_0:\theta=\theta_0$ vs.
+alternative $H_1:\theta=\theta_1$, accumulate the log-likelihood ratio after $t$
+observations $x_{1:t}$:
+
+$$\Lambda_t \;=\; \sum_{i=1}^{t} \log \frac{p_{\theta_1}(x_i)}{p_{\theta_0}(x_i)}.$$
+
+Stop and reject $H_0$ the first time $\Lambda_t \ge \log(1/\alpha)$ (roughly).
+The reason this is safe under continuous monitoring is **Ville's inequality**:
+for any nonnegative supermartingale $M_t$ with $M_0 = 1$,
+
+$$\Pr\!\left(\sup_{t\ge 1} M_t \ge 1/\alpha\right) \le \alpha.$$
+
+The likelihood ratio $\exp(\Lambda_t)$ is exactly such a process under $H_0$, so
+the *supremum over all $t$* — i.e. peeking at every step — is controlled at
+$\alpha$. That's the mathematical object we want; peeking is free.
+
+### The problem SPRT leaves open, and the mixture fix
+
+Plain SPRT needs a single point alternative $\theta_1$. You rarely know the true
+effect size in advance. The **mixture SPRT (mSPRT)** removes that requirement by
+integrating the likelihood ratio over a prior $\pi(\theta)$ on the effect:
+
+$$M_t \;=\; \int \prod_{i=1}^{t} \frac{p_{\theta}(x_i)}{p_{\theta_0}(x_i)}\; \pi(\theta)\, d\theta.$$
+
+$M_t$ is still a nonnegative martingale under $H_0$ (mixtures of martingales are
+martingales), so Ville still applies. This yields the two artifacts you'll ship:
+
+- an **always-valid p-value** $\;\; \tilde p_t = \min\!\left(1,\, \inf_{s \le t} 1/M_s\right)$, which is monotone non-increasing and can be thresholded at any time; and
+- a **confidence sequence** $\text{CS}_t$ — a sequence of intervals with the
+  *uniform* coverage guarantee $\Pr\!\left(\forall t:\ \theta^\star \in \text{CS}_t\right) \ge 1-\alpha$, not the pointwise coverage a normal CI gives.
+
+For a Gaussian mixture on a mean-difference with prior variance $\tau^2$ and
+per-observation variance $\sigma^2$, the mSPRT statistic has a closed form worth
+implementing directly rather than integrating numerically:
+
+$$M_t \;=\; \sqrt{\frac{\sigma^2}{\sigma^2 + t\,\tau^2}}\;\exp\!\left(\frac{t^2 \tau^2\, \bar X_t^{\,2}}{2\sigma^2(\sigma^2 + t\,\tau^2)}\right),$$
+
+where $\bar X_t$ is the running mean of the paired differences. Choosing $\tau$
+is the one real modeling decision: it should match the smallest effect you'd
+care to detect.
+
+### The modern framing: e-values and testing by betting
+
+The same guarantee has an intuitive restatement. An **e-value** $E_t$ is the
+payoff of a fair bet against $H_0$ — you start with \$1, and Ville's inequality
+says the chance of ever multiplying your money by $1/\alpha$ under $H_0$ is
+$\le \alpha$. $M_t$ above *is* an e-process; $1/M_t$ is the always-valid p-value.
+Implementing at least one **betting-style confidence sequence** (e.g. a Hoeffding-
+or empirical-Bernstein-style one for bounded outcomes) alongside the Gaussian
+mSPRT is a good stretch goal, because it needs no variance assumption and is what
+production experimentation platforms increasingly use.
+
+> **Mental model.** A fixed-horizon p-value is a photograph; an always-valid
+> p-value is a video you can pause on any frame and still trust. You pay for that
+> with a modest increase in samples-to-decision — that's the trade this week
+> quantifies, not just asserts.
+
+## What you're building
+
+Two cooperating pieces:
+
+1. A **statistics core** — the sequential procedures (mSPRT, always-valid
+   p-value, confidence sequence) and a naive fixed-horizon-with-peeking baseline,
+   all operating on an abstract stream of outcomes. This is where the math lives
+   and where the checkable artifact is proven; it must run with zero API calls so
+   the simulation is fast and free.
+2. An **experimentation harness** — wraps the core so it can compare two real
+   prompt/model configurations on a task, streaming paired outcomes from a hosted
+   LLM and reporting a decision *plus the always-valid p-value trajectory*.
+
+The separation is deliberate: the core is validated by simulation under a *known*
+null, and the harness reuses that exact core so the LLM comparison inherits the
+guarantee.
+
+### File structure
+
+```
+sequential-testing/
+├── README.md
+├── pyproject.toml
+├── .env.example                  # LLM_API_KEY=...  (never commit .env)
+├── src/
+│   └── seqtest/
+│       ├── __init__.py
+│       ├── outcomes.py           # Outcome/Observation types + streams
+│       ├── procedures/
+│       │   ├── __init__.py
+│       │   ├── base.py           # SequentialTest protocol
+│       │   ├── fixed_horizon.py  # naive peeking baseline
+│       │   ├── msprt.py          # mixture SPRT + always-valid p-value
+│       │   └── confseq.py        # confidence sequences (Gaussian + betting)
+│       ├── simulate.py           # Monte-Carlo null/alt experiment runner
+│       └── harness/
+│           ├── __init__.py
+│           ├── configs.py        # PromptConfig, ModelConfig
+│           ├── runner.py         # streams paired LLM outcomes -> procedure
+│           └── scorer.py         # per-example eval -> Outcome
+├── scripts/
+│   ├── run_simulation.py         # produces the checkable artifact
+│   └── run_ab.py                 # runs a real prompt A/B via the harness
+└── tests/
+    ├── test_msprt_is_martingale.py
+    ├── test_false_positive_rate.py
+    └── test_confseq_coverage.py
+```
+
+### Key stub interfaces
+
+Signatures and shells only — the point is that you implement the bodies.
+
+```python
+# outcomes.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Observation:
+    """One paired comparison: arm A vs arm B on the same example.
+
+    For binary evals, value_a/value_b in {0, 1}; for scored evals, floats.
+    Store the *paired difference* handling in the procedure, not here.
+    """
+    value_a: float
+    value_b: float
+
+    @property
+    def diff(self) -> float:
+        ...  # TODO: B - A, or a variance-reduced paired difference
+```
+
+```python
+# procedures/base.py
+from typing import Protocol, Optional
+
+class Decision(Protocol):
+    rejected: bool          # rejected H0 (found a difference)?
+    stopped_at: Optional[int]
+    p_value: float          # always-valid p-value at stop (or final)
+
+class SequentialTest(Protocol):
+    """A test that can be updated one observation at a time and queried
+    for a decision at ANY step without invalidating its error guarantee.
+    """
+    def update(self, obs: Observation) -> None: ...
+    def anytime_p_value(self) -> float: ...      # monotone non-increasing
+    def confidence_sequence(self) -> tuple[float, float]: ...
+    def should_stop(self, alpha: float) -> bool: ...
+```
+
+```python
+# procedures/msprt.py
+import math
+
+class MixtureSPRT:
+    """Gaussian mixture SPRT on the mean paired difference.
+
+    Maintains the running mean/count and evaluates the closed-form
+    mixture statistic M_t; the always-valid p-value is the running
+    minimum of 1 / M_t.
+    """
+    def __init__(self, sigma2: float, tau2: float):
+        self._sigma2 = sigma2        # per-obs variance (estimate or known)
+        self._tau2 = tau2            # prior variance ~ smallest effect of interest
+        self._n = 0
+        self._mean = 0.0
+        self._min_inv_m = 1.0        # running inf of 1 / M_s
+
+    def update(self, obs) -> None:
+        ...  # TODO: Welford-style running mean of obs.diff
+
+    def _log_mixture_statistic(self) -> float:
+        # TODO: implement the closed form for log M_t:
+        #   0.5*log(sigma2 / (sigma2 + n*tau2))
+        #     + (n^2 * tau2 * mean^2) / (2*sigma2*(sigma2 + n*tau2))
+        ...
+
+    def anytime_p_value(self) -> float:
+        ...  # TODO: update and return running min of exp(-log M_t), capped at 1
+
+    def should_stop(self, alpha: float) -> bool:
+        ...  # TODO: anytime_p_value() <= alpha
+```
+
+```python
+# procedures/fixed_horizon.py
+class FixedHorizonWithPeeking:
+    """The BASELINE THAT IS WRONG on purpose.
+
+    Runs a classical two-sample/paired z-test but is queried at every step,
+    rejecting the first time the (uncorrected) fixed-horizon p-value < alpha.
+    Its inflated false-positive rate is the thing the simulation exposes.
+    """
+    def update(self, obs) -> None: ...
+    def naive_p_value(self) -> float:
+        ...  # TODO: standard z-test p-value from running mean/var — NOT corrected
+    def should_stop(self, alpha: float) -> bool: ...
+```
+
+```python
+# simulate.py
+from dataclasses import dataclass
+
+@dataclass
+class SimResult:
+    procedure: str
+    true_effect: float          # 0.0 for the null study
+    n_trials: int
+    rejections: int
+    stop_times: list[int]
+
+    @property
+    def error_or_power(self) -> float:
+        ...  # false-positive rate when true_effect == 0, else power
+
+def run_null_study(make_procedure, *, n_trials: int, horizon: int,
+                   alpha: float, peek: bool, seed: int) -> SimResult:
+    """Draw many trials with NO true effect; count how often each procedure
+    rejects when peeked at every step vs. only at the horizon."""
+    ...  # TODO: loop trials, stream simulated null observations, tally rejections
+```
+
+## Build path
+
+1. **Outcomes + a synthetic stream.** Implement `Observation.diff` and a
+   generator that emits i.i.d. observations from a chosen effect $\delta$ (start
+   with Gaussian differences; add a Bernoulli/pass-fail stream after). Everything
+   downstream is validated against this known ground truth before an LLM is
+   involved.
+2. **The wrong baseline first.** Implement `FixedHorizonWithPeeking`. Prove to
+   yourself it's wrong: stream pure null data ($\delta = 0$), peek every step,
+   and watch it reject far more than 5% of the time. Feeling the bug is the point.
+3. **mSPRT.** Implement the closed-form $\log M_t$ and the running-minimum
+   always-valid p-value. Verify the martingale property empirically (test below)
+   before trusting the p-value.
+4. **Confidence sequence.** Add the Gaussian CS; optionally the betting-style CS
+   for bounded outcomes. Confirm uniform coverage by simulation.
+5. **The simulation script.** Wire `run_null_study` for both procedures across
+   many trials; then a matching **alternative** study ($\delta \ne 0$) to measure
+   power and expected sample size. This produces the artifact.
+6. **The harness, last.** Only now connect a real LLM. `scorer.py` turns each
+   example into an `Observation` (arm A = config 1, arm B = config 2 on the same
+   input, paired). `runner.py` streams these into the *same* mSPRT core and
+   reports the decision plus the p-value trajectory. Keep the LLM sample small —
+   the statistical validity was already earned in simulation.
+
+## The checkable artifact — Peeking simulation
+
+This is the deliverable that proves the abstract's claim. Run
+`scripts/run_simulation.py`.
+
+**Methodology.**
+
+- **Null study.** Generate $T$ trials (e.g. $T = 10\,000$) of up to $n$ paired
+  observations each, all drawn under $H_0$ ($\delta = 0$). For each trial, run
+  two procedures: (a) fixed-horizon z-test *peeked at every step*, stopping on
+  first $p < \alpha$; (b) mSPRT with its always-valid p-value, same peeking
+  schedule. Record whether each rejected.
+- **Alternative study.** Repeat with a real effect $\delta > 0$ (say, a 3–5pp
+  lift in pass rate) to measure **power** and the **distribution of stop times**
+  for the sequential procedure — the cost side of the trade.
+- Sweep $\alpha \in \{0.01, 0.05, 0.10\}$ and at least two horizons $n$.
+
+**Expected shape of the result.** A small table plus two plots:
+
+| Procedure | $\alpha$ target | Null reject rate (FPR) | Power @ $\delta$ | Median stop time |
+| --- | --- | --- | --- | --- |
+| Fixed-horizon, peeked | 0.05 | ~0.20–0.40 (inflated) | high | early |
+| mSPRT (always-valid) | 0.05 | ≤ 0.05 (controlled) | high, slightly lower | somewhat later |
+
+- **Plot 1:** empirical FPR vs. number of peeks — the fixed-horizon line climbs
+  well past $\alpha$ and keeps climbing; the mSPRT line stays flat at or below
+  $\alpha$. This single figure *is* the week's thesis.
+- **Plot 2:** the price of validity — power and expected sample size for mSPRT
+  vs. a correctly-run once-only fixed-horizon test, so the reader sees the
+  sequential procedure trades a modest sample increase for the freedom to peek.
+
+The week is only done when your own numbers show the peeked baseline's FPR
+materially exceeding $\alpha$ while the sequential FPR does not. If you can't see
+it in your output, the week isn't finished.
+
+## How to run and test
+
+```bash
+uv sync                                   # or: pip install -e .
+cp .env.example .env                      # add LLM_API_KEY; .env stays gitignored
+
+python scripts/run_simulation.py --trials 10000 --horizon 2000 --alpha 0.05
+python scripts/run_ab.py --config-a prompts/a.txt --config-b prompts/b.txt --n 300
+
+pytest
+```
+
+Tests that must pass (they check the guarantee, not just "it runs"):
+
+- `test_false_positive_rate.py` — over many simulated null trials with peeking,
+  the mSPRT rejection rate is $\le \alpha$ (within Monte-Carlo tolerance), and
+  the peeked fixed-horizon rate is provably higher.
+- `test_msprt_is_martingale.py` — under $H_0$, the sample mean of $M_t$ stays
+  $\approx 1$ across steps, confirming the martingale property that Ville's
+  inequality relies on.
+- `test_confseq_coverage.py` — the confidence sequence's *uniform* coverage over
+  a trajectory is $\ge 1-\alpha$.
+
+**Security & hygiene.** The harness reads an API key only from the environment;
+ship `.env.example`, never a real `.env`. The LLM here produces *scores/outputs*
+you compare, not executable code, so no sandbox is needed this week — but treat
+model output as untrusted data when scoring (validate types/ranges before it
+enters a statistic).
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** The entire statistical core and simulation run on a laptop CPU;
+  no GPU is used or helpful. Ten thousand trials of a few thousand steps is
+  seconds-to-minutes of NumPy.
+- **Cost: a few dollars.** The only spend is the optional harness step, which
+  calls a hosted LLM (OpenAI/Anthropic/Azure OpenAI/Bedrock) a few hundred times
+  to compare two configs. Keep $n$ small — the validity was proven in simulation,
+  which is free. Set a spending cap on the key.
+- **Subscriptions:** one hosted-LLM API key. No Docker, no database, no paid
+  vector store. Everything except the final A/B demo runs with zero external
+  services.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Monte-Carlo null-effect simulator, LLM A/B replay wrapper, and peeking vs. sequential trajectory plots.
+- **Inspect or write yourself:** Closed-form Gaussian **mSPRT** likelihood ratio $M_t$, running always-valid p-value $\tilde{p}_t = \min(1, \inf_{s \le t} 1/M_s)$, and confidence-sequence bounds.
+- **Break on purpose:** Peek at a fixed-horizon z-test every 10 samples across 1,000 pure-null trials (`true_diff = 0`) and watch false positives explode from 5% to 25–40% — while mSPRT holds $\le 5\%$!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Evan Miller, [*How Not To Run an A/B Test*](https://www.evanmiller.org/how-not-to-run-an-ab-test.html) — famous 5-minute read on why peeking destroys p-values.
+- Aaditya Ramdas, *Testing by Betting / E-values* (talk & blog summaries).
+
+**Canonical paper / spec (optional 10-min check):**
+- Johari et al. (2022), [*Always Valid Inference: Continuous Monitoring of A/B Tests*](https://arxiv.org/abs/1512.04922) — Section 2 & Equation 6.

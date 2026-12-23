@@ -1,0 +1,69 @@
+---
+id: optional-electives-overview
+title: Optional Electives — Weeks 101–133
+status: active
+source_path: optional_electives/README.md
+---
+# Optional Electives — Weeks 101–133
+
+Optional specializations, deeper implementation labs, and deduplicated security/classic-RL
+guides that extend the 100-week core in [AI Engineering in 100 Weeks](../README.md).
+Pick any week on demand — none are required for the core sequence.
+
+## Inference, Agents & Protocol Deep Dives (Weeks 101–102)
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 101 | [Continuous Batching Scheduler](week101.md) | Iteration-level scheduling, prefill/decode interleaving & KV-memory admission math | `Deep Core` |
+| 102 | [An MCP Server From Scratch](week102.md) | JSON-RPC 2.0 framing, capability discovery & wire-level Model Context Protocol | `Agent-Lab + Audit` |
+
+## Application & Multimodal Specializations (Weeks 103–110)
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 103 | [Structural Diff Compaction](week103.md) | AST-guided caller/callee context selection beating raw diff truncation/summarization | `Agent-Lab + Audit` |
+| 104 | [Logprob-Calibrated Extraction Confidence](week104.md) | Per-field token logprob confidence beating self-reported LLM confidence calls | `Agent-Lab + Audit` |
+| 105 | [Agentic Zoom for Visual Grounding](week105.md) | Giving a VLM an active crop/zoom action to recover fine text & chart detail | `Agent-Lab + Audit` |
+| 106 | [Confidence-Gated Agent Actions](week106.md) | Threshold-swept autonomy vs. human escalation on simulated inbox actions | `Agent-Lab + Audit` |
+| 107 | [Correction-to-Preference-Data Flywheel](week107.md) | Capturing user edits as `(chosen, rejected)` preference pairs to distill cheaper models | `Agent-Lab + Audit` |
+| 108 | [Incremental ASR-to-LLM Prefill](week108.md) | Speculative streaming prefill latency wins vs. wasted-work rollback on ASR revisions | `Agent-Lab + Audit` |
+| 109 | [Face Clustering for a Photo Library](week109.md) | Identity embeddings, thresholded graph clustering & precision/recall tradeoffs | `Agent-Lab + Audit` |
+| 110 | [Incremental On-Device Media Index](week110.md) | Content-hash deduplication & durable local media index lifecycle | `Agent-Lab + Audit` |
+
+## Security, Authorization & Enterprise Specializations (Weeks 111–115)
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 111 | [A Guardrails Pipeline](week111.md) | Pluggable input/output PII, jailbreak & schema validation stages on a P/R frontier | `Agent-Lab + Audit` |
+| 112 | [Adversarial Evaluation & Security Regression Testing](week112.md) | Paired attack + hard-negative benign suites; freezing every bypass in CI | `Agent-Lab + Audit` |
+| 113 | [Agent Tool Authorization & Resource Permissions](week113.md) | Standalone SQLite RBAC/ABAC policy enforcement point with `BEGIN IMMEDIATE` | `Agent-Lab + Audit` |
+| 114 | [SLA-Driven Reliability & Rollback](week114.md) | Graceful model/cache fallback, business-metric alerting & rehearsed rollback playbooks | `Agent-Lab + Audit` |
+| 115 | [Enterprise Capstone: Design Doc + Non-Technical Pitch](week115.md) | Executive sign-off design doc, alternatives matrix & 1-page stakeholder ROI pitch | `Design / Reading` |
+
+## Classic RL & Control Specializations (Weeks 116–126)
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 116 | [Monte Carlo vs. Temporal Difference](week116.md) | Full-episode returns vs. bootstrapped TD(0) bias–variance tradeoffs | `Deep Core` |
+| 117 | [Tabular Q-Learning & SARSA](week117.md) | Off-policy vs. on-policy control learning visibly different Cliff Walking routes | `Deep Core` |
+| 118 | [DQN From Scratch](week118.md) | Experience replay + target networks stabilizing neural Q-learning | `Deep Core` |
+| 119 | [DQN Improvements](week119.md) | Double DQN overestimation fix, dueling value/advantage heads & prioritized replay | `Deep Core` |
+| 120 | [Actor-Critic (A2C)](week120.md) | Bootstrapped TD advantage estimates trading small bias for big variance drops | `Deep Core` |
+| 121 | [Generalized Advantage Estimation (GAE)](week121.md) | Standalone $\lambda$ bias–variance dial between TD(0) and Monte Carlo returns | `Deep Core` |
+| 122 | [Continuous Control With SAC](week122.md) | Maximum-entropy off-policy sample efficiency vs. on-policy PPO | `Deep Core` |
+| 123 | [Model-Based RL](week123.md) | Learned dynamics world models + MPC/random-shooting planning efficiency | `Deep Core` |
+| 124 | [Offline RL](week124.md) | Distributional shift & conservative CQL penalties on fixed pre-collected datasets | `Deep Core` |
+| 125 | [Multi-Agent Self-Play](week125.md) | Non-stationary opponents, ELO tracking & policy-pool self-play curricula | `Deep Core` |
+| 126 | [Critic-Free Policy Optimization (GRPO on Control)](week126.md) | Group-relative baselines verified on classic control environments without an LLM | `Deep Core` |
+
+## From-Scratch Re-Derivations & Stack-Specific Electives (Weeks 127–133)
+
+| # | Week Guide | Core Mental Model | Mode |
+|---:|---|---|---|
+| 127 | [Attention From Scratch (Custom Autograd)](week127.md) | Scaled dot-product attention wired directly on your custom autograd engine | `Deep Core` |
+| 128 | [Multi-Head Attention + Positional Encoding (Custom Autograd)](week128.md) | MHA projections & positional encodings differentiated through custom autograd | `Deep Core` |
+| 129 | [The Full Transformer Block (Custom Autograd)](week129.md) | End-to-end transformer block backward pass with zero PyTorch autograd magic | `Deep Core` |
+| 130 | [Tokenizer From Scratch (Language Models Variant)](week130.md) | BPE tokenizer companion build paired directly with the pretraining track | `Deep Core` |
+| 131 | [Building a User Interface with Flet](week131.md) | Declarative Python UI state management for lightweight internal AI tools | `Agent-Lab + Audit` |
+| 132 | [A Full-Stack App: UI, API & Database Migrations](week132.md) | Flet + FastAPI + SQLModel + Alembic wired into a local full-stack app | `Agent-Lab + Audit` |
+| 133 | [Local Prompt Versioning & A/B Testing](week133.md) | Git-tracked prompt registry & fixed-horizon A/B harness (paired with Week 50 mSPRT) | `Agent-Lab + Audit` |

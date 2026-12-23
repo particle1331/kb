@@ -1,0 +1,370 @@
+---
+id: optional-electives-week-122
+title: MISC22. Continuous Control With SAC
+status: active
+source_path: optional_electives/week122.md
+---
+# MISC22. Continuous Control With SAC
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 3 — Modern Policy Optimization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Entropy regularization for exploration and off-policy sample efficiency are both
+best understood by direct comparison to an on-policy baseline you have already
+built. This week you implement Soft Actor-Critic (SAC) on a continuous-control
+task and compare its sample efficiency to the Week 9 PPO agent on the identical
+environment. Environment steps needed to reach a fixed performance threshold are
+compared directly between SAC and PPO. The result quantifies both entropy-driven
+exploration and the on-policy/off-policy sample-efficiency gap from first-hand
+numbers, closing out Arc 3.
+
+This is a build-it-yourself guide. It gives you the theory, the interfaces, the
+methodology, and the checks — not the finished code. You write the agent.
+
+## Prerequisites
+
+- **Week 9 (PPO From Scratch), conceptually.** You need to remember, not re-read,
+  how PPO works: it is *on-policy*, so every gradient step uses fresh rollouts
+  collected under the current policy and those samples are thrown away after one
+  (or a few) epochs of updates. That single fact — data is disposable — is the
+  thing SAC attacks. Hold PPO in your head as the baseline; you are going to beat
+  it on sample efficiency and you should be able to say why before you write a
+  line of code. Do **not** open the Week 9 code; compare against the *idea*.
+- **Actor-critic structure (Week 8).** SAC is an actor-critic method. You should
+  be comfortable with "a policy network proposes actions, a value/Q network scores
+  them, and the two train against each other."
+- **DQN machinery (Guide 5).** SAC borrows the off-policy toolkit wholesale: a
+  replay buffer of past transitions, and *target networks* for a slowly-moving
+  bootstrap target. If "target network" and "experience replay" don't feel
+  automatic, refresh those concepts first.
+- **Twin/Double-Q intuition.** Recall overestimation bias from Q-learning and the
+  Double-Q fix; the archived DQN-improvements guide is an optional refresher.
+  SAC's twin critics apply the same idea in a different setting.
+- **Math comfort.** Expectations over stochastic policies, the log-derivative /
+  reparameterization distinction, Gaussian densities, and the change-of-variables
+  formula for a transformed random variable. These all show up below and each
+  earns its place.
+
+## The one idea
+
+PPO discards its data. SAC keeps it. Everything else this week is machinery in
+service of two goals:
+
+1. **Reuse every transition many times** (off-policy learning from a replay
+   buffer) so that the number of *environment steps* needed to learn drops sharply.
+2. **Explore on purpose, not by accident** by adding an entropy bonus to the
+   objective so the policy is rewarded for staying stochastic until it has a real
+   reason to commit.
+
+Keep both goals in view. The artifact at the end measures exactly these two
+things against PPO.
+
+## Concepts and theory
+
+### Maximum-entropy RL
+
+Standard RL maximizes expected return. Maximum-entropy RL adds a bonus for the
+policy's entropy at every visited state:
+
+$$
+J(\pi) = \sum_{t} \mathbb{E}_{(s_t, a_t) \sim \rho_\pi}
+\left[ r(s_t, a_t) + \alpha\, \mathcal{H}\big(\pi(\cdot \mid s_t)\big) \right],
+$$
+
+where $\mathcal{H}(\pi(\cdot\mid s)) = \mathbb{E}_{a\sim\pi}[-\log \pi(a\mid s)]$
+is the policy entropy and $\alpha > 0$ is the **temperature** trading off reward
+against exploration. As $\alpha \to 0$ this collapses back to ordinary RL. The
+bonus is not cosmetic: it changes the *optimal* policy into a stochastic one that
+spreads probability over near-optimal actions, which is why SAC explores well
+without any hand-tuned noise schedule.
+
+Fold the bonus into the reward and everything downstream stays clean. Define the
+**soft reward** $r(s,a) + \alpha\,\mathcal{H}$; the value functions below are just
+the usual ones under this augmented reward.
+
+### Soft value and soft Q functions
+
+The soft Q-function satisfies a soft Bellman equation. Written for a transition
+$(s, a, r, s')$ with next action $a' \sim \pi(\cdot\mid s')$:
+
+$$
+Q(s, a) = r + \gamma\, \mathbb{E}_{s'}\!\left[ V(s') \right],
+\qquad
+V(s') = \mathbb{E}_{a' \sim \pi}\!\left[ Q(s', a') - \alpha \log \pi(a' \mid s') \right].
+$$
+
+Note the $-\alpha\log\pi$ term inside the value: the bootstrap target is the
+next-state Q *minus* the entropy-adjusted log-probability. That is the only
+structural difference from a normal Q-learning target, and it is the whole
+"soft" in Soft Actor-Critic. You will not maintain a separate $V$ network —
+substitute the second equation into the first so the target is expressed purely
+in terms of $Q$ and the (sampled) next action.
+
+### Twin critics and target smoothing
+
+Two independent Q-networks $Q_{\theta_1}, Q_{\theta_2}$ are trained on the same
+targets, and the **minimum** of the two is used wherever a Q-value feeds a target
+or the policy loss:
+
+$$
+Q_{\text{target-input}}(s', a') = \min_{i \in \{1,2\}} Q_{\bar\theta_i}(s', a')
+- \alpha \log \pi(a' \mid s').
+$$
+
+Taking the min counteracts the systematic *over*estimation that a single
+bootstrapped critic accumulates (the same bias Double DQN fixed). The bar over
+$\theta_i$ marks **target networks**: slow copies updated by Polyak averaging
+$\bar\theta \leftarrow \tau\theta + (1-\tau)\bar\theta$ with $\tau$ small (e.g.
+$0.005$). This "target smoothing" keeps the bootstrap target from moving as fast
+as the network being trained, which is what stops the divergence you saw when you
+ablated the target network back in Week 5.
+
+### The reparameterized, squashed-Gaussian policy
+
+The actor outputs a state-dependent Gaussian over a pre-squash action $u$, then
+squashes it through $\tanh$ so the final action lands in $[-1, 1]$:
+
+$$
+u = \mu_\phi(s) + \sigma_\phi(s) \odot \epsilon,
+\quad \epsilon \sim \mathcal{N}(0, I),
+\qquad a = \tanh(u).
+$$
+
+Sampling $\epsilon$ *outside* the network (the **reparameterization trick**) makes
+$a$ a differentiable function of $\phi$, so you can backpropagate the policy loss
+through the sampled action rather than relying on a high-variance score-function
+estimator. This is a deliberate departure from REINFORCE/PPO-style gradients and
+is what lets SAC push gradients straight through the critic into the actor.
+
+The $\tanh$ squash distorts the density, so the log-probability needs a
+**change-of-variables correction**. For a diagonal Gaussian squashed
+element-wise:
+
+$$
+\log \pi(a \mid s) = \log \mathcal{N}(u; \mu_\phi, \sigma_\phi^2)
+- \sum_{i} \log\!\big(1 - \tanh^2(u_i) + \varepsilon\big),
+$$
+
+where the sum runs over action dimensions and $\varepsilon$ (a tiny constant like
+$10^{-6}$) guards the log near the $\tanh$ saturation. Getting this correction
+right is the single most error-prone part of the week — a missing or wrong term
+here produces a policy that trains but never explores correctly, and it fails
+*silently*. Budget debugging time for it specifically.
+
+### Temperature $\alpha$: fixed or learned
+
+You can treat $\alpha$ as a fixed hyperparameter, or learn it to hold entropy near
+a target value $\bar{\mathcal{H}}$ (a common choice is $-\dim(\mathcal{A})$). The
+learned-temperature objective is:
+
+$$
+J(\alpha) = \mathbb{E}_{a \sim \pi}\big[ -\alpha\big(\log \pi(a\mid s) +
+\bar{\mathcal{H}}\big)\big],
+$$
+
+minimized over $\alpha$ (optimize $\log\alpha$ for stability). Start with a fixed
+$\alpha$ to get a working agent, then add automatic tuning as an improvement once
+the core loop learns.
+
+### Why this is more sample-efficient than PPO
+
+PPO is on-policy: to take one gradient step it must collect a fresh batch under
+the current policy, and that batch is discarded afterward. SAC is off-policy:
+each environment transition lands in a replay buffer and is sampled for updates
+many times over its lifetime. So SAC extracts far more learning per environment
+step. The entropy bonus contributes too — better exploration means fewer wasted
+steps. The artifact isolates and measures the *combined* effect.
+
+## What you're building
+
+A single-file-per-component SAC agent plus a small harness that trains both SAC
+and your PPO baseline on the *same* continuous-control environment and records
+steps-to-threshold. A suggested tree:
+
+```
+courses/reinforcement-learning/week11/
+├── README.md                # this guide
+├── sac/
+│   ├── networks.py          # actor (squashed Gaussian) + twin critics
+│   ├── replay_buffer.py     # fixed-capacity transition store
+│   ├── agent.py             # SAC update: critic loss, actor loss, alpha, Polyak
+│   └── train.py             # env loop, logging, checkpoint
+├── baseline/
+│   └── ppo_adapter.py       # thin wrapper exposing your Week 9 PPO on this env
+├── experiments/
+│   ├── run_comparison.py    # trains both, logs return-vs-steps to disk
+│   └── plot.py              # steps-to-threshold table + learning curves
+└── results/                 # committed CSVs / plots (the artifact)
+```
+
+Environment: a standard continuous-control task with a `Box` action space —
+Pendulum-v1 is the low-cost, CPU-friendly default; HalfCheetah or Hopper if you
+want a stiffer test and have a GPU. Whatever you pick, **SAC and PPO must run on
+the identical environment** for the comparison to mean anything.
+
+### Stub interfaces
+
+Sketch signatures only — fill in the bodies yourself.
+
+```python
+# networks.py
+class SquashedGaussianActor(nn.Module):
+    """State -> tanh-squashed Gaussian action."""
+    def forward(self, state):
+        # return mean, log_std  (clamp log_std to a sane range, e.g. [-20, 2])
+        ...
+
+    def sample(self, state):
+        # reparameterized sample:
+        #   u = mean + std * eps,  a = tanh(u)
+        # return action a AND log_prob(a) WITH the tanh correction term
+        ...
+
+
+class TwinCritic(nn.Module):
+    """(state, action) -> two independent Q estimates."""
+    def forward(self, state, action):
+        # return q1, q2
+        ...
+```
+
+```python
+# replay_buffer.py
+class ReplayBuffer:
+    def __init__(self, capacity, obs_dim, act_dim):
+        ...
+    def add(self, s, a, r, s_next, done):
+        ...
+    def sample(self, batch_size):
+        # return a batch of tensors (s, a, r, s_next, done)
+        ...
+    def __len__(self):
+        ...
+```
+
+```python
+# agent.py
+class SAC:
+    def __init__(self, obs_dim, act_dim, gamma=0.99, tau=0.005,
+                 alpha=0.2, autotune_alpha=False):
+        # actor, twin critics, twin target critics, optimizers,
+        # optional log_alpha + its optimizer and target entropy
+        ...
+
+    def update(self, batch):
+        # 1. critic target: sample a' ~ pi(.|s'), compute
+        #    y = r + gamma * (1-done) * ( min(Qtarg1, Qtarg2)(s',a')
+        #                                  - alpha * log_pi(a'|s') )
+        # 2. critic loss: MSE(Q1(s,a), y) + MSE(Q2(s,a), y)
+        # 3. actor loss: mean( alpha*log_pi(a|s) - min(Q1,Q2)(s, a) )
+        #    with a ~ pi(.|s) reparameterized
+        # 4. (optional) alpha loss toward target entropy
+        # 5. Polyak-update target critics
+        ...
+```
+
+Notice the shape of the actor loss: it *maximizes* Q while being penalized for
+low entropy — that single line is the maximum-entropy objective made operational.
+
+## How to build it
+
+Build bottom-up and verify each layer before stacking the next. Debugging a full
+SAC agent end-to-end is miserable; debugging one component at a time is tractable.
+
+1. **Replay buffer.** Add and sample; assert shapes and dtypes. Trivial but a
+   silent bug here corrupts everything above it.
+2. **Actor forward + sample.** Verify actions are in $[-1,1]$. Then verify the
+   log-prob correction numerically: for a fixed state, estimate the density of
+   sampled actions with a histogram and check it matches `exp(log_prob)`. This is
+   where the tanh correction earns its debugging time — do it now, not after the
+   agent fails to learn.
+3. **Twin critics.** Confirm two independent outputs; confirm target copies start
+   equal to the online critics and drift slowly under Polyak updates.
+4. **The update, piece by piece.** Implement the critic target first and check it
+   is detached from the actor/critic graph where it should be. Then the critic
+   loss, then the actor loss, then (optionally) $\alpha$. Log each loss.
+5. **The env loop.** Warm up the buffer with random actions before learning
+   starts; then alternate environment steps and gradient updates (often one
+   update per step). Log episodic return against cumulative environment steps —
+   this is the exact signal the artifact consumes.
+6. **Sanity target.** On Pendulum, a correct SAC reaches strong returns in a small
+   number of environment steps. If it plateaus at random-policy performance,
+   suspect the log-prob correction or a target-network detachment bug first.
+
+Let an AI assistant scaffold the boilerplate (buffer indexing, optimizer wiring,
+plotting), but derive the *update math* yourself — the whole point of the week is
+that the soft Bellman target and the actor loss are in your fingers, not copied.
+
+## The checkable artifact
+
+**Claim to test:** SAC reaches a fixed performance threshold in *fewer
+environment steps* than PPO on the identical environment.
+
+**Methodology.**
+
+- Fix one environment and one return threshold before running anything. Pick the
+  threshold as a fraction (e.g. ~80–90%) of a strong achievable return on that
+  env, chosen so both algorithms can plausibly reach it.
+- Train **SAC** and your **Week 9 PPO** on that exact environment. Match what can
+  be matched (network widths, discount $\gamma$, evaluation protocol) and hold the
+  environment, threshold, and evaluation identical. Do **not** try to equalize
+  their per-step update budgets — the on-policy/off-policy difference is the thing
+  you are measuring, not a confound to remove.
+- For each algorithm, run **multiple seeds** (at least 3, ideally 5). For each
+  run, record the cumulative *environment step count* at which the evaluation
+  return first crosses the threshold. Evaluate periodically with a deterministic
+  policy (actor mean, i.e. $a = \tanh(\mu)$, no sampling).
+- Report, per algorithm: median steps-to-threshold and the spread across seeds
+  (min–max or IQR). Multiple seeds are non-negotiable — RL variance across seeds
+  is large enough that a single-seed comparison proves nothing.
+
+**Expected result shape.**
+
+- A small table: rows = {SAC, PPO}, columns = {steps-to-threshold median, seed
+  spread, whether all seeds crossed}.
+- A learning-curve plot: return (y) vs. environment steps (x), one band per
+  algorithm (median with a min–max or std shaded region across seeds), with a
+  horizontal line at the threshold.
+- The expected finding: SAC's curve crosses the threshold at a **markedly smaller
+  x-value** than PPO's — commonly a large multiplicative gap in environment steps
+  on Pendulum-scale tasks. The *direction* (SAC more sample-efficient) is the
+  claim; the exact ratio depends on env and tuning and is not the point.
+
+**Optional ablation (only if the core comparison is solid).** Re-run SAC with the
+entropy temperature driven toward zero ($\alpha \to 0$) and show sample efficiency
+and/or final exploration degrade. This isolates the entropy term's contribution
+from the off-policy replay contribution — turning the single "SAC beats PPO"
+number into two attributable effects. Skip it if time is tight; the head-to-head
+comparison is the required deliverable.
+
+## How to run and test it
+
+- **Unit-level checks** (fast, run constantly while building): buffer
+  shape/dtype asserts; actions in range; the histogram-vs-`exp(log_prob)` check on
+  the actor; target critics initialized equal to and drifting from the online
+  critics. These catch the silent bugs before they cost you a training run.
+- **Smoke test:** a very short SAC run on Pendulum should show episodic return
+  trending up within a few thousand steps. If it doesn't move, stop and debug —
+  do not launch the full comparison on a broken agent.
+- **The comparison run:** `experiments/run_comparison.py` should train both
+  agents across all seeds, stream `(env_steps, eval_return)` to CSV in
+  `results/`, and be re-runnable from those CSVs so plotting never requires
+  retraining. `experiments/plot.py` reads the CSVs and emits the table and the
+  curve.
+- **Acceptance:** the committed artifact in `results/` shows SAC crossing the
+  threshold at fewer environment steps than PPO, across seeds, with the spread
+  reported so a reader can see the claim is not a single lucky seed.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** Pendulum-v1 and similar low-dimensional tasks train comfortably on
+  **CPU**; expect training-time minutes, not hours. A GPU (a free Colab T4 is
+  plenty) speeds up wall-clock iteration and is worth it only if you scale to
+  MuJoCo tasks like HalfCheetah/Hopper — it is **optional**, never required.
+- **Cost:** **\$0.** Gymnasium (or an equivalent) continuous-control environment
+  runs locally. No hosted API calls anywhere in this week.
+- **Subscriptions:** none. No cloud account, no Docker required — bring only the
+  Week 9 PPO agent you already built for the baseline comparison.

@@ -1,0 +1,186 @@
+---
+id: foundations-week-34
+title: F34. Relational Data Modeling and SQL
+status: active
+source_path: foundations/week34.md
+---
+# F34. Relational Data Modeling and SQL
+
+- **Course:** [Foundations](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Store synthetic users, documents, and conversations in PostgreSQL. Answer questions
+such as “which documents belong to this organization?” and “what are the next 20
+messages in this conversation?” Then add data, inspect a slow query, and measure what
+an index changes for both reads and writes.
+
+Start with two organizations and a dozen hand-readable records. The larger dataset
+exists to make behavior measurable, not to replace understanding those first rows.
+
+## Prerequisites and scope
+
+You know Python collections, files, and tests; [Guide 32](week32.md) provides
+the process concepts. SQL is taught here. Use PostgreSQL 17 in Docker Compose, Python
+3.13, Psycopg 3, and pytest. Lock Python packages and record the database image digest.
+The lesson specifies code and configuration to create, not a supplied implementation.
+
+No web interface, language model, earlier lesson code, or portfolio project is needed.
+
+## Deep Mental Models & First Principles
+
+- **Relational modeling is about encoding invariants in the schema:** Primary keys, foreign keys, `NOT NULL`, `UNIQUE`, and `CHECK` constraints prevent invalid states from *ever existing* in the database — far stronger than hoping every service and AI agent remembers to validate in Python.
+- **B-Tree Indexes & the Read–Write Tradeoff:** Without an index, PostgreSQL runs a **Sequential Scan** ($O(N)$ disk pages) over the entire table. A **B-Tree index** maintains sorted keys in a balanced tree ($O(\log N)$ lookup) — turning a 400 ms scan into a 0.3 ms Index Scan. The tradeoff: every `INSERT`/`UPDATE`/`DELETE` must also update every index on that table, slowing writes and consuming storage.
+- **Composite indexes & leftmost-prefix rule:** An index on `(org_id, created_at DESC)` accelerates queries filtering by `org_id` alone *or* `(org_id, created_at)`, **not** `created_at` alone! Always read `EXPLAIN (ANALYZE, BUFFERS)` — never guess whether Postgres used your index.
+- **Offset vs. Keyset (Cursor) Pagination:** `OFFSET 100000 LIMIT 20` forces Postgres to scan and discard 100,000 rows (and skips/duplicates rows if new data arrives!). **Keyset pagination** (`WHERE (created_at, id) < ($cursor_ts, $cursor_id) LIMIT 20`) stays $O(\log N)$ at page 10,000.
+
+## From Python records to related tables
+
+A table stores records with the same columns. A **primary key** uniquely identifies a
+row. A **foreign key** requires a reference to identify an existing related row. A
+**constraint** is a rule enforced by the database, including unique values and allowed
+relationships. These rules still apply when a script writes data without your usual API.
+
+Use this schema specification; choose explicit SQL types and implement its constraints:
+
+| Table | Columns and rules |
+|---|---|
+| organizations | `id` primary key, `name` required |
+| users | `id` primary key, `email` required and unique |
+| memberships | `org_id`, `user_id`, `role`; unique organization/user pair; role is employee or HR |
+| documents | `id`, `org_id`, `owner_id`, `title`, `body`, `created_at`; owner must be a member of that organization |
+| conversations | `id`, `org_id`, `owner_id`; owner must be a member of that organization |
+| messages | `id`, `conversation_id`, `created_at`, `body`; conversation must exist |
+
+Use a composite foreign key to memberships for each organization/owner pair; a foreign
+key to users alone does not enforce membership in the document's organization. Keep
+organization deletion restricted in the core so an accidental deletion does not cascade
+through every table. This schema describes ownership, not complete read authorization;
+[Guide 35](week35.md) adds that decision.
+
+`SELECT` chooses columns and `WHERE` filters rows. A `JOIN` connects rows through related
+keys; it can multiply rows when a user has several documents. For one short handwritten
+dataset, work out a join's expected rows before running it. Compare `COUNT(*)` with
+counting distinct users to see why the two can differ.
+
+Use parameterized queries for values. SQL text and data must travel separately; string
+formatting user input into SQL changes program structure. Psycopg's value placeholders
+do not substitute identifiers such as table names; use its identifier-composition API
+if an identifier genuinely must vary. [Psycopg parameters](https://www.psycopg.org/psycopg3/docs/basic/params.html)
+
+## Query experiment
+
+Generate 100,000 documents distributed across 20 organizations, with deterministic
+IDs, timestamps, and repeated titles. Include equal timestamps deliberately. Compare:
+
+1. an organization's newest 20 documents with no additional index;
+2. the same query with an index on `(org_id, created_at, id)`;
+3. deep pagination using an offset versus a cursor containing the last timestamp and ID.
+
+An **index** stores an additional search structure. PostgreSQL can use it to avoid
+reading/sorting every matching row, but must also maintain it during writes. A **query
+plan** describes how the database intends to find results. `EXPLAIN (ANALYZE, BUFFERS)`
+runs the query and includes observed work; `ANALYZE` is not a harmless preview for a
+write statement. Use it on reads here. [PostgreSQL EXPLAIN](https://www.postgresql.org/docs/17/sql-explain.html)
+
+An offset skips a number of rows. **Keyset pagination** asks for rows beyond a known
+ordered key. Use `(created_at, id)` in both the ordering and cursor comparison, with
+directions that agree. A unique tie-breaker prevents equal timestamps from creating
+ambiguous page boundaries. Neither method by itself freezes a changing dataset.
+
+## Project shape and interfaces
+
+```text
+week34/
+├── pyproject.toml
+├── compose.yaml
+├── schema.sql
+├── data_lab/
+│   ├── __init__.py
+│   ├── seed.py
+│   ├── queries.py
+│   ├── benchmark.py
+│   └── cli.py
+├── tests/
+└── artifacts/
+```
+
+```python
+from datetime import datetime
+
+def create_document(conn, org_id: int, owner_id: int, title: str, body: str) -> int: ...
+def list_documents(conn, org_id: int, after: tuple[datetime, int] | None,
+                   limit: int = 20) -> list[dict]: ...
+def append_message(conn, conversation_id: int, body: str) -> int: ...
+def explain_query(conn, org_id: int) -> dict: ...
+```
+
+Use a transaction when creating a conversation with its first message: both changes
+commit together or neither does. A **commit** makes the transaction's changes lasting;
+a **rollback** discards its unfinished changes. Competing transactions are the main
+experiment in [Systems Guide 11](../systems-security/week11.md).
+
+## Build sequence — 17 hours
+
+1. **Small schema, 3 hours.** Create tables and insert the hand-readable rows. Try a
+   missing owner, duplicate membership, and owner from the wrong organization.
+2. **SQL queries, 3 hours.** Implement filtered lists, a join, an aggregate, and the
+   conversation transaction. Check them against hand-computed examples.
+3. **Large fixture and plans, 3 hours.** Generate 100,000 documents, refresh planner
+   statistics with `ANALYZE`, and save a plan before and after adding the index.
+4. **Pagination, 3 hours.** Page through a fixed fixture with equal timestamps; verify
+   no missing/duplicate IDs. Compare latency near the beginning and at a deep page.
+5. **Write cost and report, 3 hours.** Insert the same 10,000 additional records into
+   equivalent unindexed/indexed fixtures. Measure time and database/index sizes.
+6. **Failure tests and cleanup, 2 hours.** Interrupt the two-write transaction before
+   commit and verify neither row remains. Export results and stop the database.
+
+Run timing comparisons several times, alternating order. Record warm versus first-run
+measurements rather than describing a warmed query as disk performance. The planner may
+choose a sequential scan on a small table; explain the plan instead of forcing an index.
+
+## Commands and checks
+
+Create `compose.yaml` with a service named `postgres`, a health check, a named data
+volume, and loopback-only database access. Keep credentials in an ignored local file.
+Implement the following CLI and run it from this lesson directory:
+
+```bash
+uv sync
+docker compose up -d --wait postgres
+uv run python -m data_lab.cli init
+uv run python -m data_lab.cli seed --documents 100000 --seed 34
+uv run pytest tests -q
+uv run python -m data_lab.cli benchmark --out artifacts/query-report.json
+docker compose down
+```
+
+Tests cover constraints, parameterized values containing quotes, join cardinality,
+transaction failure, empty results, and pagination ties. The seed/reset commands must
+refuse a database name other than `week34_lab`; performance variants should use separate
+tables or freshly recreated local fixtures, not delete unknown databases.
+
+## Evidence, cost, and optional depth
+
+Write `artifacts/report.md` with the schema rationale, query plans, timing observations,
+write/storage cost, and one remaining limitation. A database index is a tradeoff, not an
+obligation for every column. CPU, Docker, and a few GB of free disk suffice; target cost $0.
+Full-text search, multi-column statistics, and pagination during concurrent writes are
+optional. Stop containers after use; removing the named volume is a separate explicit
+cleanup step after the report has been saved.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** PostgreSQL Docker Compose setup, synthetic seed generator, and read/write timing script.
+- **Inspect or write yourself:** Normalized schema constraints (`FOREIGN KEY`, `UNIQUE`, `CHECK`), composite B-Tree index design, keyset pagination SQL, and reading `EXPLAIN (ANALYZE, BUFFERS)`.
+- **Break on purpose:** Drop the composite index (watch `Index Scan` flip to `Seq Scan` with 100× more buffer reads) and query on the *second* column of a composite index alone to observe the leftmost-prefix rule failing.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Markus Winand, [*Use The Index, Luke!*](https://use-the-index-luke.com/) — the best visual guide to B-Tree indexes, composite keys, and keyset pagination.
+- Martin Kleppmann, *Designing Data-Intensive Applications* (Chapter 3).
+
+**Canonical paper / spec (optional 10-min check):**
+- PostgreSQL Documentation, [*Using EXPLAIN*](https://www.postgresql.org/docs/current/using-explain.html) — concise reference for reading query plans.

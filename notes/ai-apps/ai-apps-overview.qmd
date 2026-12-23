@@ -1,0 +1,339 @@
+---
+id: ai-apps-overview
+title: AI Engineering Applications — 16 Core Builds
+status: active
+source_path: ai-apps/README.md
+---
+# AI Engineering Applications — 16 Core Builds
+
+**Course 2 of the [AI Engineering in 100 Weeks](../README.md) series.**
+**Background: individual guides name the earlier concepts or entry knowledge they use.**
+
+## Overview
+
+Every week here centers on one specific, non-obvious engineering mechanism, applied
+inside a realistic application. The application is the vehicle; the mechanism is the
+point. Each week ships a benchmark or ablation proving the mechanism matters — not
+just that the app runs — usually by holding everything else constant and comparing
+against the naive baseline a less careful implementation would ship.
+
+Each lesson explains its mechanism independently and supplies the inputs needed for its
+experiment. Optional portfolio projects can reuse a result, but no guide requires that
+additional integration work.
+
+Scope note: the multimodal guides here cover *perception* — structured browser
+vision, agentic zoom, and durable image/text retrieval (Guides 5, 9, and 16);
+generative image synthesis and
+diffusion models are intentionally out of scope for this
+LLM-application-focused series.
+
+## Prerequisites
+
+- Follow each guide's prerequisite section. Early guides can start from entry knowledge;
+  later guides name the exact agent, retrieval, evaluation, or inference concepts they
+  reuse.
+- You should be comfortable writing Python, running tests, and reading benchmark tables.
+  Guides that need a hosted model, Docker, a database, or a small web interface state that
+  requirement directly and provide a bounded exercise.
+
+## Hardware requirements
+
+- Almost every guide runs on CPU + hosted LLM API calls; no guide requires a
+  dedicated GPU. Guide 13 (contrastive fine-tuning for code retrieval) is the
+  exception and benefits from a free Colab T4 or a RunPod spot instance.
+- Guide 16 runs a small open image/text embedding model locally on CPU; a GPU only
+  speeds up bulk embedding and is never required.
+- Guide 10 requires Docker for its code-execution sandbox, not for model compute.
+
+## Cost & subscriptions
+
+- **Target total cost: under \$50** across the course — this series makes more LLM
+  API calls than Foundations (it's applications-heavy), so budget a few dollars per
+  week for a hosted model (OpenAI/Anthropic/Azure OpenAI/Bedrock) plus a small
+  embedding-model budget for the retrieval-adjacent guides (3, 6, 13, 16, 19, 20).
+- **Docker** required for Weeks 5 (browser automation sandbox), 10 (code-execution
+  sandbox), and 20 (Postgres + pgvector for the production vector-search week).
+- Guide 9 needs a vision-capable model. Guide 16 runs a local image-embedding model,
+  so its per-guide cost is effectively \$0.
+
+## Active core guides
+
+| Guide | Topic | Prerequisites |
+|------|-------|---------------|
+| 1 | [Grammar-Constrained Decoding](week01.md) | — |
+| 3 | [Layout-Aware Chunking](week03.md) | — |
+| 5 | [Structured Perception vs. Pixels](week05.md) | — |
+| 6 | [Candidate Generation vs. Re-ranking Split](week06.md) | — |
+| 8 | [Cascaded Classification Under a Cost Budget](week08.md) | — |
+| 10 | [Traceback-Conditioned Self-Repair](week10.md) | — |
+| 13 | [Contrastive Fine-Tuning for Code Retrieval](week13.md) | — |
+| 14 | [Sequential Testing and the Peeking Trap](week14.md) | — |
+| 15 | [Claim-Level Citation Verification](week15.md) | 1 |
+| 16 | [Cross-Modal Retrieval With an Incremental Media Index](week16.md) | — |
+| 19 | [Semantic Caching](week19.md) | (1), 8 |
+| 20 | [Production Vector Search with pgvector](week20.md) | — |
+| 21 | [Indirect Prompt-Injection Defense](week21.md) | — |
+| 23 | [Realtime Voice, Audio & Streaming Multimodal Pipelines](week23.md) | Foundations 19, 32 |
+| 24 | [Structured Extraction, Document Intelligence & Knowledge Graphs vs. Vector RAG](week24.md) | 1, 3; Foundations 15–16, 34 |
+| 22 | [Capstone: Isolate Your Variables](week22.md) | 3, 14, 19, 21 |
+
+### Electives
+
+- [Guide 2 — Structural Diff Compaction](../optional_electives/week103.md)
+- [Guide 7 — Logprob-Calibrated Extraction Confidence](../optional_electives/week104.md)
+- [Guide 9 — Agentic Zoom for Visual Grounding](../optional_electives/week105.md)
+- [Guide 11 — Confidence-Gated Agent Actions](../optional_electives/week106.md) *(threshold-sweep sibling of Guide 8)*
+- [Guide 12 — Correction-to-Preference-Data Flywheel](../optional_electives/week107.md)
+
+---
+
+#### Week 1. Grammar-Constrained Decoding
+"Ask nicely for JSON" is a prompting trick with a real, measurable failure rate;
+masking invalid tokens at the moment they'd be sampled turns the same request
+into a guarantee. This week implements token-level constrained decoding by
+hand — masking logits at each step so only tokens valid under a JSON schema or
+small grammar can be sampled — applied to a support-ticket classifier. Schema-
+validity rate and latency overhead are measured for constrained decoding
+against plain prompted JSON on the identical classifier and prompt. The result
+puts a concrete price tag on the guarantee: structured output as a
+decoding-time constraint, not a prompting trick.
+
+#### Elective Guide 2. Structural Diff Compaction
+What gets cut from context matters more than how the remainder is summarized,
+and a PR review bot facing an oversized diff is the clearest place to see it.
+This week builds context selection via AST parsing — pulling only the changed
+functions plus their direct callers and callees — instead of truncating or
+summarizing the raw diff. Review quality and hallucinated-issue rate are
+measured for structural compaction against both whole-diff-in-context and naive
+truncation, on diffs too large to fit whole. Context curation driven by program
+structure comes out ahead of generic summarization for code-shaped input.
+
+#### Week 3. Layout-Aware Chunking
+Isolating chunking as the only variable in a RAG pipeline shows it dominates
+accuracy more than model choice does — but only when everything else is held
+fixed. This week builds a document Q&A pipeline where chunking uses detected
+PDF layout structure (bounding boxes, reconstructed tables) instead of raw text
+extraction, evaluated on a set of table-heavy PDFs. Retrieval accuracy is
+measured for layout-aware chunking against naive text-chunking with the
+retriever and model held constant. Chunking strategy turns out to be one of the
+highest-leverage, and cheapest to test, changes available in a RAG system.
+
+#### Week 5. Structured Perception vs. Pixels
+Perception modality is a design choice with a measurable cost/accuracy
+tradeoff, not a framework default to accept unexamined. The same
+browser-automation task is built twice inside a sandboxed browser: once
+grounded on the accessibility tree/DOM, once on raw screenshots with vision.
+Success rate, token cost, and a catalog of failure modes are compared directly
+between the two modalities on an identical task set. The result is a concrete,
+numbers-backed answer to whether a given agent should see the DOM or the
+pixels.
+
+#### Week 6. Candidate Generation vs. Re-ranking Split
+Classical ML should do the heavy lifting at scale; the LLM should only handle
+the last mile — and there is a catalog size at which asking the LLM to
+recommend directly simply breaks. This week builds a recommendation assistant
+where a two-tower embedding model generates candidates and the LLM only
+reranks and explains a short list, compared against asking the LLM to
+recommend directly from the full catalog while sweeping catalog size. Accuracy
+and cost are measured for both approaches at every size in the sweep,
+identifying the exact point where direct prompting breaks down. The result is
+a measured answer to where classical retrieval must take over from raw LLM
+context.
+
+#### Elective Guide 7. Logprob-Calibrated Extraction Confidence
+A model already reports its own uncertainty in its token log-probabilities;
+asking it how confident it is in a second call is a strictly worse signal than
+reading the logits it already produced. This week builds a form/invoice
+extraction pipeline that derives a per-field confidence score directly from
+log-probabilities rather than a self-reported-confidence call. A
+precision/recall curve is produced by sweeping the confidence threshold that
+decides between auto-accept and routing to a human. Logprob-based calibration
+emerges as a free, strictly better confidence signal than asking the model to
+grade itself.
+
+#### Week 8. Cascaded Classification Under a Cost Budget
+
+Build one two-stage ticket classifier from supplied predictions. A cheap classifier handles
+cases when its recorded confidence reaches a threshold; otherwise the request continues to
+a more expensive classifier. Sweep that single threshold on a development set, choose one
+operating point under a written quality constraint, and evaluate it once on a held-out test
+set.
+
+The artifact shows the tradeoff among classification quality, escalation rate, estimated
+cost, and sequential latency. A matched random-deferral reference checks whether the cheap
+model's confidence actually concentrates its mistakes. Model training, a second application,
+and a collection of routing schemes are outside the core exercise.
+
+#### Elective Guide 9. Agentic Zoom for Visual Grounding
+Vision-language models lose fine detail at full-image resolution, and giving a
+model an action to fix that beats hoping it never needs to. This week builds a
+visual assistant that can request zoomed crops of specific image regions
+instead of reasoning over an entire image in one pass. Accuracy on
+fine-detail visual questions — small text, chart details — is measured with
+and without the zoom capability. The result demonstrates a general pattern:
+giving a model an action to correct its own perception limitation, rather than
+accepting that limitation as fixed.
+
+#### Week 10. Traceback-Conditioned Self-Repair
+Error messages are a stronger repair signal than re-prompting from scratch,
+and sandboxing untrusted generated code is a security problem, not a
+formality. This week builds a data-analysis agent that generates and executes
+code inside a Docker sandbox, feeding the actual traceback back to the model
+for a repair attempt on failure, while separately cataloging and blocking
+sandbox-escape attempts observed during testing. Success rate is measured as a
+function of retry count, alongside a documented list of blocked escape
+attempts and their mitigations. The results show tracebacks clearly beating
+blind re-prompting, plus a concrete security posture for running
+model-generated code anywhere at all.
+
+#### Week 11. Confidence-Gated Agent Actions
+
+Build a gate for simulated inbox actions using the confidence-routing idea from Guide 8.
+For each supplied message, an agent fixture proposes one action and records a confidence
+score. Your gate either accepts that proposal or sends the case for human review. You will
+sweep one threshold on development data, freeze an operating rule, and evaluate autonomous
+mistakes and unnecessary escalations on a held-out set.
+
+The exercise never connects to a mailbox and never performs an external action. Its artifact
+is a decision table showing how much simulated autonomy the threshold permits, which unsafe
+proposals it catches, and which correct proposals it sends to a human anyway.
+
+#### Elective Guide 12. Correction-to-Preference-Data Flywheel
+Human corrections are training data if captured in the right format, and most
+applications throw this signal away entirely. This week builds a
+meeting-summarizer with a correction UI, logs each correction as a preference
+pair (the original output rejected, the corrected version chosen), and
+periodically fine-tunes a small distilled model on the accumulated pairs.
+Accuracy-per-dollar is measured for the fine-tuned distilled model against
+calling the base LLM every time, after a fixed number of accumulated
+corrections. The result is a concrete data flywheel turning routine human
+edits into a cheaper, continuously improving model.
+
+#### Week 13. Contrastive Fine-Tuning for Code Retrieval
+Generic embeddings underperform on domain-specific retrieval, and closing that
+gap with contrastive fine-tuning is cheap relative to the accuracy it buys.
+This week builds semantic code search using AST-based chunking by function or
+class, then contrastively fine-tunes an embedding model on the repo's own
+function/docstring pairs. Recall@k is measured for the fine-tuned embedding
+model against a generic off-the-shelf embedding model on the same repo's
+held-out queries. Domain-specific contrastive fine-tuning comes out as a
+cheap, high-leverage fix for retrieval quality that is used far less often
+than it should be.
+
+#### Week 14. Sequential Testing and the Peeking Trap
+The naive way most teams run prompt A/B tests is p-hacking by another name,
+and this week proves it before fixing it. An experimentation harness compares
+two prompt/model configurations using a proper sequential testing procedure
+such as always-valid p-values, alongside a separate simulation of peeking at a
+fixed-horizon A/B test early and stopping when it looks significant. The
+simulated false-positive rate under naive peeking is compared against the
+sequential procedure across many null-effect trials. The result is a
+quantified case for why most "we A/B tested the prompt and it won" claims are
+statistically unreliable as commonly practiced.
+
+#### Week 15. Claim-Level Citation Verification
+Citation presence and citation correctness are different properties, and only
+one of them is usually checked. This week builds a research agent that
+browses and synthesizes an answer, then runs a separate verification pass
+checking each individual claim against its retrieved source via entailment
+rather than merely confirming something was cited. Hallucination rate is
+measured before and after adding the verification pass, on a query set with
+known ground-truth claims. The result is a concrete, checkable definition of
+faithful citation that goes well beyond surface-level attribution.
+
+#### Week 16. Cross-Modal Retrieval With an Incremental Media Index
+Searching a photo library by typing a description is the feature everyone now
+expects, and the intuitive way to build it — caption every image, then do text
+search over the captions — is both lossy and expensive. This week builds
+cross-modal retrieval directly: a CLIP/SigLIP-style dual encoder embeds every
+image once into an ANN index, natural-language queries are embedded by the same
+model's text tower, and nearest neighbors are returned without any captioning
+step in between. The index is durable and incremental: content hashes skip
+unchanged files, only new or modified items are embedded, and updates survive a
+restart. Retrieval quality, query latency, and incremental-update cost are measured
+against caption-then-BM25 and full-rebuild baselines. The result shows both why a
+shared embedding space works and how lifecycle engineering keeps it useful as the
+collection changes.
+
+#### Week 19. Semantic Caching
+
+Build a local semantic response cache over a fixed stream of synthetic support questions.
+An exact cache reuses an answer only for the same normalized text. The semantic cache may
+reuse the nearest prior answer when its supplied similarity score reaches a threshold. Sweep
+that threshold and measure useful reuse, wrong-answer reuse, cost units, and latency.
+
+This lesson isolates the semantic decision: when are two differently worded requests safe
+to answer alike? Source-data changes, permission changes, expiry, concurrent fills, and
+cache outages belong in Systems Guide 13. The core fixture keeps knowledge and permissions
+fixed so those operational failures cannot be confused with a bad similarity match.
+
+#### Week 20. Production Vector Search with pgvector
+Building HNSW by hand explains the algorithm, but a production system stores
+embeddings next to the relational data they belong to and queries both together,
+which makes the interesting problems metadata filtering, index selection,
+freshness, and transactional consistency rather than the ANN math itself. This
+week builds semantic search on Postgres with the pgvector extension: embeddings
+live in a table alongside their metadata, HNSW and IVFFlat indexes are created and
+tuned, and filtered vector search combines a relational `WHERE` clause with
+nearest-neighbor ordering — exercising the pre-filter-versus-post-filter decision
+that determines whether a selective filter returns correct results or silently
+drops the true neighbors. Recall and latency are benchmarked against a brute-force
+baseline over the same data across index type, the `lists`/`m`/`ef_search`
+build-and-query parameters, and several filter selectivities, alongside the cost
+of incremental upserts and deletes so index freshness is measured, not assumed.
+The result is a production vector-store operating profile grounded in your own
+numbers — when pgvector's HNSW or IVFFlat is the right index, which knobs move
+recall versus latency, and how filtered search must be structured to stay correct
+— the layer every managed vector database is a repackaging of.
+
+#### Week 21. Indirect Prompt-Injection Defense
+An agent that browses, retrieves, or calls tools ingests text it did not author,
+and any of that text can carry instructions that redirect the agent — exfiltrate
+data, call a forbidden tool, or subvert its task — which makes indirect prompt
+injection, not the user's own prompt, the dominant security risk of tool-using
+systems. This week stands up an agent against a corpus of injection attacks
+planted in pages, documents, and tool outputs, then layers defenses and measures
+each one: separating and provenance-tagging untrusted content from trusted
+instructions, classifying tool outputs for injection before they re-enter the
+context, allowlisting tool calls with a quarantined/dual-model pattern so
+untrusted content can never directly trigger a privileged action, and requiring
+explicit confirmation for high-consequence calls. Attack success rate and
+preserved task utility are measured before and after each defense on a labeled
+injection test set, along with the false-positive cost the defenses impose on
+benign content and a catalog of the bypasses that still get through. The result
+reframes prompt-injection resistance as a measurable, layered, testable security
+property with a real attack-success number, rather than a disclaimer bolted onto
+the system prompt and hoped to hold.
+
+#### Week 22. Capstone: Isolate Your Variables
+
+Combine three retained course techniques in one supplied document-question application:
+layout-aware chunking from Guide 3, semantic caching from Guide 19, and indirect
+prompt-injection defense from Guide 21. Run all eight on/off combinations while holding the
+evaluation set, model responses, prompts, and scoring rules fixed.
+
+The artifact is an ablation report showing what each technique changes, whether two
+techniques interact, and which conclusions remain uncertain. The capstone depends on these
+named active guides and Guide 14's uncertainty concepts; it does not use a numeric range
+that silently includes elective guides.
+
+---
+
+### Notes on sequencing
+
+- Weeks are largely independent — pick based on which mechanism is most relevant to
+  what you're working on right now.
+- Week 11 applies Week 8's confidence-routing concept to simulated agent actions; Week 3
+  pairs naturally with Foundations Week 16 (RAG with an eval suite) — same pipeline,
+  but here the variable under test is chunking quality specifically, isolated from
+  everything else.
+- Week 20 (pgvector) is the production counterpart to Foundations Week 14's
+  from-scratch ANN, and Week 21 (indirect prompt-injection defense) hardens the
+  tool-using agent from Foundations Week 9 — both pair naturally with the Week 22
+  capstone.
+- Every week's closing claim should be checkable from your own benchmark output,
+  not asserted from the README. If you can't see the effect in your own numbers,
+  the week isn't done.
+- The former ASR-prefill, face-clustering, and standalone media-index guides remain
+  in [optional_electives](../optional_electives/README.md). Active guide IDs are stable, so numeric gaps
+  are intentional.

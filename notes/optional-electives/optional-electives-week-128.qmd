@@ -1,0 +1,399 @@
+---
+id: optional-electives-week-128
+title: MISC28. Multi-Head Attention + Positional Encoding
+status: active
+source_path: optional_electives/week128.md
+---
+# MISC28. Multi-Head Attention + Positional Encoding
+
+- **Course:** [Language Models: From Scratch to Post-Training](../deep-learning/README.md)
+- **Arc:** 2 — Attention & Transformers
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Multiple attention heads and explicit position injection are both necessary, and
+each has a measurable, distinct effect on model behavior worth isolating. This
+week briefly re-derives scaled dot-product attention on the Week 1 engine, then
+extends it to multi-head attention and
+implements both sinusoidal/absolute and rotary (RoPE) positional encodings, then
+compares how they extrapolate to sequences longer than any seen in training. The
+deliverable is a set of accuracy-versus-length curves that show RoPE holding up
+substantially better than sinusoidal encoding past the training length, plus a
+per-head attention analysis that shows heads specializing on different parts of
+the alignment. Together these pin down *why* multiple heads help and *why*
+position must be injected explicitly rather than left for the model to infer.
+
+## Prerequisites
+
+- **Week 1 (Autograd Engine)** — you need a working reverse-mode autodiff engine
+  with tensor `matmul`, elementwise ops, `softmax`, and a couple of
+  nonlinearities. Everything here is differentiated by *your* engine, not a
+  framework's.
+- **Attention from Foundations, conceptually** — you should remember scaled
+  dot-product attention, Q/K/V projections, masking, and the reason for the
+  $1/\sqrt{d_k}$ scale. Re-implement the small single-head primitive on your
+  custom engine before composing heads.
+- **Math comfort**: the chain rule through composed linear maps and softmax; 2×2
+  rotation matrices (RoPE is just per-pair rotation); the trigonometric identity
+  $\cos(a+b), \sin(a+b)$ that makes RoPE a *relative* encoding.
+- Conceptual familiarity with a toy sequence task (copy / reverse) as a probe —
+  you built one in Foundations.
+
+## What you're building
+
+A small, self-contained library that turns single-head attention into a
+multi-head attention layer with pluggable positional encodings, plus a tiny
+training/eval driver that runs a **length-extrapolation sweep** and emits the
+accuracy-versus-length curves that are this week's checkable artifact.
+
+The scientific spine of the week is one controlled comparison: hold the model,
+data, and training length fixed; vary only the positional-encoding scheme
+(`none`, `sinusoidal`, `rope`); and measure accuracy as the evaluation sequence
+length grows past the training length.
+
+### Concepts you need first
+
+**Multi-head attention.** A single head projects the model dimension $d$ into
+one $(Q,K,V)$ triple and mixes values by attention weights. Multi-head attention
+runs $h$ such heads in parallel on *slices* of the representation, each of width
+$d_k = d/h$, then concatenates and projects the results:
+
+$$
+\mathrm{MHA}(X) = \mathrm{Concat}(\mathrm{head}_1, \dots, \mathrm{head}_h)\,W^O,
+\qquad
+\mathrm{head}_i = \mathrm{softmax}\!\left(\frac{Q_i K_i^\top}{\sqrt{d_k}}\right) V_i .
+$$
+
+The point is *representational subspaces*: each head can attend to a different
+relationship (e.g. "the token to my left" vs. "the matching token far away")
+because it operates in its own learned subspace. A single head of the same total
+width is forced to average those relationships together. You'll verify this
+directly in the per-head analysis.
+
+Note the parameter count is unchanged versus one wide head: $W^Q, W^K, W^V$ are
+each $d \times d$ whether you view them as one head of width $d$ or $h$ heads of
+width $d/h$. The split is a *reshape*, not extra parameters — which is exactly
+why "does splitting into heads help?" is a real question and not a trivial one.
+
+**Why position must be injected.** Attention is permutation-equivariant: shuffle
+the input tokens and the output shuffles the same way, because $QK^\top$ depends
+only on *content*, not order. A pure attention stack literally cannot tell
+`abc` from `cab`. So order has to enter through the representations themselves.
+
+**Sinusoidal / absolute encoding.** Add a fixed, position-indexed vector to the
+input embeddings. For position $p$ and dimension index $i$:
+
+$$
+\mathrm{PE}(p, 2i) = \sin\!\left(\frac{p}{10000^{2i/d}}\right), \qquad
+\mathrm{PE}(p, 2i+1) = \cos\!\left(\frac{p}{10000^{2i/d}}\right).
+$$
+
+This is *absolute*: position 50 gets a specific vector. Its weakness is exactly
+what you'll measure — at test time a position never seen in training gets a
+vector the model was never trained to interpret, so accuracy falls off a cliff
+beyond the training length.
+
+**Rotary encoding (RoPE).** Instead of *adding* a position vector, rotate each
+consecutive pair of coordinates in $Q$ and $K$ by an angle proportional to the
+position. For a coordinate pair $(x_{2i}, x_{2i+1})$ at position $p$ with base
+frequency $\theta_i = 10000^{-2i/d}$:
+
+$$
+\begin{pmatrix} x'_{2i} \\ x'_{2i+1} \end{pmatrix}
+=
+\begin{pmatrix} \cos p\theta_i & -\sin p\theta_i \\ \sin p\theta_i & \cos p\theta_i \end{pmatrix}
+\begin{pmatrix} x_{2i} \\ x_{2i+1} \end{pmatrix}.
+$$
+
+The key property is *relative*: the dot product between a rotated query at
+position $m$ and a rotated key at position $n$ depends only on the difference
+$m-n$, because rotations compose as $R_m^\top R_n = R_{n-m}$. That relativity is
+why RoPE extrapolates — a relative offset of "3 tokens back" means the same
+thing whether you're at position 8 or position 80. You'll see this pay off in
+the curves.
+
+### File structure
+
+```
+week06-mha-positional/
+├── README.md
+├── pyproject.toml               # or requirements.txt; numpy + your Week 1 engine
+├── .env.example                 # only if you add optional plotting/telemetry knobs
+├── src/
+│   └── mha/
+│       ├── __init__.py
+│       ├── autograd.py          # import/re-export your Week 1 engine (do NOT rewrite)
+│       ├── attention.py         # single-head SDPA on the Week 1 engine + masking
+│       ├── multihead.py         # MultiHeadAttention: split → heads → concat → W^O
+│       ├── positional.py        # NoPE / Sinusoidal / RoPE encoders (one interface)
+│       ├── model.py             # tiny seq2seq/decoder wrapper around MHA for the task
+│       ├── task.py              # copy/reverse data generator + accuracy metric
+│       └── train.py             # training loop + length-extrapolation sweep
+├── experiments/
+│   ├── run_sweep.py             # drives none/sinusoidal/rope × eval lengths
+│   └── head_analysis.py         # dumps per-head attention maps for one batch
+├── artifacts/                   # generated: curves.csv, *.png, per-head maps
+└── tests/
+    ├── test_multihead.py        # shape + head-split correctness + grad check
+    ├── test_positional.py       # RoPE relativity + sinusoidal values
+    └── test_task.py             # data generator + metric sanity
+```
+
+### Key stub interfaces
+
+Signatures and shells only — fill the bodies yourself. Bodies left as `...` /
+`# TODO` are the actual work of the week.
+
+```python
+# positional.py
+from typing import Protocol
+from .autograd import Tensor  # your Week 1 tensor
+
+class PositionalEncoder(Protocol):
+    """Applies position information to a (batch, seq, dim) representation."""
+    def apply(self, x: Tensor, *, offset: int = 0) -> Tensor: ...
+
+class NoPE:
+    """Baseline: identity. Proves attention alone is order-blind."""
+    def apply(self, x: Tensor, *, offset: int = 0) -> Tensor:
+        return x  # intentionally does nothing
+
+class Sinusoidal:
+    def __init__(self, dim: int, base: float = 10000.0): ...
+    def _table(self, seq: int, offset: int) -> Tensor:
+        # TODO: build (seq, dim) sin/cos table; cache by (seq, offset)
+        ...
+    def apply(self, x: Tensor, *, offset: int = 0) -> Tensor:
+        # TODO: return x + table  (added to embeddings, once, before attention)
+        ...
+
+class RoPE:
+    """Applied to Q and K *inside* each head, not to the embeddings."""
+    def __init__(self, head_dim: int, base: float = 10000.0):
+        assert head_dim % 2 == 0, "RoPE rotates coordinate pairs"
+        ...
+    def apply_qk(self, q: Tensor, k: Tensor, *, offset: int = 0) -> tuple[Tensor, Tensor]:
+        # TODO: rotate each (2i, 2i+1) pair by p*theta_i; return rotated q, k
+        ...
+```
+
+```python
+# multihead.py
+from .autograd import Tensor
+from .positional import PositionalEncoder, RoPE
+
+class MultiHeadAttention:
+    def __init__(self, dim: int, n_heads: int, *, rope: RoPE | None = None,
+                 causal: bool = True):
+        assert dim % n_heads == 0
+        self.dim, self.n_heads, self.head_dim = dim, n_heads, dim // n_heads
+        # TODO: init W_q, W_k, W_v, W_o as Week-1 parameter tensors
+        self.rope = rope   # if set, applied to q,k per head; else positions come
+                           # from an additive encoder upstream
+        ...
+
+    def _split_heads(self, x: Tensor) -> Tensor:
+        # (batch, seq, dim) -> (batch, n_heads, seq, head_dim)  [reshape + transpose]
+        ...
+
+    def _merge_heads(self, x: Tensor) -> Tensor:
+        # inverse of _split_heads
+        ...
+
+    def __call__(self, x: Tensor, *, mask: Tensor | None = None) -> Tensor:
+        # TODO: project q,k,v; split; (optional) rope.apply_qk; scaled dot-product
+        #       with mask; softmax; weighted sum; merge; project by W_o
+        ...
+        # keep last attention weights around for head_analysis.py
+        self.last_attn = ...  # (batch, n_heads, seq, seq)
+        ...
+```
+
+```python
+# task.py
+import numpy as np
+
+def make_batch(batch: int, seq_len: int, vocab: int, mode: str = "copy",
+               rng: np.random.Generator | None = None):
+    """mode='copy' -> target == source; mode='reverse' -> target reversed.
+    Returns (inputs, targets) as integer id arrays."""
+    ...
+
+def sequence_accuracy(pred_ids, target_ids, *, per_token: bool = True) -> float:
+    """Fraction of positions correct (per_token) or fraction of fully correct
+    sequences (exact-match) if per_token=False."""
+    ...
+```
+
+```python
+# train.py  /  experiments/run_sweep.py
+def train(model, *, train_len: int, steps: int, lr: float, seed: int) -> dict:
+    """Train to convergence at a single fixed length. Return final train metrics."""
+    ...
+
+def eval_at_length(model, *, seq_len: int, n_batches: int) -> float:
+    """Accuracy at an eval length that may exceed train_len (the whole point)."""
+    ...
+
+def run_sweep(schemes=("none", "sinusoidal", "rope"),
+              train_len=16, eval_lens=(16, 24, 32, 48, 64, 96, 128)) -> "csv":
+    # TODO: for each scheme: train once at train_len, eval at every eval_len,
+    #       write artifacts/curves.csv with columns: scheme, eval_len, accuracy, seed
+    ...
+```
+
+## How to build it (milestones)
+
+Work in this order; each milestone leaves you with something you can test before
+moving on.
+
+1. **Wire in your Week 1 engine and re-derive attention.** Re-export the engine
+   from `autograd.py`, implement the compact single-head primitive in
+   `attention.py`, and confirm its forward+backward passes a finite-difference
+   gradient check. Do not modify the engine.
+2. **Multi-head split/merge.** Implement `_split_heads` / `_merge_heads` as pure
+   reshapes+transposes and prove `merge(split(x)) == x`. This is where most bugs
+   live: get the axis order `(batch, heads, seq, head_dim)` right once.
+3. **Multi-head forward with masking.** Batched scaled dot-product across the
+   head axis, causal mask, softmax, weighted sum, output projection. Gradient
+   check the whole layer against finite differences on a tiny instance.
+4. **Positional encoders behind one interface.** Implement `NoPE`, `Sinusoidal`
+   (additive, applied to embeddings once), and `RoPE` (applied to Q/K inside the
+   head). Unit-test RoPE's defining property directly (below).
+5. **Task + tiny model.** A minimal decoder-style wrapper: embed → MHA (×1 layer
+   is enough) → output projection to vocab logits → cross-entropy. Train on the
+   copy task at `train_len` and confirm it reaches near-perfect accuracy *at the
+   training length* for all three schemes (they should all succeed here — the
+   difference only appears when you extrapolate).
+6. **The sweep.** For each scheme, train once at `train_len`, then evaluate at a
+   ladder of lengths up to ~8× `train_len`. Emit `artifacts/curves.csv`.
+7. **Per-head analysis.** Dump `last_attn` for one batch and visualize each
+   head's attention map; confirm heads specialize rather than duplicate.
+
+Keep it small: `dim` around 32–64, `n_heads` 4, one attention layer, `train_len`
+≈ 16, vocab ≈ 16–32. The whole sweep should run in minutes on CPU.
+
+## Checkable artifact — Length-Extrapolation Benchmark
+
+**Claim to demonstrate (from the abstract):** RoPE holds up substantially better
+than sinusoidal encoding beyond the training length; multiple heads and explicit
+position each contribute a measurable, distinct effect.
+
+**Methodology.**
+
+- **Controlled variable:** the positional scheme only. Fix architecture
+  (`dim`, `n_heads`, layers), data distribution, optimizer, `train_len`, step
+  count, and random seed *set* across the three runs. Train each scheme to
+  comparable train-length accuracy so the comparison is about *extrapolation*,
+  not *fitting*.
+- **Sweep:** evaluate each trained model at eval lengths
+  $L \in \{16, 24, 32, 48, 64, 96, 128\}$ with `train_len = 16`, i.e. from
+  in-distribution out to ~8×.
+- **Metric:** per-token accuracy on the copy (and, as a stretch, reverse) task,
+  averaged over enough fresh batches that the estimate is stable; report across
+  ≥3 seeds and show the spread, so a lucky run can't carry the conclusion.
+- **Sub-experiment (heads):** at fixed `dim` and fixed positional scheme, compare
+  `n_heads ∈ {1, 4}` (same total width) and report train-length convergence
+  speed and final accuracy — the "why multiple heads help" probe.
+
+**Expected shape of the result.**
+
+- A CSV `scheme, eval_len, accuracy, seed` and a plot of **accuracy vs. eval
+  length**, one line per scheme.
+- `none` should be at chance even *at* the training length on any task requiring
+  order (reverse) — the order-blindness proof.
+- `sinusoidal` should match RoPE at `eval_len == train_len` and then **fall off
+  sharply** once `eval_len > train_len`.
+- `rope` should **degrade gracefully**, staying well above sinusoidal across the
+  long-length tail. The RoPE-minus-sinusoidal gap should *widen* with length.
+- Per-head maps should show visibly **different** attention patterns per head
+  (e.g. one diagonal/local head, one long-range matching head), not near-copies.
+
+A representative summary table you'd expect to fill in:
+
+| scheme      | acc @16 (train) | acc @32 | acc @64 | acc @128 |
+| ----------- | --------------- | ------- | ------- | -------- |
+| none        | low (order task)| low     | low     | low      |
+| sinusoidal  | ~high           | drops   | low     | low      |
+| rope        | ~high           | high    | ~high   | degrades gently |
+
+Exact numbers depend on scale and seed; the **ordering and the widening gap** are
+the claim, not any specific cell.
+
+## RoPE relativity test (do this as a unit test)
+
+The single most valuable test this week: verify RoPE is genuinely relative.
+Construct a query at position $m$ and a key at position $n$; the attention
+logit should depend only on $m-n$.
+
+```python
+# tests/test_positional.py
+def test_rope_is_relative():
+    rope = RoPE(head_dim=8)
+    q = random_vector(head_dim=8); k = random_vector(head_dim=8)
+    # rotate q at position m, k at position n; logit = <q_m, k_n>
+    # assert logit(m=5, n=2) ~= logit(m=13, n=10)  (same offset m-n = 3)
+    ...
+    assert abs(logit(5, 2) - logit(13, 10)) < 1e-5
+```
+
+If this passes, RoPE's extrapolation behavior is essentially guaranteed and any
+failure in the sweep points at the training or data code instead.
+
+## How to run and test
+
+```bash
+# from the week's repo root
+uv sync                      # or: pip install -e .
+python -m pytest tests/ -q   # shapes, head-split, RoPE relativity, metric
+
+# reproduce the artifact
+python experiments/run_sweep.py --schemes none sinusoidal rope \
+    --train-len 16 --eval-lens 16 24 32 48 64 96 128 --seeds 0 1 2
+python experiments/head_analysis.py --scheme rope --n-heads 4
+# -> artifacts/curves.csv, artifacts/accuracy_vs_length.png, artifacts/head_*.png
+```
+
+- **Determinism:** seed NumPy and any init explicitly and log the seed into the
+  CSV so a reported curve is reproducible.
+- **Sanity gates before trusting a curve:** (a) `merge(split(x)) == x`;
+  (b) full-layer finite-difference gradient check within tolerance;
+  (c) the RoPE relativity test passes; (d) all three schemes reach high accuracy
+  *at* `train_len`. If any gate fails, the extrapolation comparison is
+  meaningless.
+
+## Security & hygiene
+
+This week runs entirely on synthetic local data with no network calls, no model
+output executed as code, and no secrets — so the surface is small. Still:
+
+- Commit `.env.example` (documenting any optional plotting/telemetry flags),
+  never a real `.env`; keep `artifacts/` out of version control if it gets large.
+- Treat any downloaded reference tokenizer/dataset (if you add one as a stretch)
+  as untrusted input — validate shapes and vocab ranges before feeding your
+  model, so a malformed file fails loudly instead of silently corrupting a run.
+
+## Stretch goals (optional)
+
+- Add the **reverse** task alongside copy; RoPE's relative advantage tends to
+  show up more strongly when the task genuinely depends on relative order.
+- Add **RoPE base-frequency / NTK-style scaling** and measure whether it extends
+  the graceful-degradation tail further.
+- Ablate **head count** at fixed total width across `{1, 2, 4, 8}` and plot
+  convergence speed vs. heads — quantifying the "why heads help" claim.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The models are deliberately tiny (`dim` ≈ 32–64, one
+  attention layer, short sequences); the full three-scheme × multi-length ×
+  multi-seed sweep runs in minutes on a laptop. No GPU required, matching the
+  course's "Weeks 1–8 run entirely on CPU" constraint.
+- **Cost:** \$0. No hosted LLM API, no cloud compute, no paid datasets — all data
+  is generated synthetically by `task.py`.
+- **Subscriptions:** none. Docker is optional (only for a reproducible env) and
+  not needed to complete or grade the week.
+- **Budget:** ~15–20 hours of AI-assisted engineering. Most of it goes into the
+  head-split axis bookkeeping and getting RoPE's rotation (and its relativity
+  test) exactly right; the sweep and plotting are quick once the layer is
+  correct.

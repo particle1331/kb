@@ -1,0 +1,90 @@
+---
+id: ai-apps-week-23
+title: AI23. Realtime Voice, Audio & Streaming Multimodal Pipelines
+status: active
+source_path: ai-apps/week23.md
+---
+# AI23. Realtime Voice, Audio & Streaming Multimodal Pipelines
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Text chat tolerates a 1.5-second pause before the first token appears; **human conversation breaks down past ~500–800 milliseconds**. Voice AI is therefore one of the purest **end-to-end streaming systems problems** in AI engineering: every stage in a naive sequential pipeline — Voice Activity Detection (VAD), endpointing, Speech-to-Text (ASR), LLM time-to-first-token, and Text-to-Speech (TTS) — adds serial latency until the assistant feels painfully robotic. This week unpacks the **voice latency budget**, compares **cascaded streaming pipelines** (streaming ASR → sentence-chunked LLM → streaming TTS) against **native speech-to-speech models**, and builds a deterministic streaming audio-pipeline simulator with real **turn-taking endpointing** and **barge-in cancellation** so you can measure every millisecond of end-to-end mouth-to-ear latency.
+
+## Prerequisites
+
+- [Foundations Week 19 (Streaming Chat With Real Cancellation)](../foundations/week19.md) and [Foundations Week 32 (Async Concurrency)](../foundations/week32.md).
+
+## Concepts and theory
+
+### 1. The 500–800 ms Human Conversation Budget
+
+In natural human dialogue, average turn-taking gap is **~200–300 ms**; delays above **~800–1,000 ms** feel awkward and trigger repeated user interruptions ("Hello? Are you there?"). Break down a naive non-streaming voice pipeline:
+
+$$
+L_{\text{total}} = \underbrace{L_{\text{VAD/endpoint}}}_{500\text{–}1000\text{ms}} + \underbrace{L_{\text{ASR}}}_{400\text{ms}} + \underbrace{L_{\text{LLM full}}}_{2000\text{ms}} + \underbrace{L_{\text{TTS full}}}_{800\text{ms}} + \underbrace{L_{\text{net}}}_{100\text{ms}} \approx \mathbf{3.8\text{–}4.3\text{ seconds!}}
+$$
+
+How production voice agents cut that **~6× down to ~500–700 ms** is pure **pipelined concurrency**:
+1. **Streaming ASR (interim hypotheses):** Transcribe audio frames (20 ms PCM chunks over WebRTC/WebSocket) continuously while the user is still speaking, so ASR lag after silence is ~100–150 ms instead of re-encoding the full clip.
+2. **Smart Endpointing (VAD + Semantic Turn Detection):** Silence alone is a terrible end-of-turn signal (people pause mid-sentence: *"I want to check my… [600ms] …order status"*). Combining acoustic VAD (e.g. Silero VAD) with a tiny **semantic end-of-utterance classifier** lets you wait only ~200–300 ms after complete sentences while holding patiently after incomplete clauses!
+3. **Sentence/Clause-Chunked Streaming LLM → Streaming TTS:** Never wait for the LLM to finish! As soon as the LLM emits the first speakable clause (e.g., 6–12 tokens ending at punctuation), flush it immediately to streaming TTS, which streams the first audio frame within ~100–150 ms while the LLM is still generating sentence #2!
+4. **Transport Choice (WebRTC vs. WebSockets):** WebSockets run over TCP — a single dropped packet stalls the entire audio stream (**head-of-line blocking**). Production browser/mobile voice uses **WebRTC (UDP + Opus + jitter buffer + echo cancellation)** for client-to-edge audio, and WebSockets only between server hops.
+
+### 2. Cascaded Pipeline vs. Native Speech-to-Speech (S2S)
+
+| Axis | Cascaded (`ASR → LLM → TTS`) | Native Speech-to-Speech (Audio Tokens / Omni Models) |
+|---|---|---|
+| **Latency** | ~550–900 ms (heavily pipelined) | ~250–450 ms (no intermediate text bottleneck) |
+| **Prosody & Emotion** | Loses tone, sarcasm, laughter, pacing at the ASR text bottleneck | Preserves tone, whisper, emphasis, non-speech cues directly |
+| **Tool Calling, RAG & Guardrails** | Easy — exact text transcript passes through standard text tools, retrieval, and audit logs | Harder — requires dual-channel text/audio heads and careful audio-native safety |
+| **Cost & Controllability** | Cheaper, modular (swap ASR/LLM/TTS independently), easy pronunciation fixes | Higher per-minute compute cost, tighter vendor coupling |
+
+**Engineering judgment:** Use **cascaded streaming** when compliance logging, complex RAG/tools, deterministic guardrails, or cost control dominate; use **native S2S** when natural conversational fluidity, interruption feel, and vocal prosody are the core product.
+
+### 3. Barge-In (Interruption) & Full-Stack Cancellation
+
+In real voice apps, users interrupt the agent mid-sentence. Handling **barge-in** cleanly requires propagating a single cancellation signal through *four* concurrent buffers simultaneously:
+1. Flush the client audio playback buffer immediately (within <50 ms so the user doesn't hear 1.5s of stale audio).
+2. Cancel the in-flight TTS synthesis stream.
+3. Cancel the in-flight LLM token generation (reusing [Foundations Week 19](../foundations/week19.md)!).
+4. **Truncate the conversation transcript** to *only the words actually spoken aloud before interruption* — not the 3 unsent sentences still sitting in the LLM buffer! Otherwise the agent believes it already told the user something the user never heard!
+
+## What you will build & measure
+
+A clean, local async Python streaming voice-pipeline harness (runs with deterministic local/mock streaming ASR, LLM, and TTS actors — and optionally plugs into real Whisper/Kokoro/hosted APIs):
+
+1. **Non-Streaming vs. Clause-Pipelined Streaming Benchmark:** Build both (a) a naive wait-for-full-response pipeline and (b) an `asyncio`-queue pipelined pipeline (`audio_frames → VAD/endpoint → streaming_ASR → streaming_LLM → clause_chunker → streaming_TTS → playback_clock`). Run 30 scripted multi-turn conversations of varying utterance lengths and measure exact **mouth-to-ear latency (p50/p95)** decomposed by stage (endpointing, ASR tail, LLM TTFT, first-clause wait, TTS TTFB).
+2. **Endpointing Threshold Sweep (False Interruption vs. Dead-Air Latency):** Simulate user turns containing natural mid-sentence pauses (300–700 ms). Sweep fixed silence timeout ($200\text{ms} \to 1000\text{ms}$) vs. a lightweight **acoustic + incomplete-clause semantic endpointer** and plot **false-cut-off rate vs. added turn latency**.
+3. **Barge-In & Spoken-Transcript Synchronization Test:** Inject 10 mid-utterance user interruptions at random offsets; assert playback halts within 1 frame, LLM/TTS generation stops (measuring wasted tokens saved), and the saved conversation history matches **only the spoken prefix** (no phantom unspoken text).
+
+## Checkable artifacts
+
+- **Waterfall latency breakdown (`voice_latency_waterfall.png` & `latency_table.csv`):** Stage-by-stage p50/p95 latency comparing naive sequential vs. clause-pipelined streaming.
+- **Endpointing Pareto curve (`endpointing_tradeoff.png`):** False-interruption rate vs. extra silence delay for naive VAD timeout vs. semantic turn detection.
+- **Barge-in verification report (`barge_in_audit.json`):** Measured cancellation delay, wasted LLM/TTS tokens avoided, and transcript-alignment assertions passing 10/10 cases.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic audio-frame/event simulator, WebSocket/asyncio queue plumbing, waterfall plotting, and optional real-API adapters.
+- **Inspect or write yourself (~55 lines):** The **clause-boundary chunker** (balancing first-audio latency against choppy TTS prosody), the **async barge-in cancellation coordinator** (cancelling LLM + TTS tasks + flushing playback queue), and the **spoken-offset transcript truncator**.
+- **Break on purpose:**
+  1. Remove spoken-prefix truncation on barge-in and observe the agent hallucinating in Turn 2 that it already delivered information the user interrupted before hearing.
+  2. Flush TTS on *every single token* instead of clause boundaries and observe terrible prosody/request overhead; wait for the *full LLM response* and watch mouth-to-ear latency explode past 2.5 seconds.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Kwindla Hultman Kramer (Daily / Pipecat), [*Voice AI & Voice Agents: An Illustrated Primer*](https://voiceaiandvoiceagents.com/) — the clearest practical engineering handbook on latency budgets, WebRTC vs. WebSockets, VAD, turn-taking, and barge-in.
+- LiveKit Engineering Blog, [*Turn Detection & End-of-Utterance Models*](https://blog.livekit.io/) — concrete real-world data on why acoustic VAD alone fails mid-sentence pauses.
+
+**Canonical paper (optional 10-min check):**
+- Défossez et al. (2024), [*Moshi: a speech-text foundation model for real-time dialogue*](https://arxiv.org/abs/2410.00037) — skim Figure 1 and Section 2 (inner monologue + full-duplex audio architecture vs. cascaded pipelines).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only for the deterministic async streaming simulator ($0); optional microphone + local Whisper/TTS or API keys for live audio extension.
+- **Cost:** $0 (core simulator) / <$2 with optional live APIs.

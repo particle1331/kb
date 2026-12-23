@@ -1,0 +1,274 @@
+---
+id: foundations-week-09
+title: F09. A Minimal Agent Harness
+status: active
+source_path: foundations/week09.md
+---
+# F09. A Minimal Agent Harness
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** C — Agents & Harnesses
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Turn a small tool-calling loop into an agent that stops predictably. Give it fixed
+step and token budgets, limit repeated actions, keep its working context within a stated
+window, and connect one read-only note tool through the maintained Model Context Protocol
+(MCP) Python library. Run a scripted task that succeeds, one that loops, and one that
+runs out of budget so each ending is visible in a trace.
+
+The central artifact is a deterministic comparison between a bare loop and the harnessed
+loop. Planning, reflection, multi-agent delegation, and implementing MCP itself are
+optional studies; they are not additional core mechanisms this week.
+
+## Prerequisites and scope
+
+- [Guide 8](week08.md), or equivalent understanding of an action → tool result
+  → next action loop. Re-create a tiny loop here rather than importing another lesson.
+- Tokenization intuition from [Guide 3](week03.md). Use the selected model's
+  tokenizer when available; a documented approximation is acceptable for the offline model.
+- Python dataclasses, enums, asynchronous context managers, and tests. Concurrency and
+  cancellation concepts from [Guide 32](week32.md) are helpful; equivalent
+  experience is an acceptable substitute.
+
+Use Python 3.13, pytest, and the official MCP Python SDK in a lesson-local environment.
+Pin the resolved SDK version: the protocol and SDK can change, so the lockfile and report
+are part of reproduction. A deterministic model double runs the core at $0. A hosted
+model smoke test is optional.
+
+## Begin with three scripted runs
+
+The fixture contains six short notes. A scripted model completes this task: “Read notes
+1, 3, and 6, then report each note's project code.” Its responses request one tool call
+at a time and finally return a fixed answer.
+
+Add two scripts:
+
+- the **loop case** repeatedly requests note 3 with identical arguments;
+- the **budget case** requests distinct notes until it exceeds the configured maximum.
+
+Run all three first through a bare loop with only a large emergency step cap. Then run
+them through the harness. Compare stop reason, attempted/executed calls, tokens, final
+answer, and whether the task's expected note IDs were covered.
+
+An **agent harness** is the ordinary code around a model call: budgets, context selection,
+tool dispatch, stopping, and trace capture. The model proposes an action; it does not
+decide whether the program has budget, whether an action is permitted, or whether a tool
+result counts as progress.
+
+## Explicit budgets and stop reasons
+
+Maintain separate limits for:
+
+- model steps;
+- cumulative input and output tokens;
+- tool calls;
+- working-context tokens;
+- consecutive actions that make no task-specific progress.
+
+Before every model call, determine whether enough cumulative and context budget remains
+for its maximum response. Before every tool call, check its separate limit. Hard limits
+are inclusive and defined in tests—for example, `max_steps=4` permits four model calls
+and stops before a fifth. Never start work that the remaining budget cannot cover.
+
+Use explicit terminal reasons such as `done`, `step_budget`, `token_budget`,
+`tool_budget`, `context_unfit`, `loop`, `stalled`, `model_error`, and `tool_error`.
+An answer is successful only when its task-specific checker passes; a model emitting
+“done” is not sufficient evidence.
+
+For the note task, progress means the first successful read of a required note ID.
+Repeating an identical tool and canonicalized arguments without new required data counts
+toward loop detection. Other valid tasks need their own progress definition; do not
+pretend a generic text-difference heuristic understands every task.
+
+## Keep the working context bounded
+
+Let $T_k$ be the working-context token count before model step $k$, $C$ the configured
+context limit, and $R$ the maximum response allowance. Before sending a request, require
+
+$$
+T_k + R \le C.
+$$
+
+Pin the system instructions and original user task. Preserve the latest complete
+assistant-tool exchange as a unit so a tool result is not detached from its call. The
+core compaction policy drops the oldest complete, non-pinned exchanges until the request
+fits. If pinned material alone is too large, stop with `context_unfit`; repeatedly calling
+a compactor cannot solve that case.
+
+Do not add model-generated summaries to the core. A summary introduces another model
+call, another token account, and another way to lose a fact. Truncation is deliberately
+limited but makes the budget behavior inspectable. Summarization is one optional comparison
+after the deterministic harness passes.
+
+Count the actual serialized messages and tool schemas sent to the model, not only visible
+message text. If the offline tokenizer uses an approximation, choose a deliberately small
+context limit and verify the harness against that same counter. For a live smoke test,
+record provider usage values and any difference from the local estimate.
+
+## Connect one tool through MCP
+
+Model Context Protocol standardizes discovery and invocation of tools and other context
+providers. Use the maintained SDK as a client; do not implement protocol framing, JSON-RPC,
+or a general server this week. The core server exposes only:
+
+```text
+read_note(note_id: integer 1..6) -> {note_id, project_code, text}
+```
+
+Build that small server with the SDK, then connect the harness through an adapter. Use
+an in-process SDK connection in most tests and one local standard-input/output (**stdio**)
+smoke test to exercise process startup and cleanup. The current SDK also supports remote
+HTTP transports, but deploying a remote MCP service is outside this lesson. Consult the
+[official Python SDK](https://github.com/modelcontextprotocol/python-sdk) for the pinned
+version's API instead of copying a version-sensitive client snippet into the guide.
+
+At connection time, discover available tools and translate the chosen tool's schema into
+the format expected by the model adapter. At invocation time:
+
+1. reject an unknown tool locally;
+2. validate arguments against the discovered schema;
+3. apply harness limits and the local allowlist;
+4. call the SDK client with a timeout;
+5. inspect the protocol error indicator and structured result;
+6. bound and normalize the observation before adding it to model context.
+
+Discovery is capability information, not authorization. A server advertising a tool does
+not prove that the current user may execute it. This lab's note tool is read-only and uses
+synthetic data. Resource permissions and per-call authorization are covered in Foundations
+[35](week35.md) and Enterprise [1](../optional_electives/week113.md).
+
+For stdio, pass only the environment variables the child needs, keep protocol messages
+on stdout and diagnostic logs on stderr, and let the client's async context close the
+subprocess. The official transport documentation notes that its stdio client starts with
+a limited environment and bounds shutdown. [SDK transport guide](https://github.com/modelcontextprotocol/python-sdk/blob/main/docs/client/transports.md)
+
+## Project shape and incomplete interfaces
+
+```text
+week09/
+├── pyproject.toml
+├── agent_harness/
+│   ├── __init__.py
+│   ├── types.py
+│   ├── budget.py
+│   ├── context.py
+│   ├── model.py          # deterministic scripted model; optional live adapter
+│   ├── mcp_adapter.py    # discovery, validation, bounded invocation
+│   ├── agent.py
+│   └── cli.py
+├── note_server/
+│   └── server.py         # one SDK-defined read-only tool
+├── fixtures/
+│   ├── notes.json
+│   └── scripts.json
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Protocol
+
+class StopReason(StrEnum):
+    DONE = "done"
+    STEP_BUDGET = "step_budget"
+    TOKEN_BUDGET = "token_budget"
+    TOOL_BUDGET = "tool_budget"
+    CONTEXT_UNFIT = "context_unfit"
+    LOOP = "loop"
+    STALLED = "stalled"
+    MODEL_ERROR = "model_error"
+    TOOL_ERROR = "tool_error"
+
+@dataclass(frozen=True)
+class Limits:
+    max_steps: int
+    max_total_tokens: int
+    max_tool_calls: int
+    context_tokens: int
+    response_reserve: int
+
+class ToolAdapter(Protocol):
+    async def discover(self) -> list[dict[str, Any]]: ...
+    async def call(self, name: str, arguments: dict[str, Any],
+                   timeout_s: float) -> dict[str, Any]: ...
+
+def fit_context(messages: list[dict[str, Any]], limits: Limits,
+                count_tokens) -> list[dict[str, Any]]: ...
+
+async def run(task: str, model, tools: ToolAdapter,
+              limits: Limits) -> dict[str, Any]: ...
+```
+
+Keep the controller readable. It should fit context, check model budget, request one
+action, validate the response, check tool budget, dispatch if needed, record progress,
+and choose a terminal reason. Put serialization, schema validation, and trace writing in
+separate helpers.
+
+## Build sequence — 18 hours
+
+1. **Scripts and success checker, 3 hours.** Create the six notes, three scripted model
+   behaviors, canonical action representation, and an independent expected-answer checker.
+2. **Budgeted controller, 4 hours.** Implement exact step/tool limits, cumulative token
+   accounting, terminal reasons, and traces. Exercise the success and budget cases without MCP.
+3. **Context fitting, 3 hours.** Add pinned messages and exchange-aware truncation. Test
+   boundary equality, oversized pinned input, and no-op behavior when already within budget.
+4. **Loop and stall handling, 2 hours.** Detect repeated canonical calls and task-specific
+   no-progress sequences. Show their distinct terminal traces.
+5. **MCP adapter, 4 hours.** Build the one-tool server, in-process tests, and one stdio
+   smoke test. Validate discovery, arguments, errors, timeout, observation size, and cleanup.
+6. **Comparison report, 2 hours.** Run the bare and harnessed configurations, explain
+   each outcome, and record one limitation. Keep live APIs optional.
+
+## Commands, tests, and evidence
+
+Implement these commands and run them from the lesson directory:
+
+```bash
+uv sync
+uv run pytest tests -q
+uv run python -m agent_harness.cli compare --fixtures fixtures --out artifacts/comparison.json
+uv run python -m agent_harness.cli mcp-smoke --transport stdio --out artifacts/mcp-smoke.json
+uv run python -m agent_harness.cli report --input artifacts/comparison.json --out artifacts/report.md
+```
+
+Tests cover every exact budget boundary, completion validation, tool-call validation,
+unknown tools, model/tool exceptions, timeout, repeated actions, context fitting, pinned
+overflow, oversized observations, and MCP subprocess cleanup. A fake adapter isolates the
+controller; SDK in-process and stdio tests verify the integration seam. No network or API
+credential belongs in the default suite.
+
+The report compares bare and harnessed runs with expected outcome, observed stop reason,
+model steps, attempted/executed tool calls, input/output token counts, dropped exchanges,
+task-checker result, elapsed time, and MCP transport where applicable. Keep failed and
+partial runs in the table. A successful scripted task demonstrates these fixtures and
+limits, not general agent reliability.
+
+## Hardware, cost, and optional depth
+
+CPU-only development costs $0. Docker is unnecessary. Keep fixture data in a temporary
+or lesson-local directory, constrain tool output, never pass model text to a shell, and
+do not forward the parent's complete environment to an MCP subprocess.
+
+Choose at most one optional extension: compare model-generated summarization with
+truncation, add a hosted-model smoke run capped at $2, or add a bounded single-worker
+delegation comparison. Implementing MCP from scratch and building a multi-agent system
+remain elective subjects; they are not required to complete this harness.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** MCP SDK note-server setup, trace JSON logger, and deterministic comparison runner.
+- **Inspect or write yourself:** Step/token budget enforcer, repeated-action loop detector, and sliding/compacted context window manager.
+- **Break on purpose:** Disable repeated-action detection on the scripted looping task and watch the bare loop exhaust its entire token budget calling the exact same tool call over and over.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Anthropic Engineering, [*Building Effective Agents*](https://www.anthropic.com/engineering/building-effective-agents) — clear taxonomy of workflows vs. autonomous agent harnesses.
+- Official [*Model Context Protocol (MCP) Architecture Docs*](https://modelcontextprotocol.io/docs/concepts/architecture).
+
+**Canonical paper / spec (optional 10-min check):**
+- Anthropic (2024), *Model Context Protocol Specification* — skim Host/Client/Server & Tool lifecycle diagram.

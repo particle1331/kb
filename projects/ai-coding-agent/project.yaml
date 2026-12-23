@@ -1,9 +1,0 @@
-id: ai-coding-agent
-title: AI Coding Agent
-summary: Study a coding-agent harness, reconstruct its control loop with harmless mock tools, and isolate one harness change in a paired comparison.
-status: active
-language: Python
-tags: [agents, evaluation]
-notes: [agent-policy-and-harness]
-presentation: {entry: report.qmd}
-test: false

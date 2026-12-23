@@ -1,0 +1,371 @@
+---
+id: reinforcement-learning-week-02
+title: RL02. MDPs and Dynamic Programming
+status: active
+source_path: reinforcement-learning/week02.md
+---
+# RL02. MDPs and Dynamic Programming
+
+- **Course:** [Reinforcement Learning](README.md)
+- **Arc:** 1 — Foundations
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+The Bellman equation as a fixed-point problem is the object every RL algorithm
+that follows is approximating in some form. This week builds a small gridworld
+MDP with known transition and reward functions and implements value iteration
+and policy iteration by hand. Both algorithms are shown converging to the
+identical optimal policy and value function, with their iteration counts to
+convergence compared directly. The Bellman equation stops being a symbol in a
+textbook and becomes a concrete, iterative fixed-point computation.
+
+## Prerequisites
+
+- **Math:** expectations, intuition for Markov chains, and basic calculus.
+- **Week 1 (Multi-Armed Bandits)** is a natural warm-up but not required. Week 1
+  gave you the exploration–exploitation tradeoff with *no state transitions*.
+  Week 2 adds exactly that missing piece: state, transitions, and long-horizon
+  credit assignment — but with the dynamics **known**, so there is nothing to
+  explore and no sampling noise to fight yet.
+- Comfort with `numpy` array indexing and a mental model of a fixed-point
+  iteration (repeatedly applying a map until it stops changing). No PyTorch,
+  no GPU, no neural networks this week — everything is tabular.
+
+## Core concepts
+
+### The Markov Decision Process
+
+A finite MDP is the tuple $(\mathcal{S}, \mathcal{A}, P, R, \gamma)$:
+
+- $\mathcal{S}$ — a finite set of states (here, the cells of a gridworld).
+- $\mathcal{A}$ — a finite set of actions (up/down/left/right).
+- $P(s' \mid s, a)$ — the transition kernel: probability of landing in $s'$
+  after taking $a$ in $s$. This week it is **known and given**, which is what
+  makes dynamic programming (DP) possible.
+- $R(s, a, s')$ — the reward emitted on that transition (some texts use
+  $R(s,a)$; pick one convention and hold it).
+- $\gamma \in [0, 1)$ — the discount factor. Keeping $\gamma < 1$ guarantees the
+  return is a convergent geometric series and makes the Bellman operator a
+  contraction (the reason everything below converges).
+
+The **Markov property** is the load-bearing assumption: the next state depends
+only on the current state and action, not the history. A gridworld satisfies it
+by construction, which is exactly why it is the right first environment.
+
+### Returns, policies, and value functions
+
+A policy $\pi(a \mid s)$ maps states to a distribution over actions. The
+(discounted) return from time $t$ is
+
+$$
+G_t = \sum_{k=0}^{\infty} \gamma^{k} R_{t+k+1}.
+$$
+
+The **state-value function** and **action-value function** under $\pi$ are the
+expected return conditioned on where you start:
+
+$$
+V^{\pi}(s) = \mathbb{E}_{\pi}\!\left[ G_t \mid S_t = s \right],
+\qquad
+Q^{\pi}(s,a) = \mathbb{E}_{\pi}\!\left[ G_t \mid S_t = s, A_t = a \right].
+$$
+
+### The Bellman equations
+
+The recursive, one-step-lookahead form is the whole point of the week. For a
+fixed policy (**Bellman expectation equation**):
+
+$$
+V^{\pi}(s) = \sum_{a} \pi(a \mid s) \sum_{s'} P(s' \mid s, a)
+\big[ R(s,a,s') + \gamma V^{\pi}(s') \big].
+$$
+
+For the optimum (**Bellman optimality equation**):
+
+$$
+V^{*}(s) = \max_{a} \sum_{s'} P(s' \mid s, a)
+\big[ R(s,a,s') + \gamma V^{*}(s') \big].
+$$
+
+Both say the same structural thing: the value of a state is the immediate
+reward plus the discounted value of where you go next. The optimality equation
+replaces the policy average with a $\max$ — the only difference between
+*evaluating* a policy and *improving* it.
+
+### Why fixed-point iteration works
+
+Define the Bellman optimality operator $T$ acting on a value vector $V$:
+
+$$
+(TV)(s) = \max_{a} \sum_{s'} P(s' \mid s, a)\big[R(s,a,s') + \gamma V(s')\big].
+$$
+
+$T$ is a **$\gamma$-contraction** in the max norm:
+
+$$
+\lVert TV - TV' \rVert_{\infty} \le \gamma \, \lVert V - V' \rVert_{\infty}.
+$$
+
+By the Banach fixed-point theorem $T$ has a unique fixed point $V^{*}$, and
+iterating $V \leftarrow TV$ converges to it geometrically at rate $\gamma$.
+That single fact is the theoretical spine of the two algorithms you build. When
+your value iteration "just converges," this contraction is *why* — and the
+$\gamma$ in your sweep-to-sweep error decay is something you can literally
+observe in the artifact below.
+
+## What you are building
+
+A small, fully-known gridworld MDP plus two dynamic-programming solvers —
+**value iteration** and **policy iteration** — that converge to the *same*
+optimal policy and value function, with an experiment that compares how many
+iterations each takes.
+
+The reader builds this themselves. Below is the shape (interfaces + stubs), not
+the solution.
+
+### Suggested file structure
+
+```
+week02/
+├── README.md
+├── pyproject.toml            # or requirements.txt — numpy is enough
+├── gridworld.py             # the MDP: states, actions, P, R, gamma
+├── dp.py                    # policy evaluation, value iteration, policy iteration
+├── run.py                   # wire it together, run the artifact, print/plot results
+├── viz.py                   # optional: render V and greedy policy as ASCII / heatmap
+└── tests/
+    └── test_dp.py           # convergence + agreement checks
+```
+
+### Stub interfaces
+
+Design the MDP so the DP code never hard-codes grid geometry — it should only
+ever touch $P$, $R$, and $\gamma$. That separation is what lets the *same*
+solver run on any tabular MDP later in the course.
+
+```python
+# gridworld.py
+from dataclasses import dataclass
+import numpy as np
+
+
+@dataclass(frozen=True)
+class GridworldMDP:
+    """A finite MDP with fully known dynamics.
+
+    Convention: states are integer ids 0..n_states-1; actions 0..n_actions-1.
+    P has shape (n_states, n_actions, n_states); P[s, a, s'] = Pr(s' | s, a).
+    R has shape (n_states, n_actions, n_states); R[s, a, s'] = reward.
+    """
+    P: np.ndarray
+    R: np.ndarray
+    gamma: float
+    terminal_states: frozenset[int]
+
+    @property
+    def n_states(self) -> int: ...
+    @property
+    def n_actions(self) -> int: ...
+
+
+def build_gridworld(
+    width: int,
+    height: int,
+    goal: tuple[int, int],
+    pits: tuple[tuple[int, int], ...] = (),
+    step_reward: float = -1.0,
+    gamma: float = 0.99,
+    slip_prob: float = 0.0,   # 0.0 = deterministic; >0 = stochastic dynamics
+) -> GridworldMDP:
+    """Construct P and R for a rectangular gridworld.
+
+    Walls / edges: moving off-grid keeps you in place (self-loop).
+    slip_prob > 0: with that probability you move perpendicular instead.
+    """
+    ...  # TODO: fill P, R, terminal mask
+```
+
+```python
+# dp.py
+import numpy as np
+from gridworld import GridworldMDP
+
+
+def policy_evaluation(
+    mdp: GridworldMDP,
+    policy: np.ndarray,          # shape (n_states, n_actions), rows sum to 1
+    theta: float = 1e-8,
+    max_iter: int = 10_000,
+) -> np.ndarray:
+    """Iterate the Bellman EXPECTATION backup until max |ΔV| < theta.
+
+    Returns V of shape (n_states,).
+    """
+    ...  # TODO: repeatedly apply V(s) = sum_a pi(a|s) sum_s' P[..](R + gamma V)
+
+
+def value_iteration(
+    mdp: GridworldMDP,
+    theta: float = 1e-8,
+    max_iter: int = 10_000,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Iterate the Bellman OPTIMALITY backup to a fixed point.
+
+    Returns (V_star, greedy_policy, n_iterations).
+    """
+    ...  # TODO
+
+
+def policy_iteration(
+    mdp: GridworldMDP,
+    theta: float = 1e-8,
+    max_iter: int = 10_000,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Alternate full policy evaluation with greedy policy improvement.
+
+    Returns (V_star, policy, n_policy_improvement_steps). Stop when the
+    greedy policy is stable across an improvement step.
+    """
+    ...  # TODO
+
+
+def greedy_policy_from_v(mdp: GridworldMDP, v: np.ndarray) -> np.ndarray:
+    """Return the deterministic greedy policy w.r.t. one-step lookahead on v."""
+    ...  # TODO
+```
+
+## How to build it
+
+Work in this order — each step is independently checkable, so a bug is caught
+where it is born rather than three layers up.
+
+1. **Build the MDP first, and test it before any solver.** Assert that
+   `P[s, a].sum() == 1` for every $(s, a)$, that terminal states are absorbing
+   (self-loop, zero further reward), and that off-grid moves self-loop. A wrong
+   transition tensor makes both solvers "converge" to confidently wrong answers,
+   so this is the single most valuable check in the week.
+
+2. **Policy evaluation next.** Implement the expectation backup as a vectorized
+   `numpy` operation over the whole state vector at once:
+   $V \leftarrow \sum_a \pi(\cdot,a)\odot \sum_{s'} P[\cdot,a,\cdot](R + /gamma V)$.
+   Sanity check on a trivial 1×2 grid where you can compute $V$ by hand.
+
+3. **Value iteration.** Same backup with $\max_a$ instead of the policy average.
+   Track the sweep-to-sweep error $\lVert V_{k+1} - V_k \rVert_\infty$ and store
+   it — you need this trace for the artifact.
+
+4. **Policy iteration.** Alternate *full* policy evaluation with greedy
+   improvement. Count **policy-improvement steps** (outer loop), not inner
+   evaluation sweeps — the two algorithms count different things, and comparing
+   them fairly is part of the point.
+
+5. **Extract and compare the greedy policies.** They must be identical (up to
+   ties between equally-good actions).
+
+Watch for the classic traps: an off-by-one in the discount (applying $\gamma$
+to the immediate reward), forgetting terminal absorption (values blow up),
+mutating $V$ in place mid-sweep (turns synchronous "Jacobi" updates into
+accidental Gauss-Seidel — not wrong, but changes iteration counts and confuses
+the comparison), and comparing float value functions with `==` instead of a
+tolerance.
+
+## Checkable artifact: value iteration vs. policy iteration convergence report
+
+**Claim to verify:** both algorithms converge to the *same* optimal value
+function and policy, and they reach it in characteristically different iteration
+counts.
+
+**Methodology.**
+
+- Build one fixed gridworld (e.g. 5×5, a goal cell with positive reward, one or
+  two pits with negative reward, `step_reward = -1`, `gamma = 0.99`). Fix the
+  seed if any stochasticity (slip) is involved so the run is reproducible.
+- Run `value_iteration` and `policy_iteration` on the *identical* MDP object.
+- Record, for each: the final $V$, the final greedy policy, the iteration count
+  under each algorithm's natural unit (VI: number of backup sweeps to
+  $\lVert V_{k+1}-V_k\rVert_\infty < \theta$; PI: number of policy-improvement
+  steps to a stable policy), and the full per-iteration error trace for VI.
+- **Agreement test:** assert $\lVert V^{\text{VI}} - V^{\text{PI}}\rVert_\infty$
+  is below a small tolerance (e.g. $10^{-6}$) and that the two greedy policies
+  match on every state (allowing ties).
+- Optionally sweep $\gamma \in \{0.5, 0.9, 0.99\}$ and re-run VI to confirm the
+  error trace decays at rate $\approx \gamma$ per sweep (the contraction, made
+  visible).
+
+**Expected result shape.**
+
+- The two value functions agree to numerical tolerance; the two policies are
+  identical. This is the headline: two different algorithms, one fixed point.
+- **Policy iteration takes far fewer *outer* iterations** (typically a handful —
+  often fewer than 10 on a small grid) because each step does a *complete*
+  evaluation. **Value iteration takes more sweeps** (tens to low hundreds,
+  growing as $\gamma \to 1$) because it interleaves a single backup with
+  improvement. Each PI step is more expensive internally, so this is not a claim
+  about wall-clock — it is a claim about the iteration-count structure, which is
+  what you report.
+- A log-scale plot of VI's $\lVert V_{k+1}-V_k\rVert_\infty$ versus sweep number
+  is a straight line whose slope tracks $\log \gamma$ — the contraction rate you
+  proved above, now measured.
+
+Report these as a small printed table plus (optionally) the ASCII/heatmap
+rendering of the optimal policy arrows, so the "same policy" claim is visible,
+not just asserted.
+
+## How to run and test it
+
+```bash
+# one-time env setup (uv or pip — numpy is the only hard dependency)
+uv venv && uv pip install numpy   # matplotlib optional for the plot
+
+# reproduce the artifact
+python run.py
+
+# run the checks
+python -m pytest -q
+```
+
+Your test suite (`tests/test_dp.py`) should encode the artifact's claims as
+assertions so regressions are caught automatically:
+
+- **MDP well-formedness:** every $P[s,a]$ row sums to 1; terminals are absorbing.
+- **Evaluation correctness:** policy evaluation on a hand-solvable tiny MDP
+  matches the analytic $V$ within tolerance.
+- **Fixed-point property:** applying one more Bellman optimality backup to
+  $V^{*}$ leaves it unchanged within tolerance ($TV^{*} \approx V^{*}$).
+- **Cross-algorithm agreement:** VI and PI produce matching $V$ and matching
+  greedy policies on the shared MDP.
+- **Monotone contraction (optional):** VI's error trace is non-increasing and
+  its ratio between successive sweeps stays $\le \gamma + \epsilon$.
+
+There is no network, no untrusted input, and no secrets this week, so there is
+nothing to secure beyond ordinary hygiene. The one correctness-adjacent
+discipline worth naming: treat the transition tensor $P$ as validated input to
+your solvers — assert its shape and row-stochasticity at construction time
+rather than trusting it downstream, since a malformed $P$ is the failure mode
+most likely to produce a plausible but wrong policy.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. A small gridworld MDP with known transition/reward
+  functions; the value tensors are tiny and every backup is a handful of
+  `numpy` operations. No GPU, no accelerator.
+- **Cost:** \$0. No hosted API calls, no cloud resources, no paid services.
+- **Subscriptions / Docker:** none required. A local Python environment with
+  `numpy` (and optionally `matplotlib` for the convergence plot) is the entire
+  toolchain.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Gridworld environment definition, policy arrow visualizer, and iteration-count comparison table.
+- **Inspect or write yourself:** The **Bellman Optimality Backup** ($V_{k+1}(s) = \max_a \sum_{s'} P(s'|s,a)[R + \gamma V_k(s')]$) in Value Iteration, plus Policy Evaluation + Policy Improvement in Policy Iteration.
+- **Break on purpose:** Set discount factor $\gamma = 0.0$ (myopic agent ignores future rewards!) vs. $\gamma = 0.99$ (patient long-horizon planning) vs. $\gamma = 1.0$ in a cyclic MDP (watch value iteration diverge without contraction!).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- OpenAI [*Spinning Up in Deep RL — Part 1: Key Concepts*](https://spinningup.openai.com/en/latest/spinningup/rl_intro.html) — best concise intro to MDPs, returns, and Bellman equations.
+- Sutton & Barto, *RL: An Introduction* (Chapters 3–4).
+
+**Canonical paper / spec (optional 10-min check):**
+- Bellman (1957), *Dynamic Programming* — the contraction mapping intuition ($\gamma < 1$ guarantees a unique fixed point $V^\star$).

@@ -5,4 +5,4 @@
 - **Teaching preference:** Concise notation, explicit assumptions, shapes and units, small derivations, runnable experiments. Use analogies only if they clarify something the formal account doesn't.
 - **Direction:** Learn to build, diagnose and secure data-intensive systems at scale. Study transformer internals, practical post-training and inference in parallel. Use specialized agent harnesses and evaluation to connect these interests.
 - **Pace:** Time varies. Offer a useful 15–20 minute stopping point and a longer investigation when there's room. A gap doesn't create study debt.
-- **Play:** Game AI and RL are for curiosity and sharing experiments with family. Keep them optional and enjoyable, without required assessments.
+- **Current focus:** Use classical ML as a diagnostic. Study deep learning and language modeling through implementation and controlled measurements, then focus on inference engines. Keep Deep RL as an independent path. Set game development aside for now.

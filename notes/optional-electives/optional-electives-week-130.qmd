@@ -1,0 +1,322 @@
+---
+id: optional-electives-week-130
+title: MISC30. Tokenizer From Scratch
+status: active
+source_path: optional_electives/week130.md
+---
+# MISC30. Tokenizer From Scratch
+
+- **Course:** [Deep Learning → Post-Training](../deep-learning/README.md)
+- **Arc:** 2 — Attention & Transformers
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Tokenization decides what a model can even represent, yet it is an underrated
+lever most practitioners never touch directly despite its outsized influence on
+sequence length, cost, and what the model can spell. This week you implement
+Byte-Pair Encoding (BPE) by hand, train it on a small corpus, and compare the
+resulting vocabulary size and compression ratio against a production tokenizer
+such as `tiktoken` on identical text. The deliverable is a comparison table plus
+a set of specific divergent-encoding examples that show where your tokenizer and
+the reference disagree and why. This reinforces the Foundations tokenization
+week — only now with a trainer you wrote yourself — and the tokenizer you build
+here is the exact one the Arc 3 pretraining run will consume going forward.
+
+## Prerequisites
+
+- **Attention/transformer intuition** from earlier in this arc (Weeks 5–7): you
+  already know the model sees a sequence of integer token IDs, so tokenization
+  is the boundary between raw bytes and everything you have built so far.
+- **Conceptual familiarity with BPE** at a practical level — the Foundations
+  tokenization week covered the same algorithm from the consumer side. Here you
+  build the *trainer*, not just call `.encode`.
+- **Python fluency**: dictionaries, tuples as keys, `collections.Counter`,
+  generators, and comfort treating text as `bytes`.
+- **No autograd, no GPU, no training loop.** BPE is a deterministic counting
+  algorithm; nothing this week is differentiable.
+
+## Why tokenization is load-bearing
+
+A language model never sees characters. It sees a sequence of integers drawn
+from a fixed vocabulary $V$. The tokenizer is the function
+
+$$\text{encode} : \text{bytes} \rightarrow \{0, 1, \dots, |V|-1\}^{*}$$
+
+and its inverse `decode` must satisfy the **round-trip property** for every input
+$x$:
+
+$$\text{decode}(\text{encode}(x)) = x$$
+
+This single invariant is the backbone of the whole week: a tokenizer that loses
+information silently caps your model's ceiling before training even starts.
+
+Two quantities matter downstream:
+
+- **Vocabulary size** $|V|$ — sets the embedding-table row count and the softmax
+  width. Bigger vocab ⇒ shorter sequences but a fatter output layer.
+- **Compression ratio** — how many raw bytes each token carries on average. For a
+  corpus of $B$ bytes encoded into $T$ tokens,
+
+  $$\text{bytes-per-token} = \frac{B}{T}, \qquad \text{tokens-per-byte} = \frac{T}{B}.$$
+
+  Because attention is $O(T^2)$ in sequence length, a tokenizer that packs more
+  bytes per token directly lowers the FLOPs the Arc 3 run spends per document.
+
+### BPE in one paragraph
+
+Start with a base vocabulary of the 256 possible bytes so that **any** input is
+representable (this guarantees the round-trip property from the start — there are
+no out-of-vocabulary bytes, ever). Then repeatedly: count all adjacent symbol
+pairs across the corpus, find the most frequent pair, mint a new token for it,
+and replace every occurrence of that pair with the new token. Each merge adds one
+row to the vocabulary and shortens the corpus. Stop when you reach the target
+vocab size. The ordered list of merges *is* the learned model — encoding a new
+string just replays those merges in order.
+
+$$|V| = 256 + (\text{number of merges}) + (\text{special tokens})$$
+
+## What you are building
+
+A small, importable tokenizer package with a hand-written trainer, an
+encode/decode pair, save/load of the trained artifact, and a benchmark script
+that produces the comparison table against `tiktoken`.
+
+```
+week08-tokenizer/
+├── README.md
+├── pyproject.toml                # or requirements.txt; deps: tiktoken (compare only), pytest
+├── .gitignore                    # ignore bulky artifacts, and any local corpora you don't own
+├── src/
+│   └── minibpe/
+│       ├── __init__.py
+│       ├── base.py               # Tokenizer protocol/ABC: train/encode/decode/save/load
+│       ├── bpe.py                # the hand-written BPE trainer + codec
+│       ├── metrics.py            # compression ratio, vocab stats, divergence finder
+│       └── cli.py                # `train`, `encode`, `benchmark` entry points
+├── scripts/
+│   ├── train_tokenizer.py        # train on the corpus, write artifact to artifacts/
+│   └── benchmark.py              # produce the comparison table + divergent examples
+├── data/
+│   └── corpus.txt                # small public-domain text (see "Corpus" below)
+├── artifacts/
+│   └── .gitkeep                  # trained vocab/merges land here (git-ignored if bulky)
+└── tests/
+    ├── test_roundtrip.py         # decode(encode(x)) == x on adversarial inputs
+    ├── test_merges.py            # merge selection + determinism
+    └── test_metrics.py           # compression math on known inputs
+```
+
+### Key stub interfaces
+
+The trainer is the heart of the week. Give yourself signatures and leave the
+bodies as `...`/`# TODO` — do not fill these in from a reference implementation;
+deriving the merge loop yourself is the entire point.
+
+```python
+# src/minibpe/base.py
+from __future__ import annotations
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class Tokenizer(Protocol):
+    def train(self, text: str, vocab_size: int, *, verbose: bool = False) -> None:
+        """Learn merges from `text` until the vocabulary reaches `vocab_size`."""
+        ...
+
+    def encode(self, text: str) -> list[int]:
+        """bytes -> token ids, replaying learned merges in order."""
+        ...
+
+    def decode(self, ids: list[int]) -> str:
+        """token ids -> the original string; must round-trip exactly."""
+        ...
+
+    def save(self, path: str) -> None: ...
+    def load(self, path: str) -> None: ...
+```
+
+```python
+# src/minibpe/bpe.py
+Pair = tuple[int, int]
+
+def get_stats(ids: list[int]) -> dict[Pair, int]:
+    """Count adjacent pairs. Consider collections.Counter over zip(ids, ids[1:])."""
+    ...  # TODO
+
+def merge(ids: list[int], pair: Pair, new_id: int) -> list[int]:
+    """Return a copy of `ids` with every occurrence of `pair` replaced by `new_id`."""
+    ...  # TODO: single left-to-right pass, skip the next index after a merge
+
+class BPETokenizer:
+    def __init__(self) -> None:
+        self.merges: dict[Pair, int] = {}      # pair -> new token id (records order)
+        self.vocab: dict[int, bytes] = {}      # id -> byte string (built from merges)
+
+    def train(self, text: str, vocab_size: int, *, verbose: bool = False) -> None:
+        assert vocab_size >= 256
+        # 1. ids = list(text.encode("utf-8"))
+        # 2. for i in range(vocab_size - 256):
+        #      stats = get_stats(ids); pick argmax pair (tie-break deterministically)
+        #      mint new id, record in self.merges, ids = merge(...)
+        # 3. rebuild self.vocab from base bytes + recorded merges
+        ...  # TODO
+
+    def encode(self, text: str) -> list[int]:
+        # Greedy: repeatedly apply the learned merge with the LOWEST id
+        # (earliest learned) until no learned pair remains.
+        ...  # TODO
+
+    def decode(self, ids: list[int]) -> str:
+        # Concatenate self.vocab[id] bytes, then .decode("utf-8", errors="replace").
+        ...  # TODO
+```
+
+```python
+# src/minibpe/metrics.py
+from dataclasses import dataclass
+
+@dataclass
+class CompressionReport:
+    name: str
+    vocab_size: int
+    n_bytes: int
+    n_tokens: int
+    bytes_per_token: float     # n_bytes / n_tokens
+    tokens_per_byte: float     # n_tokens / n_bytes
+
+def compression_report(name: str, text: str, encode) -> CompressionReport:
+    ...  # TODO
+
+def find_divergences(text: str, a_encode, a_decode, b_encode, limit: int = 10):
+    """Yield short substrings where tokenizer A and B segment differently.
+    Compare token boundaries, not ids (ids are not comparable across vocabs)."""
+    ...  # TODO
+```
+
+Two subtleties worth calling out in your own notes:
+
+- **Determinism of merge selection.** When two pairs tie for most-frequent, you
+  must break the tie the same way every run (e.g. lexicographically smallest
+  pair). Otherwise your artifact is non-reproducible and your tests flake.
+- **Encoding is greedy over learned order, not over frequency.** At encode time
+  you apply the merge with the smallest `new_id` available (earliest learned)
+  first — this reproduces exactly the segmentation training would have produced.
+
+## How to build it (milestones)
+
+1. **`get_stats` + `merge` on a toy string.** Hand-check counts on `"aaabdaaabac"`
+   before touching a corpus. This is where most bugs hide.
+2. **`train` loop.** Wire the two primitives into the merge loop; print the chosen
+   pair each step with `verbose=True` and watch the corpus length shrink.
+3. **`encode`/`decode` + round-trip test.** Make `test_roundtrip.py` pass on
+   emoji, mixed scripts, and raw control bytes *before* optimizing anything.
+4. **`save`/`load`.** Persist merges (as ordered pairs) and rebuild `vocab` on
+   load. A reloaded tokenizer must encode identically to the in-memory one.
+5. **Metrics + divergence finder.** Implement the compression math and the
+   boundary-comparison against `tiktoken`.
+6. **Benchmark script.** Produce the table and the divergent-example list.
+
+Suggested scale: base 256 + ~500–1000 merges (target `vocab_size` ≈ 750–1300) on
+a corpus of a few hundred KB to a couple MB. That runs in seconds to a minute of
+pure-Python CPU and is plenty to show the compression trend without the
+$O(|V| \cdot B)$ naive trainer becoming painful.
+
+### Corpus
+
+Use small **public-domain** text you have the right to redistribute — a Project
+Gutenberg book, or a snippet you author yourself. Do not commit scraped or
+copyrighted corpora. Keep `data/corpus.txt` modest and note its source in the
+README.
+
+## Benchmarks (the checkable artifact)
+
+This is the week's demonstrable result. It has two parts.
+
+**Part 1 — Comparison table.** Train your BPE to a target `vocab_size`, then encode
+the same held-out text with both your tokenizer and `tiktoken` (e.g. the `gpt2`
+or `cl100k_base` encoding). Report:
+
+| Tokenizer | Vocab size | Bytes | Tokens | Bytes/token | Tokens/byte |
+| --- | --- | --- | --- | --- | --- |
+| minibpe (yours) | ~1000 | … | … | … | … |
+| tiktoken (`gpt2`) | 50257 | … | … | … | … |
+
+**Expected shape of the result** (not exact numbers): on English prose, your
+~1000-token vocab lands around **~2.5–3.5 bytes/token**; a 50k production vocab
+compresses harder, around **~4 bytes/token**. The *point* is not to beat
+`tiktoken` — you can't, with ~50× fewer tokens — but to show the compression-vs-
+vocab-size trade-off is monotonic and behaves as the math predicts: more merges ⇒
+fewer tokens ⇒ higher bytes/token, with diminishing returns.
+
+**Part 2 — Divergent-encoding examples.** List ~5–10 short substrings where your
+tokenizer and `tiktoken` segment differently, with both segmentations shown.
+Expect divergence on:
+
+- whitespace handling (production tokenizers often fold a leading space into the
+  next token; naive byte-BPE does not unless you add a pre-tokenization rule);
+- rare characters / emoji (yours falls back to raw UTF-8 bytes);
+- numbers and punctuation runs.
+
+A short paragraph explaining *why* each divergence happens is what turns the table
+from a number dump into evidence you understand the algorithm.
+
+**Optional ablation.** Sweep `vocab_size` ∈ {300, 500, 1000, 2000} and plot
+bytes/token vs. vocab size. The curve should rise and flatten — a from-scratch
+reproduction of the qualitative shape of a scaling curve, foreshadowing Week 11.
+
+## How to run and test
+
+```bash
+# install (editable) + the comparison dependency
+pip install -e .            # or: pip install -r requirements.txt
+
+# 1. train the tokenizer -> artifacts/
+python scripts/train_tokenizer.py --corpus data/corpus.txt --vocab-size 1000 \
+    --out artifacts/minibpe.json
+
+# 2. produce the comparison table + divergent examples
+python scripts/benchmark.py --tokenizer artifacts/minibpe.json \
+    --corpus data/corpus.txt --reference gpt2
+
+# 3. tests: round-trip is the non-negotiable one
+pytest -q
+```
+
+Your test suite should assert the invariants, not just happy paths:
+
+- **Round-trip on adversarial input** — emoji, CJK, combining characters, every
+  byte `0..255`, and the empty string.
+- **Determinism** — training twice on the same corpus yields identical `merges`.
+- **Save/load fidelity** — a reloaded tokenizer encodes byte-identically.
+- **Compression math** — `bytes_per_token * tokens_per_byte == 1` (up to float
+  error) and hand-computed counts on a tiny fixed string.
+
+## Handoff to Arc 3
+
+The artifact in `artifacts/minibpe.json` is a real dependency, not a throwaway:
+the Week 9 data pipeline and the Week 11 pretraining runs will call *this*
+`encode` to turn documents into token streams. Freeze the vocabulary once you are
+happy with it — retraining the tokenizer after pretraining starts would silently
+invalidate every downstream token ID.
+
+## Security note
+
+Nothing this week runs untrusted model output or exposes a network service, so
+the surface is small. Still: treat corpus files as untrusted input — never `eval`
+or execute their contents, cap file sizes so a giant input can't exhaust memory,
+and decode bytes with `errors="replace"` rather than crashing on malformed UTF-8.
+Keep any corpus you don't have redistribution rights to out of version control.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only, single machine.** Pure-Python BPE on a few-MB corpus with ~1000
+  merges finishes in seconds to about a minute; no GPU, no accelerator.
+- **\$0.** No hosted LLM API, no cloud compute, no paid dataset. `tiktoken` is a
+  free pip install used only for the comparison.
+- **No subscriptions.** Docker is optional (handy only for a reproducible
+  environment) and not required for any step this week.
+- **Budget:** ~15–20 hours of AI-assisted engineering — most of it in the merge
+  loop, the round-trip edge cases, and writing up the divergence analysis rather
+  than in compute.

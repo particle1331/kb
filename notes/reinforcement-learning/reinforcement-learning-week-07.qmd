@@ -1,0 +1,392 @@
+---
+id: reinforcement-learning-week-07
+title: RL07. REINFORCE (Policy Gradient) From Scratch
+status: active
+source_path: reinforcement-learning/week07.md
+---
+# RL07. REINFORCE (Policy Gradient) From Scratch
+
+- **Course:** [Reinforcement Learning](README.md)
+- **Arc:** 2 — Deep RL
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Policy gradients optimize expected return directly, with no value function
+required — but without a baseline the variance of the gradient estimate is
+severe. This week you build vanilla policy gradient (REINFORCE) on a simple
+control task, then add a value-function baseline and measure the resulting
+variance drop. You compare gradient variance and learning curves directly, with
+and without the baseline. The payoff is first-hand evidence for why almost no
+practical policy-gradient method skips a baseline.
+
+## Prerequisites
+
+- **Week 2 (MDPs and Dynamic Programming)** for the MDP formalism — states,
+  actions, transition dynamics, discounted return. You do not need the DQN line
+  (Guide 5; optional improvements are archived); this is an independent branch of Arc 2.
+- **Expectations and variance.** You should be comfortable reading
+  $\mathbb{E}[\cdot]$ and $\mathrm{Var}[\cdot]$ over random trajectories, and with
+  the idea that a Monte Carlo estimate can be *unbiased* yet *high-variance*.
+- **PyTorch autograd.** You will define a scalar loss whose gradient equals the
+  policy-gradient estimator, and let `.backward()` do the rest. Comfort with the
+  training loops from Foundations carries over directly.
+- **Categorical distributions and log-probabilities.** REINFORCE lives or dies on
+  correctly computing $\log \pi_\theta(a\mid s)$ and its gradient.
+
+## What "optimizing return directly" means
+
+Every value-based method so far (Weeks 3–6) learned a value function and then
+*derived* a policy from it, usually by acting greedily. Policy gradients throw
+that indirection out: you parameterize the policy itself as $\pi_\theta(a \mid s)$
+and push $\theta$ in whatever direction increases expected return. No value
+function is required to *act*.
+
+Define the objective as the expected discounted return of a full trajectory
+$\tau = (s_0, a_0, s_1, a_1, \dots)$ sampled by running the current policy:
+
+$$
+J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\!\left[ R(\tau) \right],
+\qquad
+R(\tau) = \sum_{t=0}^{T} \gamma^{t} r_t .
+$$
+
+We want $\nabla_\theta J(\theta)$ so we can do gradient *ascent*. The obstacle is
+that the expectation is taken over a distribution that itself depends on
+$\theta$ — you cannot just differentiate under the integral naively, because the
+sampling distribution moves as $\theta$ moves.
+
+### The log-derivative trick
+
+The identity that unlocks everything is
+
+$$
+\nabla_\theta p_\theta(\tau) = p_\theta(\tau)\, \nabla_\theta \log p_\theta(\tau),
+$$
+
+which is just the chain rule read backwards ($\nabla \log p = \nabla p / p$).
+Applying it to $J$:
+
+$$
+\nabla_\theta J(\theta)
+= \int \nabla_\theta p_\theta(\tau)\, R(\tau)\, d\tau
+= \int p_\theta(\tau)\, \nabla_\theta \log p_\theta(\tau)\, R(\tau)\, d\tau
+= \mathbb{E}_{\tau \sim \pi_\theta}\!\left[ \nabla_\theta \log p_\theta(\tau)\, R(\tau) \right].
+$$
+
+The turned-back-into-an-expectation form is the whole point: we can now estimate
+the gradient by *sampling* trajectories.
+
+### The policy-gradient theorem and the REINFORCE estimator
+
+The trajectory probability factorizes as
+$p_\theta(\tau) = p(s_0)\prod_t p(s_{t+1}\mid s_t,a_t)\,\pi_\theta(a_t\mid s_t)$.
+The environment terms $p(s_0)$ and $p(s_{t+1}\mid s_t,a_t)$ do not depend on
+$\theta$, so their gradient is zero and the dynamics drop out entirely:
+
+$$
+\nabla_\theta \log p_\theta(\tau) = \sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t).
+$$
+
+This is why policy gradients are *model-free*: you never need the transition
+function. Substituting back and replacing the full-trajectory return with the
+**return-to-go** $G_t = \sum_{k=t}^{T} \gamma^{k-t} r_k$ (rewards before time $t$
+cannot be influenced by action $a_t$, so they contribute only noise) gives the
+REINFORCE estimator:
+
+$$
+\nabla_\theta J(\theta)
+\approx \frac{1}{N} \sum_{i=1}^{N} \sum_{t=0}^{T_i}
+\nabla_\theta \log \pi_\theta(a_t^{i} \mid s_t^{i})\, G_t^{i}.
+$$
+
+Read it as: *increase the log-probability of every action, weighted by how much
+return followed it.* Actions that preceded high return get pushed up; actions that
+preceded low return get pushed down. It is unbiased, and it is notoriously
+high-variance — because $G_t$ is a single-sample Monte Carlo return that can swing
+wildly from episode to episode.
+
+### Baselines: variance reduction without bias
+
+The fix is to subtract a **baseline** $b(s_t)$ that depends on state but *not* on
+the action taken:
+
+$$
+\nabla_\theta J(\theta)
+\approx \frac{1}{N} \sum_{i} \sum_{t}
+\nabla_\theta \log \pi_\theta(a_t^{i} \mid s_t^{i})\, \big(G_t^{i} - b(s_t^{i})\big).
+$$
+
+Two facts make this the central lesson of the week:
+
+- **It stays unbiased.** The subtracted term has expectation zero, because for any
+  baseline that does not depend on the action,
+
+$$
+\mathbb{E}_{a \sim \pi_\theta}\!\left[ \nabla_\theta \log \pi_\theta(a\mid s)\, b(s) \right]
+= b(s)\, \nabla_\theta \sum_{a} \pi_\theta(a\mid s)
+= b(s)\, \nabla_\theta 1 = 0 .
+$$
+
+  So subtracting $b(s)$ changes nothing in expectation — the gradient still points
+  the same way on average.
+
+- **It cuts variance.** Centering the weight $G_t - b(s_t)$ around zero shrinks the
+  magnitude of the per-sample updates. The variance-minimizing baseline is roughly
+  the expected return from that state — i.e. a **value function** $V(s) \approx
+  \mathbb{E}[G_t \mid s_t = s]$. That is exactly the value-function baseline you
+  build and measure this week. The quantity $G_t - V(s_t)$ is an estimate of the
+  *advantage*: how much better this action did than the state's average.
+
+The takeaway you should be able to state from your own numbers by the end:
+REINFORCE without a baseline is correct but so noisy it barely learns; adding a
+value baseline collapses the gradient variance and the learning curve tightens —
+which is why every practical policy-gradient method (A2C next week, PPO in Arc 3)
+carries a baseline.
+
+## What you're building
+
+A minimal, fully-instrumented policy-gradient agent on a classic control task
+(CartPole-v1 from Gymnasium is the reference choice — discrete actions, dense
+reward, fast episodes). Two configurations sharing one code path: **REINFORCE**
+and **REINFORCE + value baseline**. Everything else — network, optimizer,
+seeds, environment — held identical, so any difference you measure is
+attributable to the baseline alone.
+
+### Suggested file structure
+
+```
+week07/
+├── README.md              # this guide
+├── policy.py              # policy network + (optional) value network
+├── sampler.py             # roll out trajectories, compute returns-to-go
+├── reinforce.py           # loss / gradient estimator, with & without baseline
+├── train.py               # training loop, config flags, logging
+├── metrics.py             # gradient-variance estimator, curve logging
+├── plots.py               # learning curves + variance comparison figures
+└── tests/
+    ├── test_returns.py    # returns-to-go correctness
+    ├── test_baseline.py   # baseline leaves gradient unbiased (in expectation)
+    └── test_loss_sign.py  # loss sign / ascent direction sanity
+```
+
+### Stub interfaces
+
+Signatures, not solutions. Fill in the bodies yourself.
+
+```python
+# policy.py
+import torch
+import torch.nn as nn
+
+class PolicyNet(nn.Module):
+    """Maps state -> logits over a discrete action space."""
+    def __init__(self, obs_dim: int, n_actions: int, hidden: int = 128):
+        super().__init__()
+        ...  # small MLP: obs_dim -> hidden -> n_actions
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        """Return raw action logits (shape [..., n_actions])."""
+        ...
+
+    def action_dist(self, obs: torch.Tensor) -> torch.distributions.Categorical:
+        """Wrap logits in a Categorical for sampling + log_prob."""
+        ...
+
+
+class ValueNet(nn.Module):
+    """Optional baseline: maps state -> scalar V(s) estimate."""
+    def __init__(self, obs_dim: int, hidden: int = 128):
+        super().__init__()
+        ...  # MLP -> single output
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        ...  # shape [...], the value estimate
+```
+
+```python
+# sampler.py
+from dataclasses import dataclass
+
+@dataclass
+class Trajectory:
+    obs: "torch.Tensor"        # [T, obs_dim]
+    actions: "torch.Tensor"    # [T]
+    log_probs: "torch.Tensor"  # [T]  (log pi(a_t|s_t) under the sampling policy)
+    rewards: list[float]       # length T
+
+def rollout(env, policy: "PolicyNet") -> Trajectory:
+    """Run one episode to termination; record everything needed for the update."""
+    ...
+
+def returns_to_go(rewards: list[float], gamma: float) -> "torch.Tensor":
+    """G_t = sum_{k>=t} gamma^{k-t} r_k, computed backward. Shape [T]."""
+    ...
+```
+
+```python
+# reinforce.py
+def reinforce_loss(
+    log_probs: "torch.Tensor",     # [T]
+    returns: "torch.Tensor",       # [T]  G_t
+    baseline: "torch.Tensor | None" = None,  # [T]  b(s_t), detached from policy graph
+) -> "torch.Tensor":
+    """
+    Scalar loss whose gradient equals the (negated) policy-gradient estimator,
+    so that optimizer.step() performs gradient ASCENT on J(theta).
+
+    weight = returns - baseline   (if baseline is not None, else returns)
+    loss   = -(log_probs * weight.detach()).mean_or_sum()
+    Decide mean-vs-sum and per-batch normalization deliberately; document it.
+    """
+    ...
+
+def value_loss(values: "torch.Tensor", returns: "torch.Tensor") -> "torch.Tensor":
+    """MSE regression of V(s_t) toward G_t. Trains the baseline, separate optimizer/head."""
+    ...
+```
+
+```python
+# metrics.py
+def gradient_variance(grad_samples: "list[torch.Tensor]") -> float:
+    """
+    Given per-episode (or per-minibatch) flattened gradient vectors, return a
+    scalar summary of their variance across samples (e.g. mean per-parameter
+    variance, or trace of the covariance). Same metric for both configs.
+    """
+    ...
+```
+
+## How to build it
+
+Work in this order — each step is independently testable before the next.
+
+1. **Environment + policy forward pass.** Wire up Gymnasium, confirm
+   `PolicyNet` produces a valid `Categorical`, and sample a random-policy episode
+   end to end. No learning yet — just verify shapes and that episodes terminate.
+
+2. **Returns-to-go.** Implement `returns_to_go` and test it against a
+   hand-computed example (a length-3 reward list with a known $\gamma$). Compute
+   it *backward*; the recursion $G_t = r_t + \gamma G_{t+1}$ is both correct and
+   cheap.
+
+3. **REINFORCE loss and the ascent trick.** Build `reinforce_loss` with no
+   baseline. The subtle part is the sign: PyTorch optimizers *descend*, so define
+   `loss = -(log_prob * weight)` to ascend $J$. Detach the weight — gradients must
+   flow through $\log\pi_\theta$ only, never through the return. Get CartPole
+   learning *at all* here; expect slow, jagged progress.
+
+4. **Add the value baseline.** Add `ValueNet`, train it by regressing $V(s_t)$
+   onto $G_t$ with its own optimizer, and pass the *detached* $V(s_t)$ as the
+   baseline into the same `reinforce_loss`. One flag (`--baseline`) selects
+   between the two configs so they share every other line of code.
+
+5. **Instrument gradient variance.** Before each optimizer step, capture the
+   flattened policy gradient for several independently-sampled episodes at the
+   *same* $\theta$, and feed them to `gradient_variance`. Log this alongside
+   episodic return so both configs are measured identically.
+
+Keep hyperparameters fixed across the two configs. Seed the environment, PyTorch,
+and NumPy, and run several seeds — a single seed will not let you separate the
+baseline's effect from luck.
+
+## The checkable artifact
+
+**Claim to verify:** adding a value-function baseline reduces policy-gradient
+variance and improves learning, *without introducing bias*.
+
+**Methodology.**
+
+- **Controlled comparison.** Two configs — `reinforce` and
+  `reinforce+baseline` — identical in network, optimizer, learning rate, $\gamma$,
+  batch size, and seed schedule. Only the baseline term differs.
+- **Multiple seeds.** Run each config over the same set of $\geq 5$ seeds so you
+  report a mean and a spread, not a lucky curve.
+- **Gradient-variance measurement.** At a fixed set of checkpoints during
+  training, freeze $\theta$, sample $M$ independent episodes, compute the
+  per-episode policy gradient, and record the variance summary from `metrics.py`.
+  Same metric, same $M$, same checkpoints for both configs.
+- **Learning-curve measurement.** Log episodic return (mean over the seeds, with a
+  shaded band for spread) against environment steps or episodes.
+- **Unbiasedness check.** As a test rather than a plot: confirm that in
+  expectation the baseline term contributes zero — e.g. verify numerically that
+  $\mathbb{E}_a[\nabla_\theta \log \pi_\theta(a\mid s)\, b(s)] \to 0$ as sample
+  count grows, so the two estimators agree in mean while differing in variance.
+
+**Expected result shape.**
+
+- A **gradient-variance plot** (variance vs. training progress, both configs on
+  one axis, log-scaled y if needed) where the baseline curve sits clearly and
+  consistently *below* the no-baseline curve — often by a large factor.
+- A **learning-curve plot** (return vs. steps, both configs, mean ± spread) where
+  the baseline config reaches a given return threshold sooner and with a tighter
+  band; the no-baseline config is noisier and slower, and may plateau lower.
+- A one-paragraph writeup stating the measured variance-reduction factor and the
+  step-count difference to threshold, and connecting them: *lower gradient
+  variance → smoother, faster learning*, which is the mechanistic reason baselines
+  are standard. Don't expect exact numbers to match anyone else's — expect the
+  *ordering and shape* to be unambiguous and stable across your seeds.
+
+If the baseline curve does **not** sit below the no-baseline curve, that is a real
+finding pointing at a bug — most commonly a baseline that leaks gradient into the
+policy (forgot to `.detach()`), a value net that isn't actually learning, or a
+variance metric computed at *different* $\theta$ for the two configs.
+
+## How to run and test it
+
+Sketch of the entry points — adapt flag names to your `train.py`:
+
+```bash
+# no baseline
+python train.py --env CartPole-v1 --seeds 0,1,2,3,4 --episodes 1500
+
+# with value baseline
+python train.py --env CartPole-v1 --seeds 0,1,2,3,4 --episodes 1500 --baseline
+
+# produce the two comparison figures from logged runs
+python plots.py --runs runs/ --out figures/
+```
+
+Tests to write and run first (they catch the bugs that silently ruin the
+artifact):
+
+- **`test_returns.py`** — `returns_to_go` on a tiny hand-checked example for a
+  known $\gamma$; confirm the backward recursion matches the closed form.
+- **`test_loss_sign.py`** — feed a synthetic batch where one action clearly
+  yields higher return and confirm one gradient step *raises* that action's
+  probability. This pins down the ascent sign.
+- **`test_baseline.py`** — with a fixed state and policy, sample actions and
+  confirm the empirical mean of $\nabla_\theta \log \pi_\theta(a\mid s)\, b(s)$
+  converges to zero as samples grow (the unbiasedness property), and that the
+  baseline is detached (no grad reaches the value net through the policy loss).
+
+Smoke test: a few dozen CartPole episodes with the baseline on should show
+episodic return trending upward. If it's flat or collapsing, stop and re-check the
+loss sign and the detach before scaling up seeds or episodes.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** CPU is entirely sufficient — CartPole episodes are short and the
+  networks are small MLPs. A free Colab T4 or similar GPU shortens wall-clock time
+  a little but changes nothing about the method or the result.
+- **Cost:** **\$0.** Gymnasium runs locally; there are no hosted API calls
+  anywhere this week.
+- **Subscriptions:** none. No Docker or cloud account required. Budget roughly
+  **15–20 hours** of AI-assisted work end to end, most of it spent getting the
+  loss sign, the detach, and the variance instrumentation exactly right rather
+  than on raw training time.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** CartPole/Gymnasium rollout harness, multi-seed gradient-variance logger, and learning-curve plots.
+- **Inspect or write yourself:** The **score-function / log-derivative trick** ($\nabla_\theta J = \mathbb{E}[\sum_t \nabla_\theta \log \pi_\theta(a_t|s_t)(G_t - b(s_t))]$), reward-to-go $G_t$, and subtracting the value baseline $b(s_t)$.
+- **Break on purpose:** Remove the baseline $b(s_t)$ (and add a constant `+100` to every reward!) — prove mathematically and empirically that the *expected* gradient is unchanged while gradient **variance** explodes and learning stalls!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Andrej Karpathy, [*Deep Reinforcement Learning: Pong from Pixels*](https://karpathy.github.io/2016/05/31/rl/) — legendary intuitive derivation of REINFORCE.
+- OpenAI [*Spinning Up — Intro to Policy Optimization*](https://spinningup.openai.com/en/latest/spinningup/rl_intro3.html).
+
+**Canonical paper / spec (optional 10-min check):**
+- Williams (1992), *Simple Statistical Gradient-Following Algorithms (REINFORCE)* — Equations 1–2 (log-derivative identity).

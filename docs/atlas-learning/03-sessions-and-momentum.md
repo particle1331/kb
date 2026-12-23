@@ -21,8 +21,8 @@ Keep all real session data out of fixtures and sample data out of a new user's d
 
 | View | Rule |
 |---|---|
-| Continue learning | Latest timestamp per school, independent of other schools, shown in local calendar time; deterministic ID tie-break. Show the saved next action and linked lesson. If done, offer the next unfinished lesson, preferring the same course. If none, show “Choose a question” for that school. With no history, use configured `start` or first authored lesson. |
-| Board | One card per authored lesson, not per note, event or syllabus outline. Columns: **Up next**, **Working**, **Review**, **Done**. Unstarted lessons are Up next; the preview alternates courses by default, preserving each course’s lesson order. Expand to see the rest. A card opens its lesson. Drag or use the arrow buttons to reorder Up next; with a filter on, only matching lessons move. Custom order is browser-local, not a curriculum or progress edit. The most recent session phase wins; revisiting can reopen a lesson. |
+| Continue learning | Resume the latest session per school, using the ID to break timestamp ties. After a completed lesson, finish the course and its path. Return from a completed elective to unfinished main work. Never start another elective automatically. With no history, use lesson 1 of the school's configured starting course or first authored course with lessons. |
+| Board | One card per authored lesson, not per note, event or syllabus outline. Columns: **Up next**, **Working**, **Review**, **Done**. Up next shows unstarted lessons in path order, with unchosen paths last. Expand to see the rest. A card opens its lesson. Drag or use the arrow buttons to reorder Up next; with a filter on, only matching lessons move. Custom order is browser-local, not a curriculum or progress edit. The most recent session phase wins; revisiting can reopen a lesson. |
 | Coverage | Distinct lessons marked done / authored lessons in that course. Display counts, not mastery percentages. No penalty for unfinished future outlines, absences or switching schools. |
 | Activity | Last 52 weeks plus current week, using the recorded local date. Count distinct session IDs per day; legend `0 / 1 / 2 / 3+`. Today's cell is identifiable. Future dates are blank. Provide text dates/counts, accessible focus or a compact list equivalent, both themes, and small-screen horizontal scroll. Do not reward commits, builds, generated notes or word counts. |
 | Mastery | Per lesson, show the latest supported independent demonstration, its date and evidence type. A guided attempt may suggest review but never silently upgrades an independent level. Missing evidence is **Unassessed**, not failure. Separate the latest review result from previous demonstrated ability. |
@@ -38,7 +38,7 @@ Use the existing LLM conversation. Request an unseen task, let the learner answe
 | Applied | Independently solved a representative problem or implemented a mechanism, with a check. |
 | Internalized | Independently succeeded on an unfamiliar transfer task at a later session after prior evidence. |
 
-Record only the level demonstrated by a met, independent assessment; use previous sessions to check the later-session condition. A failed or assisted reassessment should make the review need visible without erasing history. A project test corroborates a demonstration; it cannot establish who reasoned through it. Keep the game path free of mandatory assessments.
+Record only the level demonstrated by a met, independent assessment; use previous sessions to check the later-session condition. A failed or assisted reassessment should make the review need visible without erasing history. A project test corroborates a demonstration; it cannot establish who reasoned through it. Keep assessments optional.
 
 ## 4. Small UI surface
 

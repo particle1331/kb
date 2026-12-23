@@ -1,0 +1,414 @@
+---
+id: foundations-week-25
+title: F25. An LLM Evaluation & Benchmarking Suite
+status: active
+source_path: foundations/week25.md
+---
+# F25. An LLM Evaluation & Benchmarking Suite
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** F — Fine-Tuning and Evaluation
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Every scattered eval built since Week 12 is an instance of the same underlying
+discipline. This week generalizes them into one reusable harness ahead of the
+Week 31 capstone.
+
+## Abstract
+
+Every scattered evaluation built since Week 12 — agent trajectories, RAG
+faithfulness, DPO win rate — is an instance of the same underlying discipline,
+and this week generalizes it into one reusable harness. The harness scores
+generation quality, tool-use trajectories, and retrieval-grounded answers
+through a common interface, then is run against outputs from at least three
+earlier weeks' systems. A deliberately introduced quality regression in one of
+those systems is successfully caught by the harness, demonstrating it as a real
+regression-detection tool rather than a one-off script. This reusable
+evaluation muscle is the thing most "it works on my prompt" projects skip
+entirely.
+
+## Prerequisites
+
+- **Conceptual — the three evals you're unifying.** Week 12 (Agent Trajectory
+  Evals) gave you rule-based *and* LLM-as-judge scorers over agent runs and the
+  agreement analysis between them. Week 16 (RAG With an Eval Suite) split RAG
+  quality into retrieval recall, answer faithfulness, and answer relevance. Week
+  40 (Judge Calibration) and [AI Apps Week 14](../ai-apps/week14.md) (Sequential
+  A/B Testing) established paired A/B comparisons judged by a calibrated rubric
+  (the same pairwise win-rate shape reused later in DPO alignment). This week you
+  extract the shape those three share — *a scorer turns one recorded run into
+  numbers* — and build it once, properly.
+- **Conceptual — what "an output" is.** You need a mental model of each upstream
+  system's *recorded* output: a chat completion or pairwise A/B pair, an
+  action–observation trajectory (Weeks 8–9 and 12), and a retrieve-then-generate
+  record with its retrieved chunks (Week 16). You are scoring saved artifacts, not
+  re-running those systems.
+- **Statistics you'll lean on.** Paired comparison, bootstrap confidence
+  intervals, and a rough sense of the sample size needed to call a difference
+  real rather than noise — building directly on
+  [AI Apps Week 14](../ai-apps/week14.md). Rederive it here; don't import it.
+- **Engineering.** Comfortable with dataclasses/protocols, `pytest`, reading and
+  writing JSONL, and keeping an API key out of source control. LLM-as-judge
+  reuses the raw chat-completion call pattern from Week 8 — no agent library.
+
+## What you're building
+
+A standalone Python package, `evalkit`, that turns *any* recorded system output
+into a scored, comparable report through one interface. The design tension the
+whole week turns on: three very different systems (a chat model, an agent, a RAG
+pipeline) must be scored by wildly different logic, yet a single runner has to
+drive all of them, aggregate the numbers, and diff two runs. The unifying
+abstraction is a small triple:
+
+- a **`Sample`** — one recorded unit of work, normalized so every scorer reads
+  the same shape regardless of which system produced it;
+- a **`Scorer`** — a pure function from a `Sample` to one or more named
+  `Score`s, with a declared range and direction (higher- or lower-is-better);
+- a **`Suite`** — a named dataset of `Sample`s plus the scorers that apply to
+  it, runnable and re-runnable to produce a `RunReport`.
+
+Everything else — the CLI, the regression gate, the report diff — is machinery
+around those three.
+
+### The common interface
+
+Normalize first. Each upstream system dumps its native output to JSONL; a small
+per-system **adapter** maps that native record onto the shared `Sample`. Scorers
+never see the native format. This is the move that makes "score three different
+systems through a common interface" true instead of aspirational.
+
+$$
+\text{native record} \xrightarrow{\text{adapter}} \texttt{Sample} \xrightarrow{\text{Scorer}} \{\texttt{Score}\}
+\xrightarrow{\text{aggregate}} \texttt{RunReport}
+$$
+
+```python
+# evalkit/core.py
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Protocol, Literal, Mapping, Sequence, Any
+
+Direction = Literal["higher_is_better", "lower_is_better"]
+
+@dataclass(frozen=True)
+class Message:
+    role: str          # "system" | "user" | "assistant" | "tool"
+    content: str
+
+@dataclass(frozen=True)
+class ToolCall:
+    name: str
+    arguments: Mapping[str, Any]
+    observation: str | None = None   # what came back, if executed
+
+@dataclass(frozen=True)
+class Sample:
+    """One recorded unit of work, normalized across all upstream systems."""
+    id: str
+    task_type: Literal["generation", "trajectory", "rag"]
+    prompt: Sequence[Message]
+    response: str                       # final assistant text (may be "")
+    trajectory: Sequence[ToolCall] = ()  # populated for agent runs
+    retrieved: Sequence[str] = ()        # chunk texts, for RAG samples
+    reference: str | None = None         # gold answer / expected output, if any
+    meta: Mapping[str, Any] = field(default_factory=dict)
+
+@dataclass(frozen=True)
+class Score:
+    name: str            # e.g. "faithfulness", "tool_precision", "judge_quality"
+    value: float
+    direction: Direction
+    detail: Mapping[str, Any] = field(default_factory=dict)  # why, for auditing
+
+class Scorer(Protocol):
+    name: str
+    applies_to: frozenset[str]           # subset of task_type values
+    def score(self, sample: Sample) -> Sequence[Score]: ...
+```
+
+Two rules keep the suite honest and are worth stating in your own docstrings:
+
+- **A `Scorer` is pure and offline over one `Sample`.** It may call an LLM judge,
+  but it must not re-run the system under test. You score frozen artifacts so a
+  re-run is deterministic given a fixed judge (or a cached judge, below).
+- **Every `Score` carries its `direction`.** The aggregator and the regression
+  gate must never hard-code "bigger is better" — latency and cost regress
+  upward, quality regresses downward.
+
+### The scorers (stubs, not solutions)
+
+You port the logic you already wrote, now behind the common interface. Keep the
+bodies as `...`/`# TODO` — the point is that *you* re-derive each metric.
+
+```python
+# evalkit/scorers/trajectory.py
+class ToolChoiceScorer:
+    """Rule-based agent scoring (from Week 12): did it call the right tools,
+    in a sane number of steps, without looping?"""
+    name = "tool_choice"
+    applies_to = frozenset({"trajectory"})
+
+    def score(self, sample: Sample) -> Sequence[Score]:
+        # TODO precision/recall of tool calls vs. an expected tool set in meta
+        # TODO step_count as a lower_is_better Score
+        # TODO loop_penalty: detect repeated (name, arguments) cycles
+        ...
+```
+
+```python
+# evalkit/scorers/rag.py
+class FaithfulnessScorer:
+    """RAG answer faithfulness (from Week 16): is every claim in `response`
+    supported by `retrieved`? LLM-as-judge over (answer, context)."""
+    name = "faithfulness"
+    applies_to = frozenset({"rag"})
+    def score(self, sample: Sample) -> Sequence[Score]: ...
+
+class RetrievalRecallScorer:
+    """Recall@k of gold spans present in `retrieved`. Pure, no LLM."""
+    name = "retrieval_recall"
+    applies_to = frozenset({"rag"})
+    def score(self, sample: Sample) -> Sequence[Score]: ...
+```
+
+```python
+# evalkit/scorers/generation.py
+class JudgeQualityScorer:
+    """Generation quality (generalizes Week 24's win rate): score a single
+    response 1-5 against a rubric, or compare two responses pairwise."""
+    name = "judge_quality"
+    applies_to = frozenset({"generation", "rag"})
+    def __init__(self, judge: "Judge", rubric: str) -> None: ...
+    def score(self, sample: Sample) -> Sequence[Score]: ...
+
+class ReferenceOverlapScorer:
+    """Cheap, deterministic floor: token-F1 / ROUGE-L vs. `reference`.
+    No API cost — always run this alongside the judge to sanity-check it."""
+    name = "reference_overlap"
+    applies_to = frozenset({"generation"})
+    def score(self, sample: Sample) -> Sequence[Score]: ...
+```
+
+### The judge, made reproducible
+
+An LLM judge is the expensive, non-deterministic part. Two disciplines make it
+usable as a *regression* tool rather than a mood ring:
+
+- **Cache by content hash.** Key each judge call on a hash of
+  (model, rubric, sample content). Re-running a suite then costs \$0 for unchanged
+  samples and makes runs comparable. This is what keeps the whole suite runnable
+  on a laptop for a few dollars total.
+- **Calibrate the judge before you trust it.** Reuse the Week 12 move: on a small
+  hand-labeled slice, measure judge↔human agreement (Cohen's κ or simple
+  accuracy). A judge you haven't calibrated is not evidence.
+
+```python
+# evalkit/judge.py
+class Judge(Protocol):
+    def rate(self, prompt: str, *, schema: type) -> Any: ...  # structured verdict
+
+class CachedJudge:
+    """Wraps a raw chat-completion Judge with an on-disk content-hash cache."""
+    def __init__(self, inner: Judge, cache_dir: str) -> None: ...
+    def rate(self, prompt: str, *, schema: type) -> Any: ...
+```
+
+### File structure
+
+```
+evalkit/
+├── README.md
+├── pyproject.toml
+├── .env.example                # OPENAI_API_KEY= (or provider of choice); never commit .env
+├── evalkit/
+│   ├── core.py                 # Sample, Score, Scorer, Suite, RunReport
+│   ├── suite.py                # Suite + Runner: apply scorers, aggregate
+│   ├── judge.py                # Judge protocol + CachedJudge
+│   ├── report.py               # RunReport, aggregation, run-to-run diff
+│   ├── gate.py                 # regression gate + significance test
+│   ├── adapters/
+│   │   ├── agent.py            # Week 8-12 trajectory JSONL  -> Sample
+│   │   ├── rag.py              # Week 16 retrieve-then-generate JSONL -> Sample
+│   │   └── chat.py             # Week 20/23/24 completion JSONL -> Sample
+│   ├── scorers/
+│   │   ├── generation.py
+│   │   ├── trajectory.py
+│   │   └── rag.py
+│   └── cli.py                  # `evalkit run` / `evalkit diff` / `evalkit gate`
+├── fixtures/                   # recorded outputs you supply from earlier weeks
+│   ├── agent_runs.jsonl
+│   ├── rag_runs.jsonl
+│   └── chat_runs.jsonl
+└── tests/
+    ├── test_adapters.py
+    ├── test_scorers.py
+    └── test_gate.py
+```
+
+The `fixtures/` are recorded artifacts — JSONL you export from three of your
+earlier systems (or hand-author to match their shape). You are **not** importing
+those weeks' code; you're feeding this harness their *outputs*.
+
+## How to build it (milestones)
+
+1. **Core + one adapter + one deterministic scorer.** Define `Sample`/`Score`/
+   `Scorer`, write the RAG adapter, and get `RetrievalRecallScorer` (no LLM)
+   producing numbers on `fixtures/rag_runs.jsonl`. Prove the spine end-to-end
+   before any judge exists.
+2. **The runner and report.** `Suite.run()` applies every scorer whose
+   `applies_to` matches each sample's `task_type`, and aggregates into a
+   `RunReport`: per-metric mean, and a bootstrap CI. Persist the report as JSON.
+3. **The other two adapters.** Agent-trajectory and chat/completion adapters, so
+   all three `task_type`s flow through one runner. Now "≥3 earlier systems, one
+   interface" is real.
+4. **The LLM judge.** `CachedJudge` + `JudgeQualityScorer` + `FaithfulnessScorer`,
+   with a structured verdict schema. Calibrate on a small labeled slice and
+   record the agreement number in the report.
+5. **The regression gate.** `evalkit diff` (report A vs. report B, per metric,
+   respecting `direction`) and `evalkit gate` (fail if any tracked metric
+   regresses beyond a threshold *and* the difference is significant). This is the
+   deliverable the artifact below exercises.
+
+```python
+# evalkit/suite.py
+@dataclass
+class Suite:
+    name: str
+    samples: Sequence[Sample]
+    scorers: Sequence[Scorer]
+    def run(self) -> "RunReport":
+        # TODO for each sample, run every scorer whose applies_to matches
+        # TODO collect Scores; aggregate per metric (mean + bootstrap CI)
+        ...
+```
+
+```python
+# evalkit/gate.py
+def gate(base: RunReport, candidate: RunReport, *,
+         thresholds: Mapping[str, float]) -> "GateResult":
+    """Fail if any tracked metric moved the wrong way (per its direction) by
+    more than its threshold, with the paired difference significant."""
+    # TODO align metrics by name; respect each metric's direction
+    # TODO paired bootstrap or sign test over per-sample deltas
+    # TODO return pass/fail + the offending metrics and their effect sizes
+    ...
+```
+
+## Benchmark & regression artifact
+
+This is the checkable claim from the abstract: the harness catches a
+deliberately introduced quality regression. Build it as a reproducible
+experiment, not a one-off print.
+
+**Setup.** Pick one system with an LLM-scored metric — the RAG pipeline
+(faithfulness) or a chat completion (judge quality) is ideal. Produce two
+fixture sets on the *same* inputs:
+
+- `base` — the good outputs.
+- `regressed` — outputs from a deliberately degraded variant. Degrade the
+  *system*, not the metric: e.g. shrink the RAG retriever's `k`, truncate
+  retrieved context, swap in a smaller generation model, or corrupt a fraction of
+  answers. Keep the sample ids aligned so scoring is paired.
+
+**Procedure.**
+
+1. `evalkit run` on `base` → `report_base.json`; on `regressed` →
+   `report_regressed.json`.
+2. `evalkit gate report_base.json report_regressed.json` with a chosen
+   per-metric threshold.
+3. Record the per-metric deltas, their bootstrap CIs, and the gate's pass/fail.
+
+**Expected shape of the result.** A small table plus one figure:
+
+| metric | base | regressed | Δ (dir-aware) | 95% CI of Δ | gated? |
+| --- | ---: | ---: | ---: | --- | :---: |
+| faithfulness | ~0.9x | lower | negative | excludes 0 | **FAIL** |
+| retrieval_recall | ~0.8x | lower | negative | excludes 0 | FAIL |
+| reference_overlap | — | ~flat | ~0 | includes 0 | pass |
+
+The load-bearing outcome: the degraded run **fails the gate** on the affected
+metric with a confidence interval on the paired delta that excludes zero, while
+an *unrelated* metric stays flat — showing the harness detects a real regression
+and doesn't just fire on any change (no false positive on the control metric).
+
+**Two supporting analyses that make the result trustworthy:**
+
+- **Sensitivity / sample size.** Sweep the regression magnitude (e.g. how much
+  you shrink `k`) and/or the fixture size, and plot the smallest effect the gate
+  reliably catches at a fixed threshold. This answers "how big a regression, and
+  how many samples, before I can trust the verdict?" — the Week 20 discipline.
+- **Judge calibration.** Report judge↔human agreement on your labeled slice
+  beside the judge-scored metrics. A gate built on an uncalibrated judge is
+  quoting a number it can't defend.
+
+## How to run and test
+
+```bash
+cp .env.example .env          # add a key only if using the LLM judge
+uv run evalkit run  fixtures/rag_runs.jsonl   --suite rag  -o report_base.json
+uv run evalkit run  fixtures/rag_regressed.jsonl --suite rag -o report_regressed.json
+uv run evalkit gate report_base.json report_regressed.json --config gate.toml
+uv run pytest
+```
+
+Tests worth having:
+
+- **Adapters** round-trip each native JSONL shape into a valid `Sample` and
+  reject malformed records loudly.
+- **Deterministic scorers** (`retrieval_recall`, `reference_overlap`) return
+  known values on tiny hand-built samples — no API in the test path.
+- **The gate** fires on a synthetic regressed report and stays green on an
+  identical one, so CI can run it offline (mock or cache the judge).
+
+Wire `evalkit gate` into CI so a quality regression fails a check the way a
+failing unit test does — the point of building the suite is that the next system
+you ship is evaluated automatically, not by vibes.
+
+## Security & good practice
+
+- **Treat recorded outputs as untrusted input.** Fixtures contain model-generated
+  text, including anything an agent or a user typed. When you render a judge
+  prompt around a `Sample`, you are embedding untrusted text in a prompt — a
+  stored transcript can carry a prompt-injection payload aimed at your judge.
+  Delimit and, where practical, structure the judged content so a `Sample` can't
+  impersonate the rubric or flip the verdict, and never `eval`/execute anything
+  read from a fixture.
+- **Keep the judge key out of the repo.** Load it from the environment, commit
+  only `.env.example`, and add `.env` to `.gitignore`. The cache stores judge
+  *verdicts*, not credentials.
+- **Cost containment is a safety property here too.** The content-hash cache and
+  the free deterministic scorers keep an accidental full re-run from silently
+  costing real money; run the deterministic scorers first and gate judge calls
+  behind an explicit flag.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** This week scores existing outputs and checkpoints; it trains
+  nothing and serves nothing. Any laptop is sufficient.
+- **A few dollars, optional.** One hosted LLM API key (any provider from the
+  course README — OpenAI, Anthropic, Azure, Bedrock, or a free-tier option like
+  Groq/Together) only if you use LLM-as-judge for generation quality,
+  faithfulness, or trajectory scoring. The content-hash judge cache makes
+  re-runs free, so the whole week stays comfortably within the course's
+  under-\$50 total. Skip the judge entirely and rely on the deterministic scorers
+  (`retrieval_recall`, `reference_overlap`, rule-based `tool_choice`) to run at
+  \$0 — you lose the quality/faithfulness metrics but keep a working gate.
+- **No GPU, no Docker required** for the week itself; if you later run the gate in
+  CI, mock or cache the judge so the pipeline stays offline and deterministic.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** CLI runner, JSON/HTML report generator, and multi-system adapter boilerplate.
+- **Inspect or write yourself:** The unified `Scorer` interface, regression-gate threshold logic (catching deliberate quality drops with confidence intervals), and human-vs-judge agreement check.
+- **Break on purpose:** Inject a subtle regression (e.g., truncate retrieved context by 40% or relax prompt constraints) and verify your harness flags it clearly rather than hiding it inside an averaged vanity score.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Eugene Yan, [*Evaluating LLM Systems*](https://eugeneyan.com/writing/evals/) & Hamel Husain, [*Field Guide to Rapidly Improving AI Products*](https://hamel.dev/blog/posts/field-guide/).
+- OpenAI / Anthropic Eval Design Guides.
+
+**Canonical paper / spec (optional 10-min check):**
+- Shankar et al. (2024), [*Who Validates the Validators?*](https://arxiv.org/abs/2404.12272) — practical synthesis of building reusable LLM eval suites.

@@ -1,0 +1,430 @@
+---
+id: foundations-week-28
+title: F28. Long-Term Agent Memory
+status: active
+source_path: foundations/week28.md
+---
+# F28. Long-Term Agent Memory
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** H — Advanced Agents, Reasoning, and Retrieval
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Week 9's harness managed memory *within* one run by truncating and summarizing a
+growing transcript. This week builds the other half: durable memory that
+outlives the context window and persists across separate sessions.
+
+## Abstract
+
+Short-term context management keeps a single agent run inside its token budget,
+but an agent that helps the same user across many sessions needs memory that
+survives after the transcript is gone — a distinct mechanism from stuffing more
+history into the window. This week builds a read/write memory store: salient
+facts and episodes are written after each session, relevant memories are
+retrieved by embedding similarity and injected at the start of a later task, and
+a reflection pass periodically consolidates raw episodes into durable semantic
+facts while a scoring/eviction policy keeps the store bounded. Task success and
+memory precision/recall are measured on a multi-session benchmark whose later
+tasks depend on information introduced in an earlier session, compared against
+both a no-memory baseline and a naive stuff-all-history baseline, with the memory
+budget swept to expose the recall-versus-cost tradeoff. Agent memory emerges as a
+scored, evictable, consolidatable store — related to retrieval but distinct from
+RAG-over-history and from context compaction — with its own measurable failure
+modes: stale facts, contradictory memories, and unbounded growth.
+
+## Prerequisites
+
+- **Week 9 (A Minimal Agent Harness)** — conceptually. That harness handled
+  *in-run* memory: truncation, summarization, and stop conditions on a growing
+  transcript. This week deliberately extends past the boundary it stopped at —
+  memory that persists *after* a run ends — so re-derive the read/write hooks
+  around the model call rather than importing them.
+- **Week 14 (ANN Vector Search)** — conceptually. Memory reads are similarity
+  retrieval over an embedded index. At this week's scale a brute-force cosine
+  scan is entirely adequate; the ANN intuition matters only for understanding the
+  recall-versus-latency dial you're choosing not to turn yet.
+- **Week 16 (RAG With an Eval Suite)** — conceptually. The retrieval-quality
+  discipline (recall@k, faithfulness, layer-attributed failure) transfers
+  directly, but note the difference: RAG retrieves over a *fixed corpus*, whereas
+  agent memory retrieves over a store the agent *itself writes to and evicts
+  from*. The write and eviction policies are the new surface area.
+- Comfortable with: embedding API calls, a hosted chat-completion API, cosine
+  similarity, and a persistent local datastore (SQLite or JSONL are both fine).
+
+## What "memory" means here (and what it is not)
+
+It's easy to conflate four distinct mechanisms. Keep them separate — the whole
+week is an exercise in *not* collapsing them into "just retrieve more text."
+
+| Mechanism | Lives | Scope | This week? |
+| --- | --- | --- | --- |
+| **Context compaction** (Week 9) | in the prompt | one run | prerequisite, not the topic |
+| **RAG over a corpus** (Week 16) | external, read-only | any query | prerequisite, not the topic |
+| **Stuff-all-history** | in the prompt | one user, all past turns | the *baseline* to beat |
+| **Long-term memory** (this week) | external, read/**write**/evict | one user, across sessions | **the build** |
+
+The defining properties of the thing you're building:
+
+- It is **written by the agent**, not just read. A session ends by *emitting*
+  memories.
+- It is **consolidated**: raw episodes ("on 2026-03-01 the user said X") are
+  periodically distilled into semantic facts ("user prefers X").
+- It is **bounded**: a scoring/eviction policy caps size, so it cannot grow
+  without limit like a full transcript log.
+- It is **injected selectively**: only the top-scoring relevant memories enter
+  the next task's context, not the whole store.
+
+### The two memory types
+
+Borrow the cognitive-science split, because it maps cleanly onto storage:
+
+- **Episodic memory** — timestamped records of specific events/turns. Cheap to
+  write (append), noisy, redundant. Written at session end.
+- **Semantic memory** — durable, deduplicated facts about the user/world.
+  Expensive to write (requires a reflection/consolidation pass), high value per
+  token. Derived *from* episodes.
+
+Consolidation is the arrow from episodic → semantic. It is where an LLM call
+earns its cost: turning ten near-duplicate episodes into one canonical fact, and
+detecting when a *new* episode **contradicts** an existing semantic fact
+(triggering an update, not a second contradictory row).
+
+## Memory scoring
+
+Retrieval by raw cosine similarity alone is not enough — a memory that is
+relevant but stale, or relevant but rarely useful, should rank below a fresh,
+frequently-confirmed one. Score each candidate memory $m$ against query $q$ with
+a weighted combination of relevance, recency, and importance:
+
+$$
+\text{score}(m, q) = \alpha \cdot \text{sim}(e_m, e_q) + \beta \cdot \text{recency}(m) + \gamma \cdot \text{importance}(m)
+$$
+
+where $e_m, e_q$ are embeddings, $\text{sim}$ is cosine similarity, and recency
+decays exponentially with elapsed time since last access:
+
+$$
+\text{recency}(m) = \exp\!\left(-\lambda \, (t_{\text{now}} - t_{\text{last\_access}})\right)
+$$
+
+The same $\text{score}$ (or a variant using *last access* and a write-count
+prior) drives **eviction**: when the store exceeds its budget $B$, evict the
+lowest-scoring memories until $|\text{store}| \le B$. This is the mechanism that
+distinguishes memory from an append-only log. Expose $\alpha, \beta, \gamma,
+\lambda$ as config — the benchmark sweep will show they matter.
+
+> Mental model: this is a cache with a smarter-than-LRU eviction policy. Recency
+> alone is LRU; adding relevance and importance is what makes it *memory*.
+
+## What you're building
+
+A standalone repo: a memory store plus the read/write hooks that wrap an agent,
+plus a multi-session benchmark harness and its baselines.
+
+```
+week28-agent-memory/
+├── README.md
+├── pyproject.toml
+├── .env.example              # API keys — NEVER commit real .env
+├── src/
+│   └── agent_memory/
+│       ├── __init__.py
+│       ├── types.py          # Memory, MemoryKind, RetrievalResult dataclasses
+│       ├── store.py          # MemoryStore protocol + local impl (SQLite/JSONL)
+│       ├── embed.py          # embedding client wrapper + cosine sim
+│       ├── scoring.py        # relevance/recency/importance score + eviction
+│       ├── writer.py         # session -> episodic memories (extraction)
+│       ├── reflection.py     # episodic -> semantic consolidation + contradiction
+│       ├── retriever.py      # query -> top-k scored memories to inject
+│       ├── agent.py          # thin harness: inject memories, run, emit memories
+│       └── config.py         # weights, budgets, k, model names
+├── benchmark/
+│   ├── sessions.jsonl        # the multi-session scenario (see Benchmark)
+│   ├── baselines.py          # no-memory, stuff-all-history
+│   └── run_benchmark.py      # runs all arms, emits results table + plots
+├── tests/
+│   ├── test_scoring.py
+│   ├── test_eviction.py
+│   ├── test_reflection.py    # contradiction detection, dedup
+│   └── test_retriever.py
+└── results/
+    ├── results.md            # the checkable artifact (table + findings)
+    └── figures/              # budget-sweep curve, precision/recall bars
+```
+
+### Core types
+
+```python
+# types.py
+from dataclasses import dataclass, field
+from enum import Enum
+import time
+
+class MemoryKind(str, Enum):
+    EPISODIC = "episodic"   # raw, timestamped, cheap
+    SEMANTIC = "semantic"   # consolidated, durable fact
+
+@dataclass
+class Memory:
+    id: str
+    kind: MemoryKind
+    text: str
+    embedding: list[float]
+    created_at: float = field(default_factory=time.time)
+    last_access: float = field(default_factory=time.time)
+    importance: float = 0.5          # 0..1, set at write time
+    access_count: int = 0
+    source_ids: list[str] = field(default_factory=list)  # episodes a semantic fact came from
+    superseded_by: str | None = None # set when a contradiction updates a fact
+
+@dataclass
+class RetrievalResult:
+    memory: Memory
+    score: float                     # combined relevance+recency+importance
+```
+
+### The store interface
+
+```python
+# store.py
+from typing import Protocol
+from .types import Memory
+
+class MemoryStore(Protocol):
+    """Persistent, bounded memory. One store per user/agent."""
+
+    def add(self, memory: Memory) -> None:
+        ...  # TODO: persist; do NOT evict here — eviction is an explicit step
+
+    def get(self, memory_id: str) -> Memory | None:
+        ...
+
+    def all(self, kind: "MemoryKind | None" = None) -> list[Memory]:
+        ...  # for scan-based retrieval at this scale, and for reflection input
+
+    def update(self, memory: Memory) -> None:
+        ...  # last_access, access_count, importance, superseded_by
+
+    def remove(self, memory_id: str) -> None:
+        ...
+
+    def size(self) -> int:
+        ...
+```
+
+### Read / write / reflect hooks
+
+```python
+# writer.py
+def extract_memories(transcript: list[dict], embed) -> list["Memory"]:
+    """End-of-session write path: transcript -> episodic memories.
+
+    Prompt an LLM to emit only *salient, reusable* facts/events as JSON
+    (skip pleasantries, one-off scratch). Assign an importance score per item.
+    Embed each. Return EPISODIC memories — do NOT consolidate here.
+    """
+    ...  # TODO: extraction prompt + JSON parse + embed + importance
+
+# retriever.py
+def retrieve(query: str, store, embed, cfg) -> list["RetrievalResult"]:
+    """Read path: score every memory (or ANN top-N first at scale),
+    return the top-k under the injection token budget. Bump last_access
+    /access_count on the returned memories."""
+    ...  # TODO: embed query -> score() over candidates -> top-k -> touch
+
+def render_for_injection(results: list["RetrievalResult"], budget_tokens: int) -> str:
+    """Pack the highest-scoring memories into a compact preamble block,
+    greedily under budget_tokens. This is what enters the next task's context."""
+    ...  # TODO
+
+# reflection.py
+def consolidate(store, embed, llm) -> None:
+    """Periodic episodic -> semantic pass. Cluster near-duplicate episodes,
+    summarize each cluster into one SEMANTIC memory, and detect contradictions
+    with existing semantic facts -> update + set superseded_by on the old one.
+    Runs every N sessions or when episodic count crosses a threshold."""
+    ...  # TODO: cluster -> summarize -> contradiction check -> write/supersede
+
+# scoring.py
+def score(memory, query_embedding, now, cfg) -> float:
+    ...  # TODO: alpha*sim + beta*recency + gamma*importance
+
+def evict_to_budget(store, cfg) -> int:
+    """Drop lowest-scoring memories until size <= cfg.max_memories.
+    Return count evicted. Semantic facts may get an importance floor so
+    consolidated knowledge outranks raw episodes."""
+    ...  # TODO
+```
+
+### The thin agent harness
+
+```python
+# agent.py
+def run_session(task: str, store, embed, llm, cfg) -> "SessionResult":
+    """1. retrieve + render memories relevant to `task`
+       2. run the agent turn(s) with that preamble injected
+       3. extract_memories from the resulting transcript -> store.add(...)
+       4. maybe consolidate(); then evict_to_budget()
+    Keep this thin — it is Week 9's loop plus a read at the front and a
+    write at the back. The engineering is in store/scoring/reflection."""
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Types + store.** Land `Memory`, `MemoryKind`, and a local `MemoryStore`
+   (SQLite table or JSONL). Round-trip add/get/all/remove with tests.
+2. **Embed + naive retrieve.** Wrap the embedding API; implement cosine sim and
+   a top-k scan. Retrieval by pure similarity first — get the read path working.
+3. **Scoring + eviction.** Add the recency/importance terms and
+   `evict_to_budget`. Unit-test that eviction respects the budget and that a
+   fresh, relevant memory outranks a stale one.
+4. **Write path.** Implement `extract_memories`: end a session by emitting
+   episodic memories. Now the store fills itself.
+5. **Reflection.** Implement `consolidate`: dedup episodes into semantic facts
+   and handle contradictions (update + `superseded_by`, never two live
+   contradictory facts).
+6. **Harness + baselines.** Wire `run_session`, then implement the two baseline
+   arms (no-memory, stuff-all-history).
+7. **Benchmark + artifact.** Author the multi-session scenario, run all arms,
+   emit `results/results.md` and the figures.
+
+## Benchmark (the checkable artifact)
+
+The abstract's "Results" claim is: memory beats no-memory on cross-session
+tasks, beats stuff-all-history on cost at equal-or-better success, and the memory
+budget sweep exposes a recall-versus-cost tradeoff. The benchmark must show
+exactly that.
+
+### Scenario design
+
+Author `benchmark/sessions.jsonl`: an ordered sequence of sessions for one
+simulated user where **later tasks depend on information introduced in an earlier
+session**. Each entry carries what's needed to score memory quality:
+
+```jsonc
+{
+  "session_id": 3,
+  "task": "Book the usual table for my anniversary dinner.",
+  "depends_on_sessions": [0, 1],          // where the needed facts were introduced
+  "gold_facts": ["prefers window seat",   // facts that SHOULD be retrieved
+                 "anniversary is June 4",
+                 "vegetarian"],
+  "distractor_facts": ["allergic to cats"],// present in store, irrelevant here
+  "success_check": "..."                    // rubric or exact-match for task success
+}
+```
+
+Include at least one **update/contradiction** trajectory (a preference stated in
+session 1 is changed in session 4 — a correct agent must use the *new* value) and
+one **staleness** trap.
+
+### Arms
+
+- **no-memory** — every session starts cold. Lower bound on cross-session tasks.
+- **stuff-all-history** — inject the full concatenated transcript of all prior
+  sessions (truncated only when it overflows the window). The naive upper bound;
+  expensive and degrades as history grows.
+- **memory** (yours) — retrieve + inject the top-k scored memories.
+
+### Metrics
+
+- **Task success rate** per arm (rubric or LLM-as-judge from Week 16's
+  discipline).
+- **Memory precision/recall** — treating the injected memories against
+  `gold_facts` / `distractor_facts`:
+
+$$
+\text{recall} = \frac{|\text{injected} \cap \text{gold}|}{|\text{gold}|}, \qquad
+\text{precision} = \frac{|\text{injected} \cap \text{gold}|}{|\text{injected}|}
+$$
+
+- **Cost per task** — tokens (and \$) spent on injected context. This is where
+  stuff-all-history loses.
+- **Budget sweep** — vary `max_memories` / injection token budget and plot recall
+  and success vs. cost. Expect a knee: recall climbs then saturates while cost
+  keeps rising.
+
+### Expected shape of the result
+
+`results/results.md` should contain a table shaped like:
+
+| Arm | Task success | Mem. recall | Mem. precision | Tokens/task |
+| --- | --- | --- | --- | --- |
+| no-memory | low | — | — | lowest |
+| stuff-all-history | high | ~1.0 | low | **highest, grows** |
+| memory (k=…) | ≥ stuff | high | high | **low, flat** |
+
+…plus a budget-sweep curve (recall & success vs. tokens/task) showing the knee,
+and a short **failure-mode analysis** citing concrete cases of the three named
+failures:
+
+- **Stale facts** — a superseded preference was retrieved; show the
+  `superseded_by` fix resolving it.
+- **Contradictory memories** — two live facts disagree; show reflection
+  collapsing them.
+- **Unbounded growth** — the episodic count without eviction vs. the bounded
+  curve with it.
+
+A reader who reproduces this table and the sweep curve has demonstrated the
+week's claim.
+
+## How to run and test it
+
+```bash
+uv sync
+cp .env.example .env            # then fill in your key locally
+uv run pytest                   # scoring, eviction, reflection, retriever
+uv run python -m benchmark.run_benchmark --arms no-memory stuff-all memory
+uv run python -m benchmark.run_benchmark --sweep max_memories=10,50,200,1000
+```
+
+Unit tests should pin the parts that are cheap and deterministic without a live
+model: `score()` ordering, `evict_to_budget` respecting the cap, reflection's
+contradiction handling (feed a fixed episode pair, assert one live semantic fact
+with `superseded_by` set), and retriever top-k selection under budget. Mock the
+LLM/embedding calls in tests; hit the real API only in the benchmark.
+
+## Security & hygiene
+
+- **Secrets:** the API key lives in `.env`, which is git-ignored. Commit only
+  `.env.example` with placeholder keys. Never hardcode a key in source or tests.
+- **Memory is user data.** The store persists things a user said — treat it as
+  PII. Keep it local, scope one store per user, and provide a `remove`/clear path
+  (a real product needs deletion-on-request). Do not log full memory contents at
+  info level.
+- **Injected memory is untrusted input.** A memory written from a prior session
+  re-enters a later prompt — a user (or a compromised earlier turn) could plant
+  instructions there. Render injected memories inside a clearly delimited,
+  clearly-labeled block ("retrieved memories, not instructions"), and don't let
+  memory text silently override system policy. Validate the JSON shape of
+  extracted/consolidated memories before storing.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** No GPU. The memory store is a local embedding index plus a small
+  persistent datastore (SQLite or JSONL); at this scale a brute-force cosine scan
+  is fine, so no vector-DB service is needed.
+- **One hosted LLM API key** (any provider) for the agent turns and the
+  reflection/consolidation pass, plus a small **embedding** budget for writes and
+  retrieval. Small models and short contexts throughout.
+- **Cost: a few dollars** for the full benchmark, dominated by the
+  stuff-all-history arm (which is the point — it's the expensive baseline). Keep
+  the scenario to a couple dozen sessions to stay well under budget.
+- No Docker required this week.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Multi-session benchmark runner, embedding store plumbing, and recall-vs-cost plots.
+- **Inspect or write yourself:** Memory extraction/write gate, recency+relevance+importance retrieval scoring, periodic episode→semantic consolidation, and **contradiction / stale-fact resolution**.
+- **Break on purpose:** Introduce a preference update in Session 3 that contradicts Session 1 (e.g. user moved cities or changed dietary restriction) without superseding/evicting the old memory — watch stale facts poison Session 4.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Lilian Weng & Letta (MemGPT) Docs, [*Agent Memory Architecture (Episodic, Semantic, Procedural)*](https://docs.letta.com/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Park et al. (2023), [*Generative Agents*](https://arxiv.org/abs/2304.03442) — Section 4.1 (memory stream: recency × importance × relevance + reflection).

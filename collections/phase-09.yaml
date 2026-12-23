@@ -1,0 +1,28 @@
+id: phase-09
+title: Phase 9 — Interpretability & Frontier Modalities (Weeks 77–79)
+description: Open the transformer black box and unify vision, audio, and continuous diffusion/flow models into one coherent
+  mental model.
+status: active
+lessons:
+- id: week-077
+  title: Mechanistic Interpretability (Logit Lens, Patching & SAEs)
+  objective: Reading the residual stream, causal vs. correlational probes, superposition & SAEs
+  abstract: Reading the residual stream, causal vs. correlational probes, superposition & SAEs
+  resources: '`Deep Core`'
+- id: week-078
+  title: Vision-Language Models & Multimodal Architecture
+  objective: ViT patches, SigLIP/CLIP alignment, MLP projection, AnyRes tiling & language-prior override
+  abstract: ViT patches, SigLIP/CLIP alignment, MLP projection, AnyRes tiling & language-prior override
+  resources: '`Deep Core`'
+- id: week-079
+  title: Diffusion Models & Flow Matching From First Principles
+  objective: DDPM noise prediction vs. straight Rectified Flow ODEs, Classifier-Free Guidance & DiT
+  abstract: DDPM noise prediction vs. straight Rectified Flow ODEs, Classifier-Free Guidance & DiT
+  resources: '`Deep Core`'
+items:
+- ref: note:deep-learning-week-21
+  lesson: week-077
+- ref: note:deep-learning-week-22
+  lesson: week-078
+- ref: note:deep-learning-week-23
+  lesson: week-079

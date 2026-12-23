@@ -1,0 +1,114 @@
+---
+id: notation
+title: Notation & Mental-Model Reference
+status: active
+source_path: NOTATION.md
+---
+# Notation & Mental-Model Reference
+
+This guide standardizes the mathematical, statistical, and systems notation used across all 100 weeks of [AI Engineering in 100 Weeks](README.md). Keep it open whenever a symbol shows up in a guide.
+
+---
+
+## 1. Tensor & Transformer Shapes
+
+| Symbol | Meaning | Typical Shape / Unit |
+|---|---|---|
+| $B$ | Batch size (number of sequences processed together) | integer |
+| $T$ | Query / target sequence length | integer |
+| $S$ | Source / key-value sequence length (equals $T$ in self-attention; grows per decode step with KV cache) | integer |
+| $V$ or $\|V\|$ | Vocabulary size (number of distinct tokens) | e.g. $32{,}000\text{–}152{,}000$ |
+| $L$ | Number of transformer layers (blocks) | integer |
+| $H$ (or $n_h$) | Number of query attention heads | integer |
+| $H_{\text{kv}}$ | Number of key/value heads (equals $H$ in MHA, $1$ in MQA, $1 < H_{\text{kv}} < H$ in GQA) | integer |
+| $d_{\text{model}}$ | Residual-stream width (embedding dimension) | e.g. $768\text{–}8{,}192$ |
+| $d_h$ (or $d_k$) | Per-head dimension, $d_h = d_{\text{model}} / H$ | typically $64$ or $128$ |
+| $d_{\text{ff}}$ | Feed-forward inner width ($4\,d_{\text{model}}$ for GELU FFN; $\approx \tfrac{8}{3} d_{\text{model}}$ for SwiGLU) | integer |
+| $\mathbf{X}$ | Residual stream activations | $\mathbb{R}^{B \times T \times d_{\text{model}}}$ |
+| $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ | Projected queries, keys, values | $\mathbb{R}^{B \times H \times T \times d_h}$ (or $H_{\text{kv}}, S$ for $\mathbf{K}, \mathbf{V}$) |
+| $\mathbf{M}$ | Additive attention mask ($0$ allowed, $-\infty$ forbidden) | broadcastable to $(B, H, T, S)$ |
+| $\mathbf{z}_t$ | Pre-softmax logits at position $t$ | $\mathbb{R}^{\|V\|}$ |
+| $\Psi$ (or $N$) | Total parameter count of a model | parameters (e.g. $7\times 10^9$) |
+
+**Convention:** Vectors are bold lowercase ($\mathbf{x}, \mathbf{q}$); matrices/tensors are bold uppercase ($\mathbf{W}, \mathbf{Q}$); scalars are italic ($t, \beta, \tau$).
+
+---
+
+## 2. Probability & Information Theory
+
+| Symbol | Formula / Definition | Intuition |
+|---|---|---|
+| $p(y \mid x)$ | Conditional distribution over outputs $y$ given input $x$ | What the model (or true world) believes |
+| $\mathrm{softmax}(\mathbf{z})_i$ | $\dfrac{e^{z_i / \tau}}{\sum_j e^{z_j / \tau}}$ | Converts logits $\mathbf{z}$ to probabilities; temperature $\tau \to 0$ becomes argmax |
+| $H(p)$ | $-\sum_x p(x) \log p(x)$ | **Entropy:** irreducible uncertainty (nats if $\ln$, bits if $\log_2$) |
+| $H(p, q)$ | $-\sum_x p(x) \log q(x)$ | **Cross-entropy:** average code length when coding $p$-draws with model $q$ (standard LM loss) |
+| $D_{\text{KL}}(p \,\|\, q)$ | $\sum_x p(x) \log \dfrac{p(x)}{q(x)} = H(p, q) - H(p) \ge 0$ | **KL divergence:** extra cost of approximating $p$ with $q$. Asymmetric! |
+| $\text{PPL}$ | $\exp\!\big(\text{mean cross-entropy in nats}\big)$ | **Perplexity:** effective branching factor per token |
+| $\text{ECE}$ | $\sum_b \frac{n_b}{N} \lvert \text{acc}(b) - \text{conf}(b) \rvert$ | **Expected Calibration Error:** gap between predicted confidence and empirical accuracy |
+
+**Forward vs. Reverse KL (shows up everywhere):**
+- **Forward KL** $D_{\text{KL}}(p_{\text{data}} \,\|\, q_\theta)$ penalizes $q_\theta(x) \to 0$ wherever $p_{\text{data}}(x) > 0$ → **mode-covering** (MLE pretraining / SFT / standard distillation).
+- **Reverse KL** $D_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})$ penalizes $\pi_\theta(x) > 0$ wherever $\pi_{\text{ref}}(x) \approx 0$ → **mode-seeking** (RLHF / GRPO / variational inference — stays on-support of the reference policy).
+
+---
+
+## 3. Optimization & Automatic Differentiation
+
+| Symbol | Meaning |
+|---|---|
+| $\theta$ | Trainable model parameters |
+| $\mathcal{L}(\theta)$ | Scalar loss function minimized during training |
+| $\nabla_\theta \mathcal{L}$ | Gradient vector $\left(\frac{\partial \mathcal{L}}{\partial \theta_1}, \dots, \frac{\partial \mathcal{L}}{\partial \theta_n}\right)$ |
+| $\bar{v}$ | Adjoint / upstream gradient $\frac{\partial \mathcal{L}}{\partial v}$ propagated backward through a DAG |
+| $\eta$ | Learning rate (step size) |
+| $\lambda_{\text{wd}}$ | Decoupled weight decay coefficient (AdamW) |
+| $r$ | Low-rank adapter rank in LoRA ($\Delta \mathbf{W} = \frac{\alpha}{r}\mathbf{B}\mathbf{A}$) |
+
+---
+
+## 4. Reinforcement Learning & Post-Training
+
+| Symbol | Meaning |
+|---|---|
+| $\mathcal{M} = (\mathcal{S}, \mathcal{A}, P, R, \gamma)$ | Markov Decision Process: states, actions, transition kernel $P(s'\mid s,a)$, reward $R$, discount $\gamma \in [0,1)$ |
+| $\pi_\theta(a \mid s)$ | Parameterized policy (in LLMs: token distribution $\pi_\theta(y_t \mid x, y_{<t})$) |
+| $\pi_{\text{ref}}$ | Frozen reference policy (usually the SFT checkpoint) |
+| $V^\pi(s),\, Q^\pi(s, a)$ | State-value and action-value functions (expected discounted return) |
+| $A^\pi(s, a) = Q^\pi(s,a) - V^\pi(s)$ | **Advantage:** how much better action $a$ is than the policy's average at state $s$ |
+| $\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$ | 1-step Temporal-Difference (TD) error |
+| $\hat{A}_t^{\text{GAE}(\gamma,\lambda)}$ | Generalized Advantage Estimator; $\lambda=0$ is TD(0) (low variance, higher bias), $\lambda=1$ is Monte Carlo (unbiased, high variance) |
+| $\rho_t(\theta) = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}$ | Importance sampling ratio (clipped to $[1-\epsilon, 1+\epsilon]$ in PPO and GRPO) |
+| $\beta$ | KL penalty coefficient controlling how far $\pi_\theta$ may drift from $\pi_{\text{ref}}$ |
+| $r_\phi(x, y)$ | Learned scalar reward model trained with Bradley-Terry pairwise preference loss |
+| $y_w \succ y_l$ | Preferred ("winning") completion $y_w$ over rejected ("losing") completion $y_l$ |
+
+---
+
+## 5. Evaluation & Statistics
+
+| Symbol | Meaning |
+|---|---|
+| $\alpha$ | Type-I error rate (false-positive ceiling, typically $0.05$) |
+| $1 - \beta_{\text{stat}}$ | Statistical power (probability of detecting a true effect of size $\Delta$) |
+| $M_t$ / $E_t$ | Nonnegative supermartingale / **e-process** under $H_0$; $\tilde{p}_t = \min(1, \inf_{s \le t} 1/M_s)$ is an always-valid p-value |
+| $\text{Recall}@k$ | Fraction of relevant items retrieved within the top $k$ results |
+| $\text{MRR}$ | Mean Reciprocal Rank: average of $1/\text{rank}_{\text{first relevant}}$ |
+| $\text{nDCG}@k$ | Normalized Discounted Cumulative Gain (graded, rank-weighted retrieval quality) |
+| $\text{pass}@k$ | Probability at least one of $k$ independent samples passes the verifier |
+| $\kappa$ | Cohen's kappa: chance-corrected inter-annotator / judge-vs-human agreement |
+
+---
+
+## 6. Hardware, Inference & Production Systems
+
+| Term / Symbol | Formula / Unit | Meaning |
+|---|---|---|
+| **FLOPs** | Floating-point operations | Compute work (one matmul $\mathbb{R}^{m\times k} \times \mathbb{R}^{k\times n} \approx 2mkn$ FLOPs) |
+| **Arithmetic Intensity ($I$)** | $\text{FLOPs} / \text{Bytes transferred}$ | Ratios below hardware ridge point $\Rightarrow$ **memory-bandwidth-bound**; above $\Rightarrow$ **compute-bound** |
+| **Ridge Point ($I^*$)** | $\frac{\text{Peak FLOP/s}}{\text{Peak HBM Byte/s}}$ | Hardware crossover (typically ~150–300 FLOP/byte on modern GPUs in BF16/FP16) |
+| **KV Cache Size** | $2 \cdot L \cdot H_{\text{kv}} \cdot d_h \cdot S \cdot \text{bytes}$ per sequence | Factor of $2$ for $\mathbf{K}$ and $\mathbf{V}$; grows linearly with sequence length $S$ and batch $B$ |
+| **TTFT** | Time to First Token (ms) | Dominated by queueing + **prefill** (compute-bound for long prompts) |
+| **ITL / TPOT** | Inter-Token Latency / Time Per Output Token (ms) | Dominated by **decode** weight + KV reads from HBM (memory-bandwidth-bound at small batch) |
+| **Goodput** | Completed req/s meeting latency & correctness SLOs | The metric that actually matters in production (unlike raw throughput) |
+| **Little's Law** | $L = \lambda \cdot W$ | Average concurrency ($L$) = arrival rate ($\lambda$) $\times$ average time in system ($W$) |
+| **RPO / RTO** | Recovery Point / Recovery Time Objective | Max acceptable data-loss window (RPO) and max acceptable downtime (RTO) |

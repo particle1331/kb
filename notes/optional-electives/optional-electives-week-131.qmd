@@ -1,0 +1,500 @@
+---
+id: optional-electives-week-131
+title: MISC31. Building a User Interface with Flet
+status: active
+source_path: optional_electives/week131.md
+---
+# MISC31. Building a User Interface with Flet
+
+- **Course:** [Foundations of AI Engineering](../foundations/README.md)
+- **Arc:** E — Full-Stack & Productionization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+This week opens Arc E by building the surface a system is used through — a real,
+interactive UI — with nothing behind it yet. It is pure frontend: Flet (Flutter
+driven from Python) lets you build a desktop or web app without a JavaScript
+toolchain, so the focus stays on interface design, state, and responsiveness. You
+build it the **declarative** way — Flet's `@ft.component` + observable model, which
+became production-ready in 0.85 and is the default we target at **Flet 0.86** — so
+the UI is a pure function of state and the framework reconciles what changed. It is
+the client half of the full-stack app completed next week.
+
+## Abstract
+
+Designing a whole system means owning the surface it is used through, and the
+fastest way for a Python-first engineer to build that surface is a framework that
+renders real UI without a separate JavaScript stack. This week builds a multi-view
+**declarative** Flet application — a data browser or chat-style client — with the
+parts that actually make an interface work: `@ft.component` functions that return
+UI as a function of state, `@ft.observable` state objects as the single source of
+truth, `ft.use_state` hooks for transient view state, asynchronous event handling
+that keeps the UI responsive while a slow operation runs, and honest loading,
+empty, and error states rather than a frozen window. The interface talks only to a
+mock or local data source this week, cleanly separated behind a data-access layer
+so next week's real backend can drop in without touching the UI. The declarative
+model is near-optimal by default — Flet re-renders only the components subscribed
+to a changed observable and patches only what the reconciler finds different — but
+it is *not automatically* optimal: because subscription is object-level, a
+coarse-grained design re-renders far more than it should. The benchmarks make
+exactly that story measurable: a case where the declarative default is
+suboptimal, how to **profile** it (renders-per-interaction), and the **fix**
+(fine-grained observables and per-item components), compared as the dataset grows;
+plus UI responsiveness measured under a deliberately slowed data source with and
+without async handling. The result is a reusable declarative-UI skill and a
+concrete mental model of client state versus server state — the frontend half that
+the next week completes into a full stack.
+
+## Prerequisites
+
+- **Comfortable Python**: dataclasses, type hints, `Protocol`/`TypedDict`, and
+  `async`/`await` with an event loop. No web, JavaScript, or Flutter experience is
+  assumed — Flet hides all of it.
+- **Conceptually only** (no code reused): the idea that a UI should depend on a
+  *boundary* rather than a concrete backend — you define a `DataSource` protocol
+  here and next week's full-stack app plugs a real database behind it unchanged.
+- **No ML, model, database, or network** is involved this week. This is the entry
+  point to Arc E: you own the surface first, then wire real state behind it.
+- **Async intuition**: why `await`ing slow work (rather than blocking) keeps a UI
+  responsive — the same reflex you'll reuse next week when tokens stream over the
+  network.
+
+## Learning objectives
+
+By the end of this week you should be able to:
+
+- Build a multi-view **declarative** Flet app (list/browser view + detail view)
+  with `@ft.component` functions and `ft.Router` (or a state-driven view switch).
+- Model **application state** as `@ft.observable` objects that are the single
+  source of truth, and keep transient per-component state in `ft.use_state` hooks.
+- Explain how Flet re-renders: a component re-renders when an observable it is
+  **subscribed to** changes, and the reconciler patches only the controls that
+  differ — no manual `update()` calls.
+- Identify where the declarative default is **suboptimal** because subscription is
+  object-level, not field-level — a coarse design re-renders the whole list on a
+  single-item change.
+- **Profile** it by counting renders-per-interaction, and **fix** it with
+  fine-grained observables and per-item components so a single-item change
+  re-renders a single item.
+- Handle events **asynchronously** so a slow data call never freezes the window.
+- Render honest **loading / empty / error / data** states instead of a blank or
+  frozen screen.
+- Hide the data source behind a **data-access layer** so next week's real backend
+  swaps in without touching a single line of UI code.
+- **Measure** two things and report them: renders-per-interaction (coarse vs.
+  fine-grained) as the dataset grows, and UI responsiveness under a slowed source
+  with vs. without async handling.
+
+## Mental model: client state vs. server state
+
+The one idea to internalize this week.
+
+- **Server state** is the source of truth that lives *behind* the data-access
+  layer — this week it's a mock/local file; next week it's a database. It is
+  authoritative, shared, and potentially slow to read.
+- **Client state** is everything the UI needs to render *right now*: the current
+  query, the page of records currently displayed, which item is selected, whether
+  a fetch is in flight, the last error. It is derived from server state but is
+  *not the same thing*, and it changes far more often (every keystroke, every
+  click).
+
+Most UI bugs are a confusion between the two: rendering directly from a slow
+server read (freezes), or letting controls silently become the state store (so
+"what is selected?" has three contradictory answers). The declarative model
+enforces the discipline for you: client state lives in `@ft.observable` objects
+(and `ft.use_state` for transient view state), the UI is a pure function of it, and
+the data-access boundary is the only door to server state — **one client-state
+owner, one data-access boundary, and never the twain shall be conflated.**
+
+## Key concepts & definitions
+
+- **Control.** Flet's unit of UI (`ft.Text`, `ft.TextField`, `ft.ListView`,
+  `ft.Container`, …). Controls form a tree rooted at the `Page`.
+- **`@ft.component`.** A function that takes arguments and **returns** the controls
+  describing the UI for the current state. It does not mutate controls; it returns
+  a fresh tree each render and Flet reconciles it against what is on screen,
+  patching only what changed.
+- **`@ft.observable`.** A decorator (typically on a `@dataclass`) that makes an
+  object's field and collection changes trackable. Assigning `item.title = ...` or
+  `app.items.append(...)` notifies the components subscribed to that object.
+- **Subscription.** A component subscribes to every observable it receives as an
+  argument or holds via a hook. Crucially, the subscription is to the **whole
+  object, not individual fields** — this granularity is the entire performance
+  story of the week.
+- **`ft.use_state(initial)`.** A hook returning `(value, set_value)` for transient
+  state scoped to one component instance (e.g. a row's "editing" flag). Calling the
+  setter re-renders just that component. A plain local variable won't do — it
+  resets every render and setting it triggers nothing.
+- **Reconciliation.** After a component returns a new tree, Flet diffs it
+  field-by-field against the previous one and emits only the deltas — so a
+  `TextField` keeps its cursor and focus across re-renders even though Python hands
+  the framework a brand-new control object.
+- **Renders-per-interaction (the metric we profile).** How many component render
+  functions run in response to one user action. Object-level subscription means a
+  coarse design can make this ≈ $N$ when it should be ≈ $1$.
+- **Coarse vs. fine granularity.** *Coarse:* one component subscribed to one big
+  observable holding the whole collection → any item change re-renders all $N$
+  rows. *Fine:* a per-item `@ft.component` subscribed to its own per-item
+  observable → an item change re-renders one row.
+- **Async event handler.** An `async def` handler that `await`s slow work, yielding
+  to the UI event loop so the window keeps painting.
+- **UI states.** `loading` (fetch in flight → spinner), `empty` (zero results →
+  message), `error` (failed → message + retry), `data` (render results). A frozen
+  window is *none* of these — it's the bug.
+- **Data-access layer.** A narrow interface (a `DataSource` protocol) the UI
+  depends on. The mock satisfies it now; the real backend satisfies it next week.
+  The UI imports the *interface*, never a concrete source.
+
+## The core performance question (what you will actually measure)
+
+**The declarative default is near-optimal — until subscription granularity betrays
+it.** Flet only re-renders components subscribed to a changed observable, and the
+reconciler patches only the controls that differ. So you never hand-write "update
+exactly this control." The catch: **subscription is object-level**. If a single
+coarse component subscribes to one big observable that holds the whole collection,
+then changing *one* item is a change to that object, and the entire subtree
+re-renders — even though one row changed.
+
+Let $N$ be the number of rows displayed. Under a **coarse** design a single-item
+change re-renders and reconciles all $N$ rows:
+
+$$
+T_\text{coarse}(N) = a\,N + b
+$$
+
+Under a **fine-grained** design — a per-item `@ft.component` subscribed to its own
+per-item observable — the same change re-renders exactly one row:
+
+$$
+T_\text{fine}(N) = a' + b'
+$$
+
+so the speedup grows roughly linearly with the dataset:
+
+$$
+S(N) = \frac{T_\text{coarse}(N)}{T_\text{fine}(N)} \approx \frac{a\,N}{a'}.
+$$
+
+**The framework-independent metric is renders-per-interaction** — how many render
+functions run for one edit. Coarse ≈ $N$; fine ≈ $1$. Wall-time confirms it, but
+the render count is the thing you actually control, and it's what a profiler shows.
+
+**How to profile.** Instrument each render with a counter (increment a module-level
+`Counter` at the top of every `@ft.component`). Perform one single-item mutation
+and read the counts: the coarse design shows ≈ $N$ renders, the fine one ≈ $1$.
+That number *is* the diagnosis.
+
+**The fix.** Push state and subscription down to the item:
+
+1. Give each item its own `@ft.observable` (an `Item`, not a field inside one giant
+   blob).
+2. Render each with its own `@ft.component` that receives *that* item — so it
+   subscribes to one item and re-renders only when that item changes.
+3. Keep transient view state (is-editing, input buffer, selection highlight) in
+   `ft.use_state` **local to the row**, not on the shared observable — otherwise a
+   per-row toggle mutates shared state and re-renders siblings.
+4. Keep collection-structure state (the list itself) separate: add/remove
+   re-renders the list container, but editing a field re-renders only its row.
+
+**Responsiveness under a slow source.** Let $D$ be a fetch duration and
+$\tau \approx 16.7\text{ms}$ one frame at 60 fps. A **synchronous** handler blocks
+the UI thread for the whole fetch, so worst-case interaction latency is
+$L_\text{sync} \approx D$. An **async** handler `await`s and yields, so latency
+stays bounded by a frame regardless of $D$:
+
+$$
+L_\text{async} \le \tau \ll D.
+$$
+
+Concrete metric — a **heartbeat**: a counter incremented on every frame while a
+fetch of duration $D$ runs. Sync handling ticks ≈ 0 times (frozen); async ticks
+≈ $D/\tau$ times (smooth). That tick count *is* the responsiveness measurement.
+
+## Architecture & file structure
+
+You choose the concrete app (a **data browser** over local records, or a
+**chat-style client** over canned messages) — the structure is the same. Suggested
+layout (build it yourself; nothing here is provided):
+
+```
+week17/
+├── README.md
+├── pyproject.toml
+├── .env.example
+├── src/
+│   └── ui_week17/
+│       ├── __init__.py
+│       ├── app.py              # entry: ft.run(main); main calls page.render(AppView)
+│       ├── state.py            # @ft.observable state: App (collection) + Item (per-row)
+│       ├── components/
+│       │   ├── app_view.py     # root component: search + list + detail
+│       │   ├── row.py          # per-item @ft.component (fine-grained subscription)
+│       │   └── status.py       # loading / empty / error components
+│       └── data/
+│           ├── __init__.py
+│           ├── access.py       # DataSource protocol (the boundary)
+│           └── mock.py         # in-memory / JSON-file implementation
+├── bench/
+│   ├── granularity.py          # renders-per-interaction + latency: coarse vs. fine
+│   └── async_demo.py           # heartbeat under slow source: sync vs. async
+├── results/                    # generated CSVs + plots (the benchmark output)
+└── tests/
+    ├── test_state.py
+    └── test_data.py
+```
+
+## Interfaces to implement
+
+These are **skeletons** — signatures, types, and docstrings, with bodies left as
+`...` on purpose. Fill them in yourself; the point is to build the logic, not read
+it. Target **Flet 0.86** (`@ft.component`, `@ft.observable`, `ft.use_state`,
+`page.render(...)`, `ft.run(...)`); exact APIs may shift by version — check the docs.
+
+**The data-access boundary** (`data/access.py`). Keep it awaitable now so a real
+network backend drops in next week unchanged:
+
+```python
+from typing import Protocol, Sequence, TypedDict
+
+class Record(TypedDict):
+    id: str
+    title: str
+    body: str
+    # ...add whatever fields your browser/chat item needs
+
+class DataSource(Protocol):
+    async def list(
+        self, *, query: str = "", limit: int = 50, offset: int = 0
+    ) -> Sequence[Record]:
+        """Return a page of records matching `query`. Awaitable by design."""
+        ...
+
+    async def get(self, record_id: str) -> Record | None:
+        """Fetch a single record, or None if absent."""
+        ...
+```
+
+**The mock source** (`data/mock.py`) implements `DataSource` over an in-memory list
+or a bundled JSON file, and can inject an artificial delay so `async_demo.py` has
+something slow to await:
+
+```python
+class MockSource:  # structurally satisfies DataSource
+    def __init__(self, records: list[Record], *, delay_s: float = 0.0) -> None:
+        ...
+
+    async def list(self, *, query="", limit=50, offset=0) -> Sequence[Record]:
+        # await asyncio.sleep(self._delay_s) to simulate a slow backend
+        # filter by `query`, then slice [offset:offset+limit]
+        ...
+
+    async def get(self, record_id): ...
+```
+
+**Observable state** (`state.py`) is the single source of truth. Note the two
+levels: a per-row `Item` and a collection `App`. The split is deliberate — it is
+what makes the fine-grained benchmark possible:
+
+```python
+from dataclasses import dataclass, field
+from typing import Literal
+import flet as ft
+
+Status = Literal["idle", "loading", "empty", "error", "data"]
+
+@ft.observable
+@dataclass
+class Item:
+    id: str
+    title: str
+    body: str
+    # Editing a field here notifies only components subscribed to THIS item.
+
+@ft.observable
+@dataclass
+class App:
+    query: str = ""
+    items: list[Item] = field(default_factory=list)
+    selected_id: str | None = None
+    status: Status = "idle"
+    error: str | None = None
+
+    async def search(self, source: "DataSource", query: str) -> None:
+        # 1) self.status = "loading"           -> subscribers re-render (spinner)
+        # 2) try: records = await source.list(query=query)
+        #        self.items = [Item(**r) for r in records]
+        #        self.status = "empty" if not records else "data"
+        #    except Exception as e: self.status, self.error = "error", str(e)
+        ...
+```
+
+**Components** consume state and return UI. The per-item `Row` is the whole point:
+it subscribes to *one* `Item`, so editing that item re-renders only that row:
+
+```python
+@ft.component
+def Row(item: Item, *, selected: bool, on_select) -> "ft.Control":
+    """Render one row/message. Subscribes to `item` only — a change to this item
+    re-renders just this component, not the whole list."""
+    ...
+
+@ft.component
+def AppView() -> "list[ft.Control]":
+    """Root component. Holds the App observable via use_state, renders the search
+    box, the list (one Row per item), the detail pane, and the status states."""
+    app, _ = ft.use_state(App(...))
+    ...
+
+@ft.component
+def render_status(app: App) -> "ft.Control":
+    """Return the spinner / empty message / error+retry control for non-data
+    states; render the list only when app.status == 'data'."""
+    ...
+```
+
+**The benchmark variants** (`bench/granularity.py`) implement the *same* list two
+ways so you can measure the gap:
+
+```python
+# COARSE: one component subscribed to the whole App renders every row inline.
+#         A single-item field change re-renders all N rows.  -> ~N renders
+@ft.component
+def CoarseList(app: App) -> "ft.Control": ...
+
+# FINE: a per-item Row @ft.component subscribed to each Item.
+#       A single-item field change re-renders exactly one row. -> ~1 render
+@ft.component
+def FineList(app: App) -> "ft.Control": ...
+```
+
+## Build it in milestones
+
+You choose the concrete app; the milestones are the same.
+
+1. **Static shell.** `AppView` returns a hard-coded list view and a detail view,
+   with routing (`ft.Router` / `ft.Route`) or a state-driven view switch. Wire
+   `main` to `page.render(AppView)` and launch with `ft.run(main)`. No observables
+   yet — just prove the layout and navigation.
+2. **Observable state.** Model `App` and `Item` as `@ft.observable`. Move every
+   piece of client state out of the controls and into them. Drive the search box
+   and selection by mutating state; components read from it and re-render
+   automatically.
+3. **Fine-grained components.** Extract a per-item `Row` `@ft.component` subscribed
+   to its own `Item`. Keep transient view state (editing flag, input buffer) in
+   `ft.use_state` local to the row. Confirm that editing one item re-renders only
+   that row (you'll benchmark this next).
+4. **Data-access layer.** Introduce the `DataSource` protocol and `MockSource`. The
+   UI now calls `app.search(source, query)`; nothing in the components knows where
+   records come from.
+5. **Async + honest states.** Make handlers `async`, add `delay_s` to the mock, and
+   render loading/empty/error/data explicitly. The window must stay live while a
+   fetch runs.
+6. **Benchmark & report.** Implement `bench/granularity.py` and
+   `bench/async_demo.py`, produce the CSVs/plots in `results/`, and write up the
+   two findings in this README.
+
+## Benchmarks
+
+Two measurements, each a script that writes a CSV + plot to `results/` and a short
+interpretation in this README.
+
+**A. Suboptimal-by-default → profile → fix** (`bench/granularity.py`). Build the
+same list two ways — **coarse** (one component subscribed to the whole `App`
+renders all rows) and **fine** (a per-item `Row` subscribed to each `Item`). For
+$N \in \{100, 500, 1000, 5000, 10000\}$ items, perform a single-item field change
+and record, over $K$ trials (report the median): **renders-per-interaction** (via
+render counters) and **latency** (ms).
+
+```text
+for N in sizes:
+    build App with N items
+    (A) coarse : mutate ONE item.title, measure renders + latency
+    (B) fine   : mutate ONE item.title, measure renders + latency
+    record median renders and latency (ms) for A and B
+```
+
+Expected shape: coarse renders ≈ $N$ and latency rises ~linearly in $N$; fine
+renders ≈ $1$ and latency stays roughly flat; the speedup $S(N)$ grows with $N$.
+Plot both curves, report the $N$ at which coarse crosses a 16.7 ms (one-frame)
+budget while fine has not, and write up: the **symptom** (a large list feels laggy
+on every edit), the **diagnosis** (render counter shows ≈ $N$ renders per
+single-item change because subscription is object-level), and the **fix** (per-item
+observable + per-item component; transient state in `use_state`).
+
+**B. Responsiveness under a slow source** (`bench/async_demo.py`). With the mock's
+`delay_s = D` (e.g. 1.0 s), run a fetch under a **synchronous** handler and an
+**async** handler, counting heartbeat ticks (frames painted) during the fetch:
+
+| handler | expected heartbeat ticks during a fetch of duration $D$ |
+| ------- | -------------------------------------------------------- |
+| sync    | ≈ 0 (window frozen)                                     |
+| async   | ≈ $D / \tau$ (window stays smooth)                     |
+
+Report the measured tick counts for both, confirming the async handler keeps the
+UI responsive while the sync one freezes it.
+
+## Testing
+
+- `test_state.py`: `App.search()` transitions `idle → loading → data` on success,
+  `→ empty` on zero results, and `→ error` on a raising source; mutating a single
+  `Item` notifies only components subscribed to that item (assert notify/render
+  counts, not the whole list); `selected_id` updates correctly. Drive the state
+  objects headlessly — no window needed.
+- `test_data.py`: `MockSource.list` filters by `query`, honors `limit`/`offset`
+  paging, and `get` returns `None` for a missing id.
+- These are logic tests, not smoke tests — assert the state machine, subscription
+  granularity, and paging behavior, not merely "it ran."
+
+## Setup & run
+
+Flet installs from PyPI and runs as a native desktop window or a local web app; no
+JavaScript toolchain, account, or cloud resource is involved. Pin **Flet 0.86**.
+
+```bash
+# from within courses/foundations/week17/
+uv sync                       # or: pip install 'flet[all]'
+uv run flet run               # launch as a desktop window
+uv run flet run --web         # or launch as a local web app
+uv run python bench/granularity.py
+uv run python bench/async_demo.py
+uv run pytest
+```
+
+Your entry point calls `ft.run(main)`, and `main` mounts the root component with
+`page.render(AppView)`. `.env.example` holds only cosmetic config (window size,
+mock dataset size, injected `DELAY_S`) — there are no secrets this week.
+
+## Exercises
+
+- Debounce the search box so a fetch fires after typing pauses, not per keystroke.
+- Add keyset-style "load more" paging over the mock and keep scroll position stable.
+- Add a "slow mode" toggle in the UI that changes `delay_s` live, so the freeze
+  (sync) vs. smooth (async) difference is visible by hand, not only in the benchmark.
+- Add a live render-counter overlay (increment per `@ft.component`) so you can watch
+  the coarse-vs-fine difference by hand as you edit, select, and search.
+
+## References
+
+- Flet documentation — *Declarative vs Imperative*, components (`@ft.component`),
+  observables (`@ft.observable`), hooks (`ft.use_state`), and `ft.Router`.
+- Flet reconciliation / auto-update — how a returned control tree is diffed and
+  only the deltas are sent to the client.
+- Flutter's declarative UI / widget model (the renderer underneath Flet).
+- "UI thread vs. event loop" and the 60 fps / 16.7 ms frame budget as a
+  responsiveness yardstick.
+
+## Hardware, cost & subscriptions
+
+- **Hardware**: any laptop, **CPU-only** — no GPU. Flet renders a native desktop
+  window (or a local web app) with no separate JavaScript toolchain, account, or
+  cloud resource.
+- **Cost**: **$0**. Flet installs from PyPI; everything (app, benchmarks, tests)
+  runs locally. No rented GPU, no hosted LLM API, no Docker this week.
+- **Subscriptions / keys**: **none**. This week executes no model output and calls
+  no external service, so there are no secrets to manage. Keep an `.env.example`
+  (window size, mock dataset size, injected `DELAY_S`) and never commit a real
+  `.env`; the habit carries into the weeks that *do* hold API keys.
+- **Pin**: **Flet 0.86** — the declarative `@ft.component` + `@ft.observable` model
+  went production-ready in 0.85; earlier versions won't have the APIs this guide
+  targets.

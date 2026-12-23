@@ -1,0 +1,435 @@
+---
+id: deep-learning-week-09
+title: DL09. A Real Data Pipeline
+status: active
+source_path: deep-learning/week09.md
+---
+# DL09. A Real Data Pipeline
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 3 — Pretraining Pipeline
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Data-pipeline bugs silently cap model quality more often than architecture bugs
+do, and they are far harder to notice once a run is underway: the loss still
+goes down, the shapes still line up, and nothing crashes. This week builds the
+streaming dataloader the Arc 3 pretraining run will actually use — one that
+packs variable-length sequences into dense training blocks, shuffles at scale
+without ever holding the full corpus in memory, and detects near-duplicate
+documents before they teach the model to memorize. Two measurements make the
+gains concrete: a throughput benchmark comparing sequence packing against naive
+padding (tokens/second and wasted-token fraction), and a deduplication rate
+measured against a corpus seeded with a known number of near-duplicates. This
+unglamorous layer decides whether the pretraining run in Arc 3 is even measuring
+what it appears to measure.
+
+## Prerequisites
+
+- **Tokenization as a byte-to-id contract** — conceptually from Foundations Week 3.
+  This week consumes *already-tokenized* id streams; you should be
+  comfortable with the idea that a document becomes a `list[int]` and that a
+  special `eos`/`bos` id marks document boundaries.
+- **What the model expects to be fed** — conceptually from Week 7 (The Full
+  Transformer Block). A causal LM trains on fixed-length blocks of token ids where
+  the target is the input shifted by one; the dataloader's job is to manufacture
+  those blocks cheaply and correctly.
+- **Comfort with Python iterators/generators**, `numpy` memory-mapped arrays, and
+  basic hashing. No autograd or GPU is required to build or benchmark this week.
+- **Reservoir/streaming intuition** helps but is re-derived below; no prior week
+  code is needed.
+
+## Why this week is not busywork
+
+A transformer never sees your corpus. It sees a stream of fixed-length integer
+blocks. Everything between "a directory of text shards" and "a batch of
+`(B, T)` token ids on the device" is the pipeline, and it fails quietly in three
+ways:
+
+1. **Padding waste.** If you pad every document to the block length, a corpus of
+   short documents spends most of its FLOPs multiplying by zero. The model trains
+   on far fewer *real* tokens per wall-clock hour than the GPU utilization graph
+   suggests. Packing removes the waste but must respect document boundaries or it
+   silently trains the model to attend across unrelated documents.
+2. **Correlated batches.** If you don't shuffle well, consecutive steps see
+   adjacent, topically-correlated chunks. Gradient estimates become biased over
+   short windows, and the loss curve looks fine while the model overfits to
+   document order. True global shuffling is easy in memory and impossible once the
+   corpus doesn't fit; you need an *approximate* shuffle that is provably close
+   enough.
+3. **Duplication.** Web-scraped corpora contain the same paragraph hundreds of
+   times. Duplicates inflate perplexity gains that are really memorization, and —
+   critically for later weeks — they leak across any train/eval split you make.
+   Exact-match dedup is trivial and misses ~everything; you need *near*-duplicate
+   detection.
+
+Your artifact this week proves you fixed (1) and (3) with numbers, and (2) by
+construction.
+
+## What you're building
+
+A small, importable library plus two benchmark scripts. Nothing here needs a GPU;
+everything is CPU-bound I/O and hashing.
+
+```
+week09-data-pipeline/
+├── README.md
+├── pyproject.toml                # or requirements.txt: numpy, xxhash, tqdm, pytest
+├── .env.example                  # only if you add optional remote-shard fetching
+├── data/
+│   ├── raw/                      # tiny text corpus you provide (gitignored)
+│   └── shards/                   # tokenized .bin shards produced by prepare.py
+├── src/
+│   └── datapipe/
+│       ├── __init__.py
+│       ├── tokenize_shards.py    # text -> tokenized memmap shards (versioned ids)
+│       ├── packing.py            # sequence packing vs padding collators
+│       ├── shuffle.py            # shard shuffle + streaming reservoir buffer
+│       ├── dedup.py              # MinHash + LSH near-duplicate detector
+│       ├── dataset.py            # StreamingBlockDataset tying it all together
+│       └── metrics.py            # padding-waste, throughput, dedup precision/recall
+├── scripts/
+│   ├── prepare.py                # build shards from data/raw, optionally inject dupes
+│   ├── bench_throughput.py       # packed vs padded: tokens/sec + waste fraction
+│   └── bench_dedup.py            # dedup rate vs known injected duplicates
+└── tests/
+    ├── test_packing.py
+    ├── test_shuffle.py
+    └── test_dedup.py
+```
+
+You supply your own toy corpus in `data/raw/` — a few MB of public-domain text
+(e.g. a handful of Project Gutenberg books) is plenty. Keep it out of git.
+
+## Core concepts and the math that earns its place
+
+### Sequence packing
+
+Let a corpus be documents $d_1, \dots, d_N$ with token lengths $\ell_1, \dots,
+\ell_N$, and let $T$ be the training block length. **Naive padding** turns each
+document into $\lceil \ell_i / T \rceil$ blocks, padding the last partial block.
+The fraction of positions that are padding (pure waste) is
+
+$$
+w_{\text{pad}} = 1 - \frac{\sum_i \ell_i}{T \sum_i \lceil \ell_i / T \rceil}.
+$$
+
+For a corpus of short documents ($\ell_i \ll T$) this approaches $1 - \bar\ell/T$,
+which can be **90 %+ wasted** at $T = 1024$.
+
+**Packing** concatenates the token stream (with an `eos` id between documents) and
+cuts it into contiguous $T$-length blocks:
+
+$$
+\text{stream} = d_1 \,\|\, \text{eos} \,\|\, d_2 \,\|\, \text{eos} \,\|\, \cdots,
+\qquad
+\text{block}_k = \text{stream}[kT : (k+1)T].
+$$
+
+Now waste is only the final partial block: $w_{\text{pack}} \le T / (\sum_i
+\ell_i + N)$, effectively $0$ at scale. The cost is that a block may span a
+document boundary. Two correct options:
+
+- **Boundary-agnostic (simplest):** allow crossing; the `eos` token teaches the
+  model that a new document started. This is what GPT-style pretraining does.
+- **Attention-masked packing (stretch):** build a block-diagonal attention mask
+  so tokens never attend across the `eos`. Note where you'd thread this mask into
+  the Week 7 block, but you are not required to implement the masked attention
+  here — just emit the segment ids that a masked attention would consume.
+
+Your packer must at minimum emit blocks plus, optionally, `segment_ids` marking
+which document each position belongs to.
+
+### Approximate streaming shuffle
+
+You cannot `random.shuffle` a list you can't hold. Two composable tricks give a
+near-uniform permutation in $O(1)$ extra memory relative to a buffer:
+
+1. **Shard-level shuffle.** Split the tokenized corpus into $S$ shards. At the
+   start of each epoch, shuffle the *order of shards* (cheap: $S$ integers) and,
+   independently, the block order *within* each shard.
+2. **Reservoir/window buffer.** Stream blocks into a fixed buffer of size $B$;
+   each step, yield a uniformly random element from the buffer and refill from the
+   stream. As $B \to \infty$ this approaches a true global shuffle; for finite $B$
+   the probability that two blocks originally $k$ apart remain within a window
+   shrinks geometrically, so a buffer of a few thousand blocks already decorrelates
+   short-range order.
+
+Quantify decorrelation with the lag-1 autocorrelation of a per-block signal
+(e.g. shard-of-origin id) before vs. after shuffling; it should collapse toward
+$0$.
+
+### Near-duplicate detection (MinHash + LSH)
+
+Exact dedup hashes whole documents and catches only byte-identical copies.
+Near-dup detection estimates **Jaccard similarity** of shingle sets. Represent
+document $d$ as its set $A_d$ of $n$-gram shingles (word or token $n$-grams). For
+two documents,
+
+$$
+J(A, B) = \frac{|A \cap B|}{|A \cup B|}.
+$$
+
+A single MinHash with random hash $h$ satisfies the defining identity
+
+$$
+\Pr[\min_{x \in A} h(x) = \min_{y \in B} h(y)] = J(A, B),
+$$
+
+so a signature of $m$ independent MinHashes estimates $J$ with standard error
+$\approx \sqrt{J(1-J)/m}$. **LSH banding** turns similarity into candidate
+retrieval: split the $m$ hashes into $b$ bands of $r$ rows ($m = br$). Two
+documents collide in at least one band with probability
+
+$$
+P_{\text{collision}}(J) = 1 - \bigl(1 - J^{\,r}\bigr)^{b},
+$$
+
+an S-curve with threshold near $t \approx (1/b)^{1/r}$. Pick $(b, r)$ so the
+curve rises sharply just below your target similarity (e.g. $t \approx 0.8$), then
+only verify candidate pairs that share a band — turning an $O(N^2)$ comparison
+into near-linear work.
+
+## Stub interfaces
+
+These are shells. Fill the bodies yourself; do not treat the `...` as pseudocode
+to paste around.
+
+```python
+# src/datapipe/packing.py
+from dataclasses import dataclass
+from typing import Iterator, Iterable
+
+@dataclass
+class Block:
+    tokens: list[int]            # length == block_size
+    segment_ids: list[int] | None  # per-position doc id, or None if boundary-agnostic
+
+def pad_collate(docs: Iterable[list[int]], block_size: int, pad_id: int) -> Iterator[Block]:
+    """Naive baseline: one (or more) padded blocks per document.
+
+    Yields blocks where each document starts fresh; the tail is padded with
+    `pad_id`. Used only as the throughput/​waste baseline to beat.
+    """
+    ...  # TODO: emit ceil(len/block_size) blocks per doc, pad the last
+
+def pack_collate(
+    docs: Iterable[list[int]], block_size: int, eos_id: int, emit_segments: bool = False
+) -> Iterator[Block]:
+    """Concatenate an eos-separated token stream and cut into block_size chunks.
+
+    Must be streaming: never materialize the whole concatenation in a list.
+    """
+    ...  # TODO: rolling buffer; flush a Block whenever it reaches block_size
+```
+
+```python
+# src/datapipe/shuffle.py
+import numpy as np
+from typing import Iterator
+
+def iter_shards(shard_dir: str, seed: int) -> Iterator[np.memmap]:
+    """Yield memmapped token arrays in a per-epoch-shuffled shard order."""
+    ...  # TODO: list *.bin, shuffle order with a seeded RNG, memmap each lazily
+
+def reservoir_shuffle(stream: Iterator[Block], buffer_size: int, seed: int) -> Iterator[Block]:
+    """Windowed shuffle: fill a buffer, then repeatedly pop a random slot and refill."""
+    ...  # TODO: O(buffer_size) memory; drain buffer at stream end
+```
+
+```python
+# src/datapipe/dedup.py
+from dataclasses import dataclass
+
+@dataclass
+class DedupConfig:
+    shingle_n: int = 5           # token/word n-gram size
+    num_perm: int = 128          # m MinHashes
+    bands: int = 16              # b
+    rows: int = 8                # r  (b * r must equal num_perm)
+    threshold: float = 0.8       # target Jaccard for "duplicate"
+
+class MinHasher:
+    def __init__(self, cfg: DedupConfig, seed: int) -> None:
+        ...  # TODO: draw (a, b) coefficients for num_perm universal hashes
+
+    def signature(self, shingles: set[int]) -> "np.ndarray":
+        """Return the length-num_perm MinHash signature of a shingle set."""
+        ...  # TODO: min over hashed shingles per permutation
+
+class LSHIndex:
+    """Bucket signatures by band; report near-duplicate clusters."""
+    def add(self, doc_id: int, signature: "np.ndarray") -> None: ...
+    def query_candidates(self, signature: "np.ndarray") -> set[int]: ...
+    def clusters(self) -> list[set[int]]:
+        """Connected components over candidate pairs that pass a verified J >= threshold."""
+        ...  # TODO: union-find over band collisions, then exact-J verify
+```
+
+```python
+# src/datapipe/dataset.py
+from typing import Iterator
+
+class StreamingBlockDataset:
+    """End-to-end: shards -> (optional dedup filter) -> pack -> shuffle -> blocks."""
+    def __init__(self, shard_dir: str, block_size: int, buffer_size: int,
+                 eos_id: int, seed: int, drop_duplicates: bool = True) -> None:
+        ...
+
+    def __iter__(self) -> Iterator[Block]:
+        ...  # TODO: compose iter_shards -> pack_collate -> reservoir_shuffle
+```
+
+## How to build it (milestones)
+
+1. **Shards first.** `scripts/prepare.py` reads `data/raw/`, tokenizes with your
+   your recorded tokenizer ids (or a stand-in `tiktoken` encoder if you'd rather isolate this
+   week), and writes flat `uint16`/`uint32` `.bin` shards plus a tiny JSON
+   manifest (per-shard token count, document offsets). Add a `--inject-dupes K`
+   flag that duplicates $K$ randomly chosen documents with light perturbation
+   (whitespace, a swapped sentence) and records their ids — this is your dedup
+   ground truth.
+2. **Packing + padding collators.** Implement both in `packing.py`. Unit-test
+   that packing preserves the total real-token count and that every emitted block
+   is exactly `block_size` long. Test that padding never loses real tokens.
+3. **Streaming shuffle.** Implement shard iteration over memmaps and the reservoir
+   buffer. Test that the multiset of yielded blocks equals the input multiset
+   (shuffle must not drop or duplicate) and that lag-1 autocorrelation of the
+   shard-id signal drops after shuffling.
+4. **Dedup.** Implement MinHash, LSH banding, and cluster extraction. Verify the
+   collision-probability S-curve empirically on synthetic pairs of known Jaccard.
+5. **Compose** everything in `StreamingBlockDataset`, with dedup as an optional
+   pre-filter that drops all-but-one member of each near-dup cluster.
+6. **Benchmarks.** Wire up the two scripts below and record results in a small
+   table in this README (or a generated `results.md`).
+
+## Checkable artifact: Benchmarks
+
+Two independent measurements, each with a clear expected shape.
+
+### Throughput & padding waste (`scripts/bench_throughput.py`)
+
+Run the same corpus through `pad_collate` and `pack_collate`, timing block
+production and counting real vs. padding tokens.
+
+- **Methodology.** Fix `block_size` (e.g. 1024). Stream the whole corpus once per
+  collator. Report tokens/second (real tokens only) and the wasted-token fraction
+  $w$ from the formulas above. Hold everything else constant; the only variable is
+  the collator.
+- **Expected shape.** Packing's wasted fraction should be near $0$ (only the final
+  partial block), while padding's tracks $1 - \bar\ell/T$ and is large for a
+  short-document corpus. Effective real-tokens/second should rise by roughly the
+  ratio of surviving tokens — often **several-fold**. Report a small table:
+
+  | collator | tokens/s (real) | wasted-token frac | blocks emitted |
+  |----------|-----------------|-------------------|----------------|
+  | padding  | …               | ~0.6–0.9          | …              |
+  | packing  | …               | <0.001            | …              |
+
+### Deduplication rate (`scripts/bench_dedup.py`)
+
+Run dedup over the corpus prepared with `--inject-dupes K`. Because you know
+exactly which documents were duplicated, you can score detection.
+
+- **Methodology.** Treat each injected `(original, perturbed)` pair as a
+  ground-truth positive. Let the detector's reported near-dup pairs be the
+  predictions. Compute precision, recall, and F1 over pairs. Sweep the LSH
+  `(bands, rows)` and report the S-curve threshold you land on.
+- **Expected shape.** At a sensible threshold (~0.8) recall should be **high**
+  (most light perturbations still exceed the shingle-Jaccard threshold) with few
+  false positives, so precision stays high too. Show the precision/recall trade-off
+  as you move `(b, r)`:
+
+  | (bands, rows) | approx threshold $t$ | precision | recall | F1 |
+  |---------------|----------------------|-----------|--------|----|
+  | (32, 4)       | lower                | …         | high   | …  |
+  | (16, 8)       | ~0.8                 | high      | high   | …  |
+  | (8, 16)       | higher               | high      | lower  | …  |
+
+The two tables together are the week's deliverable: they demonstrate the Abstract's
+claims (packing beats padding on throughput; near-dup detection recovers a known
+duplication rate) with numbers you generated.
+
+## How to run and test
+
+```bash
+# 0. install (CPU only)
+uv venv && uv pip install numpy xxhash tqdm pytest   # or pip
+
+# 1. build shards from your own data/raw corpus, injecting known duplicates
+python scripts/prepare.py --raw data/raw --out data/shards --block-size 1024 --inject-dupes 200
+
+# 2. correctness
+pytest -q
+
+# 3. artifacts
+python scripts/bench_throughput.py --shards data/shards --block-size 1024
+python scripts/bench_dedup.py      --shards data/shards --dupes-manifest data/shards/dupes.json
+```
+
+Tests worth writing (name the invariant, not the implementation):
+
+- **Packing conserves tokens.** Sum of real tokens out == sum in; every block is
+  exactly `block_size`.
+- **Shuffle is a permutation.** Output multiset of blocks == input multiset;
+  autocorrelation of shard-id drops after shuffling.
+- **MinHash is unbiased.** For synthetic sets of known Jaccard, the signature
+  agreement rate matches $J$ within the $\sqrt{J(1-J)/m}$ tolerance.
+- **LSH S-curve.** Empirical collision probability across similarity buckets
+  matches $1-(1-J^r)^b$ within noise.
+
+## Security & hygiene notes
+
+- **Untrusted corpus text is data, not code.** Never `eval`/`exec` anything read
+  from the corpus, and treat file paths from manifests as untrusted — validate
+  they resolve inside `data/` before opening (guard against `../` path traversal
+  in shard manifests).
+- **Don't commit the corpus.** Gitignore `data/`; ship only `.env.example` if you
+  add optional remote-shard fetching, and keep any download token out of git.
+- **Reproducibility.** Every stochastic component (shard order, reservoir, MinHash
+  coefficients) takes an explicit `seed`; record it alongside benchmark tables so
+  results are regenerable.
+- **Dedup is also a leakage guard.** The near-dup index you build here is the same
+  mechanism later weeks use to decontaminate training data against eval sets —
+  keep it importable.
+
+## Stretch goals (optional)
+
+- **Attention-masked packing.** Emit block-diagonal `segment_ids` and note exactly
+  where they'd feed a masked attention in the Week 7 block, then measure whether
+  cross-document attention changes loss on a toy run.
+- **Weighted/temperature shard sampling** to over/under-sample domains, and verify
+  the realized mixing ratio matches the target.
+- **Exact vs. near-dup gap.** Report how many duplicates exact byte-hashing misses
+  that MinHash catches — usually most of them.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** CPU only. Everything this week — tokenizing shards, packing,
+  shuffling, MinHash/LSH — is I/O- and hash-bound. No GPU is used or needed; the
+  throughput benchmark deliberately measures the *pipeline*, not the model.
+- **Memory/disk:** A few MB of raw text and its shards. The whole point of the
+  streaming design is that peak RAM is set by your reservoir buffer size, not the
+  corpus size.
+- **Cost:** \$0. No hosted API, no cloud GPU. This is the last fully-CPU week
+  before the arc's training runs; later Arc 3 weeks (10–12) can use a free Colab
+  T4 or a ~\$0.20–0.40/hr spot instance, but this dataloader itself never requires
+  one.
+- **Subscriptions:** None. Optional Docker only for a reproducible environment;
+  optional remote shard fetching (if you add it) needs nothing beyond a public
+  URL and a gitignored `.env`.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic corpus with injected duplicates, throughput timer, and deduplication stats reporter.
+- **Inspect or write yourself:** Streaming sequence packing (concatenating docs with `<EOS>` delimiters + **document-boundary attention mask** so doc B doesn't attend to doc A!), reservoir/buffer shuffling, and MinHash LSH near-duplicate detection.
+- **Break on purpose:** Pack two unrelated documents into one sequence *without* resetting attention/positions at `<EOS>` and inspect cross-document contamination; compare padded vs. packed token utilization.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face FineWeb Blog, [*The FineWeb Datasets: Decanting the Web for the Finest Text Data at Scale*](https://huggingface.co/spaces/HuggingFaceFW/blogpost-fineweb-v1) — real-world lessons on filtering and MinHash deduplication.
+
+**Canonical paper / spec (optional 10-min check):**
+- Lee et al. (2022), [*Deduplicating Training Data Makes Language Models Better*](https://arxiv.org/abs/2107.06499) — skim Figure 1 & Table 2 (memorization & perplexity gains).

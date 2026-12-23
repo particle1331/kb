@@ -1,0 +1,200 @@
+---
+id: systems-security-week-10
+title: SS10. Deploying an Application on One Cloud
+status: active
+source_path: systems-security/week10.md
+---
+# SS10. Deploying an Application on One Cloud
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Deploy a tiny document-processing service to one Linux virtual machine. Submit a
+synthetic document over HTTPS, observe a worker save its word count, restart the
+services, and verify the result remains. Then recreate the deployment on a clean host
+from recorded configuration. You will see which parts are code, configuration, secrets,
+and persistent data.
+
+The default provider is DigitalOcean. One host is enough for the experiment. The result
+demonstrates repeatable deployment, not uninterrupted service when that host fails.
+
+## Prerequisites and starting fixture
+
+You understand networking, a basic API, streaming, and identity concepts from Foundations
+[33](../foundations/week33.md), [18](../optional_electives/week132.md),
+[19](../foundations/week19.md), and [35](../foundations/week35.md).
+No earlier source code or portfolio repository is required.
+
+Assemble this small lesson fixture during the first three hours. An AI coding assistant
+may generate routine API/container boilerplate from this contract; review it and keep
+the deployment decisions as the work you investigate. This guide does not ship a hidden
+starter repository or ask you to build a complete AI application.
+
+| Component | Fixture contract |
+|---|---|
+| API | `POST /jobs` accepts up to 4 KB of text; `GET /jobs/{id}` returns state and result; `/live` and `/ready` report process/dependency health |
+| Worker | One process polls queued jobs, counts words, and saves a result in PostgreSQL; no real model call |
+| Database | `jobs(id, text, state, word_count)` in database `week10_lab`; named persistent volume |
+| Identity | One synthetic service account using a random bearer token read from a secret file; no public registration |
+| Proxy | Caddy terminates HTTPS and forwards to the private API port |
+
+Use separate database credentials for schema ownership, API access, and worker access.
+The API inserts/reads jobs; the worker claims/updates them. This is a deployment fixture,
+not the durable-job implementation taught in Guide 2; record its crash limitations.
+
+## Deep Mental Models & First Principles
+
+- **Pets vs. Cattle (Reproducible Infrastructure):** A server configured by ad-hoc SSH commands is a fragile "pet" that cannot be rebuilt during an outage. Separating **immutable code**, **declarative configuration**, **externalized secrets**, and **persistent data volumes** lets you destroy and recreate the entire host cleanly from versioned files.
+- **Defense in depth at the network perimeter:** Never expose databases (Postgres:5432), internal admin ports, or raw app servers directly to the public internet. Terminate TLS at a hardened **reverse proxy** (ports 80/443 only), bind internal services to `127.0.0.1` or private container networks, and enforce least-privilege firewall rules.
+- **Operational hygiene from Day 1:** Process supervision (`systemd` / Docker restart policies), health checks, structured log rotation, and explicit cloud **spending caps + teardown scripts** turn "it runs on a VM" into a safe, accountable deployment.
+
+## Concepts through the deployment
+
+A **virtual machine (VM)** is a rented computer with its own operating system. A
+container packages a process and its dependencies while using the host's kernel. An
+image is its packaged starting filesystem; a running container's writable layer should
+not be the only place important database data lives. A **volume** preserves selected
+data independently of a container's replacement.
+
+Secure Shell (**SSH**) provides authenticated remote access. A public key can be placed
+on the host; the private key stays on your laptop. Linux file permissions determine which
+account can read a secret or change deployment files. Docker access grants substantial
+host control, so treat the deployment account as privileged and keep application
+containers separate from that account's credentials.
+
+**Liveness** answers whether a process is running. **Readiness** answers whether it can
+accept useful work now. Database startup can lag behind its container starting. Compose
+health conditions help with startup ordering, while application connections still need
+bounded retry behavior after a later dependency failure.
+[Compose startup documentation](https://docs.docker.com/compose/how-tos/startup-order/)
+
+## Network and deployment shape
+
+```text
+client -- HTTPS:443 --> Caddy -- private HTTP:8000 --> API
+                                                  |
+                              worker --------> PostgreSQL:5432
+SSH:22 is reachable only from the learner's address
+```
+
+Only Caddy publishes application ports. The provider firewall allows SSH from your
+current address and ports 80/443 as needed for HTTPS. PostgreSQL and the API have no
+publicly published host ports. Inspect actual listeners and test externally; a host
+firewall rule alone does not establish how Docker-published traffic is handled.
+[Docker Ubuntu installation notes](https://docs.docker.com/engine/install/ubuntu/)
+
+Use a subdomain you control and point its address record at the host. Caddy can manage
+the public certificate when the hostname and reachable challenge ports are configured.
+If you have no domain, use Caddy's internal certificate authority and explicitly trust
+its public root for the lab; label that as private trust, not public certificate issuance.
+[Caddy HTTPS documentation](https://caddyserver.com/docs/automatic-https)
+
+```text
+week10/
+├── pyproject.toml
+├── app/                  # small fixture API and worker
+├── Dockerfile
+├── compose.yaml
+├── deploy/
+│   ├── cloud-init.yaml   # host setup, no credentials
+│   ├── Caddyfile
+│   ├── schema.sql
+│   ├── provision.sh     # create host from recorded settings
+│   ├── install.sh       # transfer image/config, initialize, start
+│   └── destroy.sh       # exact recorded lab resource IDs only
+├── deployment_lab/
+│   ├── __init__.py
+│   └── cli.py           # smoke, persistence, manifest
+├── tests/
+└── artifacts/
+```
+
+```python
+def check_readiness(base_url: str, deadline_s: float) -> dict: ...
+def submit_and_observe(base_url: str, token_file: str, text: str) -> dict: ...
+def record_manifest(resource_id: str, image_id: str, config_paths: list[str]) -> dict: ...
+```
+
+Pin the base OS image and record the resolved application and dependency image digests.
+Create an image locally and transfer an archive, or use one private registry; either
+path must identify the exact deployed image. Do not require two registries. Store
+secrets outside the checkout with restrictive permissions and mount them only into the
+services that need them. Do not put secrets in cloud-init, image layers, or the manifest.
+
+## Build sequence — 18 hours
+
+1. **Fixture locally, 3 hours.** Assemble the small service, complete one job, reject
+   missing/bad tokens, and restart containers without deleting the database volume.
+2. **Host configuration, 3 hours.** Configure a small supported Ubuntu host, an SSH
+   key, Docker from its official packages, and startup after reboot. Record the exact
+   setup in cloud-init. Use read-only inspection commands such as `ps`, `ss`, `df`,
+   and `journalctl` to connect running processes, ports, disk, and service logs.
+3. **Hosted deployment, 4 hours.** Provision one VM, transfer the image/config, create
+   secrets on the host, initialize the database, and make a verified HTTPS request.
+4. **Persistence and networking, 3 hours.** Restart the stack and reboot once. Verify
+   the saved job; stop the API and identify the proxy symptom; restore it. Confirm
+   database and API ports are unreachable from outside the host.
+5. **Recreation, 3 hours.** Export your evidence, remove the disposable first host,
+   provision a fresh one, and repeat the scripted deployment and smoke test. Fresh
+   fixture data is expected: host recreation does not restore destroyed database data.
+6. **Report and teardown, 2 hours.** Record limitations and charges, delete only the
+   tracked lab resources, and confirm no separately billed disk or snapshot remains.
+
+## Provisioning and verification commands
+
+On the laptop, use `doctl auth init` without recording its secret in a script. Discover
+current regions, Ubuntu image slugs, and sizes with `doctl compute region list`,
+`doctl compute image list --public`, and `doctl compute size list`. Choose about 2–4 GB
+of memory after checking the fixture locally. Save the choice, expected duration, and
+cost cap in your own config. `provision.sh` wraps `doctl compute droplet create` with
+explicit size, image, region, SSH key, and `--user-data-file`; capture the returned ID.
+[doctl create reference](https://docs.digitalocean.com/reference/doctl/reference/compute/droplet/create/)
+
+Implement these lesson commands before running them:
+
+```bash
+uv sync
+uv run pytest tests -q
+bash deploy/provision.sh
+bash deploy/install.sh
+uv run python -m deployment_lab.cli smoke --config artifacts/host.json
+uv run python -m deployment_lab.cli persistence --config artifacts/host.json
+bash deploy/destroy.sh
+```
+
+`host.json` contains public metadata and file paths, not secret values. Destruction must
+check the exact ID and the lab name/tag; never delete by a broad account-wide filter.
+Tests cover fixture behavior, readiness failure, token rejection, config validation,
+and refusal to destroy an unrecognized resource. Manual checks cover external port
+reachability and HTTPS trust. Save their commands and observations.
+
+## Evidence, cost, and limits
+
+Record OS, image/config revisions, resource IDs, network diagram, recreation steps,
+request results, and persistence observations. State that the worker and database are
+on one host and what would be lost with its disk.
+
+Cap the exercise at $10 of hosted spend; it is a budget, not a price quotation. Check
+[current provider pricing](https://docs.digitalocean.com/products/droplets/details/pricing/)
+before creation, including any separately billed resources. Delete the VM when finished;
+shutting down software is not a reliable way to end infrastructure charges. A domain
+purchase is optional and outside this cap. Local-only execution costs $0 but cannot
+demonstrate cloud routing. Managed databases, rolling releases, and multiple hosts are
+extensions; release behavior is the subject of [Guide 1](week01.md).
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** VM provisioning / Docker Compose + Caddy/Nginx TLS config, and teardown/billing-cap script.
+- **Inspect or write yourself:** Separation of immutable code, config, externalized secrets (`.env`/secret store outside git), persistent volumes, firewall rules (only 80/443 public), and full host rebuild from recorded config.
+- **Break on purpose:** Destroy the VM completely and recreate it from your recorded configuration + backup — every hidden manual SSH tweak immediately surfaces as a broken step!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- DigitalOcean / Fly.io / Azure Linux VM Hardening & Caddy Automatic HTTPS quickstarts.
+- *The Twelve-Factor App* ([12factor.net](https://12factor.net/)) — 10-minute classic on separating code, config, and backing state.
+
+**Canonical paper / spec (optional 10-min check):**
+- CIS Linux / Docker Benchmark executive summaries — practical perimeter checklist.

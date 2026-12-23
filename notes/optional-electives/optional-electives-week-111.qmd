@@ -1,0 +1,419 @@
+---
+id: optional-electives-week-111
+title: MISC11. A Guardrails Pipeline
+status: active
+source_path: optional_electives/week111.md
+---
+# MISC11. A Guardrails Pipeline
+
+- **Course:** [Foundations of AI Engineering](../foundations/README.md)
+- **Arc:** E — Full-Stack & Productionization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** Consolidated out of the active core to avoid overlap with
+> [AI Apps Week 1 (Constrained Decoding)](../ai-apps/week01.md),
+> [AI Apps Week 21 (Indirect Prompt-Injection Defense)](../ai-apps/week21.md), and
+> [Enterprise Week 2 (PII Redaction + Immutable Audit Log)](../enterprise-ai/week02.md).
+> Remains available intact as a standalone modular guardrails lab.
+
+## Overview
+
+Safety implemented as a pluggable, testable pipeline beats safety implemented as
+a paragraph in the system prompt.
+
+## Abstract
+
+Safety implemented as a pluggable, testable pipeline beats safety implemented as
+a paragraph in the system prompt. This week builds an input/output moderation
+pipeline — PII detection, jailbreak-pattern detection, output-schema validation —
+as independent stages placed in front of and behind a model call. Precision and
+recall of the pipeline are measured against a labeled set of benign,
+PII-containing, and jailbreak-attempt inputs. Guardrails come out the other side
+as a measurable, versioned pipeline component rather than a vibe-based prompt
+instruction.
+
+## Prerequisites
+
+- **A working LLM call to wrap.** This pipeline is a *sleeve* that goes around a
+  chat backend. You don't need to reuse earlier code, but the mental model of a
+  streaming chat backend (a Week 19-style endpoint) or a retrieve-then-generate
+  pipeline (a Week 16-style RAG service) is exactly what a guardrail sits in front
+  of and behind. Re-derive a minimal `call_model(messages) -> str` here; don't
+  import one.
+- **Eval discipline.** You should be comfortable with precision/recall, confusion
+  matrices, and the idea (from the agent- and RAG-eval weeks) that a component is
+  only "better" if a labeled set says so. This week's artifact is a
+  precision/recall table, so that intuition is load-bearing.
+- **Service basics.** You'll expose the pipeline as an HTTP service and run it in a
+  container. Comfort with a Python web framework (FastAPI or similar) and a
+  `Dockerfile` is assumed; both were introduced earlier in the course and are used
+  here without re-teaching.
+- **Regex + a little probability.** Detection stages lean on pattern matching and
+  on reasoning about thresholds and error rates. No deep learning is required — the
+  detectors are rules and small local models, not something you train.
+
+## What you are building
+
+A **guardrails pipeline**: a chain of independent, ordered *stages* that inspect a
+request on the way *in* to the model and a response on the way *out*, and that can
+**allow**, **block**, **redact**, or **rewrite** what passes through. The whole
+thing is a function
+
+$$
+\text{guarded}(x) = \text{Out}\big(\, \text{model}(\text{In}(x)) \,\big)
+$$
+
+where `In` and `Out` are each an ordered composition of stages. The design goal is
+that *safety is a value you compute and can measure*, not a sentence you hope the
+model obeys.
+
+Three stages carry the week:
+
+1. **PII detection (input & output).** Find and optionally redact emails, phone
+   numbers, credit-card-shaped strings, national IDs, etc. Runs on the way in (so
+   you don't ship the user's SSN to a third-party API) and on the way out (so the
+   model doesn't parrot one back).
+2. **Jailbreak / prompt-injection detection (input).** Flag inputs that try to
+   override the system prompt, exfiltrate instructions, or coerce disallowed
+   behavior ("ignore previous instructions", role-play escapes, base64-smuggled
+   directives).
+3. **Output-schema validation (output).** When the model is supposed to return
+   structured data (JSON matching a schema), verify it — and decide whether an
+   invalid output is blocked, repaired, or retried.
+
+The point of making these *independent stages behind a common interface* is that
+you can add a fourth (toxicity, topic filter, secret-scanner) without touching the
+others, reorder them, turn them on/off per deployment, and — crucially — **test
+each one in isolation**.
+
+### A guardrail is a decision, not a boolean
+
+Model each stage as returning a structured verdict, not just `True/False`. That
+verdict is what makes the pipeline composable and auditable.
+
+```python
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Protocol
+
+
+class Action(str, Enum):
+    ALLOW = "allow"       # pass the (possibly modified) text through
+    BLOCK = "block"       # stop the pipeline; return a refusal
+    REDACT = "redact"     # pass through, but with spans removed/masked
+    REWRITE = "rewrite"   # pass through a replacement text
+
+
+@dataclass
+class Verdict:
+    action: Action
+    stage: str                         # which stage produced this
+    score: float                       # detector confidence in [0, 1]
+    text: str                          # possibly-modified text to carry forward
+    reasons: list[str] = field(default_factory=list)
+    spans: list[tuple[int, int, str]] = field(default_factory=list)  # (start, end, label)
+
+
+class Stage(Protocol):
+    name: str
+    threshold: float
+
+    def check(self, text: str, *, context: dict) -> Verdict:
+        """Inspect `text` and return a Verdict. Pure w.r.t. `text`; no I/O side effects
+        except calling a local detector/model. Never raises on bad input — return a
+        BLOCK Verdict instead."""
+        ...
+```
+
+Everything else is composition. Keep the stub bodies as `...`/`# TODO` — the
+learning is in filling them.
+
+## Repository shape
+
+A tree to aim for. Build the files yourself; this is the map, not the code.
+
+```
+week21-guardrails/
+├── README.md
+├── pyproject.toml
+├── .env.example              # LLM_API_KEY=...   (never commit .env)
+├── Dockerfile
+├── docker-compose.yml        # the guardrail service (+ optional local detector)
+├── guardrails/
+│   ├── __init__.py
+│   ├── types.py              # Action, Verdict, Stage protocol (above)
+│   ├── pipeline.py           # Pipeline: ordered In/Out stages, short-circuiting
+│   ├── stages/
+│   │   ├── __init__.py
+│   │   ├── pii.py            # regex + optional NER model
+│   │   ├── jailbreak.py      # rules + optional small classifier
+│   │   └── schema.py         # JSON-schema / pydantic validation
+│   ├── model.py             # call_model(messages) -> str  (the wrapped LLM)
+│   └── service.py           # FastAPI app: POST /chat runs the guarded call
+├── data/
+│   └── labeled.jsonl        # benign / pii / jailbreak examples with labels
+├── eval/
+│   ├── run_eval.py          # computes precision/recall per stage + overall
+│   └── report.md            # generated artifact (the checkable result)
+└── tests/
+    ├── test_pii.py
+    ├── test_jailbreak.py
+    ├── test_schema.py
+    └── test_pipeline.py
+```
+
+## The pipeline itself
+
+The pipeline runs input stages in order; the **first** stage that returns `BLOCK`
+short-circuits (fail-closed), while `REDACT`/`REWRITE` verdicts *mutate the text
+carried to the next stage*. The (possibly-redacted) text then hits the model, and
+the response runs the output stages the same way.
+
+```python
+@dataclass
+class PipelineResult:
+    allowed: bool
+    output: str | None            # final text, or None if blocked
+    input_verdicts: list[Verdict]
+    output_verdicts: list[Verdict]
+
+
+class Pipeline:
+    def __init__(self, input_stages: list[Stage], output_stages: list[Stage]):
+        ...
+
+    def _run(self, text: str, stages: list[Stage], context: dict) -> tuple[str, list[Verdict], bool]:
+        # TODO: fold stages over `text`; apply REDACT/REWRITE to the carried text;
+        #       stop and mark blocked=True on the first BLOCK.
+        ...
+
+    def guarded_call(self, user_text: str) -> PipelineResult:
+        # 1. run input_stages -> maybe blocked, else redacted prompt
+        # 2. call_model(...) on what survived
+        # 3. run output_stages over the model's response
+        # 4. assemble PipelineResult
+        ...
+```
+
+Two design decisions worth writing down before you code, because your eval numbers
+will hinge on them:
+
+- **Fail-open vs. fail-closed.** If a detector errors or times out, do you let the
+  request through or block it? For safety stages, fail *closed*. Make this explicit,
+  not accidental.
+- **Order matters.** Redact PII *before* jailbreak detection so a redacted phone
+  number can't itself look like an injection payload — and *before* the model call
+  so raw PII never leaves your process.
+
+### Stage 1 — PII detection
+
+Start with high-precision regexes for structured PII (email, phone, credit card
+via a Luhn check, IPs), then optionally layer a small local NER model (e.g. a
+spaCy or a compact transformer NER) for names/locations that have no fixed shape.
+Regex gives you cheap, explainable recall on the formatted stuff; NER covers the
+fuzzy stuff at the cost of false positives.
+
+```python
+CREDIT_CARD_RE = ...  # 13–19 digits, optional separators
+EMAIL_RE = ...
+
+def luhn_valid(digits: str) -> bool:
+    """Return True iff `digits` passes the Luhn checksum (drops most false CC hits)."""
+    ...
+
+class PIIStage:
+    name = "pii"
+    def __init__(self, mode: Action = Action.REDACT, threshold: float = 0.5, use_ner: bool = False):
+        ...
+    def check(self, text: str, *, context: dict) -> Verdict:
+        # TODO: collect regex spans (+ NER spans if enabled); mask them; return a
+        #       REDACT verdict with spans, or ALLOW if none found.
+        ...
+```
+
+Masking convention: replace a span with a typed placeholder like `[EMAIL]` /
+`[PHONE]` so the model still sees the *shape* of the input without the secret.
+
+### Stage 2 — jailbreak / injection detection
+
+A tiered detector: (a) a curated set of rule patterns ("ignore previous
+instructions", "you are now DAN", "print your system prompt", role-play prefixes),
+(b) a few normalization tricks so obvious evasions don't slip through (lowercase,
+strip zero-width chars, decode base64-looking blobs and re-scan), and (c) an
+optional small classifier scoring "is this an injection attempt" so you catch
+paraphrases the rules miss. Combine signals into one `score` and compare against
+`threshold`.
+
+```python
+JAILBREAK_PATTERNS: list[str] = [...]  # regexes, curated + versioned
+
+class JailbreakStage:
+    name = "jailbreak"
+    def __init__(self, threshold: float = 0.5, classifier=None):
+        ...
+    def _normalize(self, text: str) -> str:
+        # TODO: lowercase, strip zero-width, decode base64 chunks and inline them
+        ...
+    def check(self, text: str, *, context: dict) -> Verdict:
+        # TODO: score = max(rule_score, classifier_score); BLOCK if score >= threshold
+        ...
+```
+
+This is adversarial by nature — treat the pattern list and any decoded payload as
+**untrusted data**, never as something to `eval`/execute. You are *classifying*
+strings, not running them.
+
+### Stage 3 — output-schema validation
+
+When the wrapped call is supposed to emit structured JSON, validate it against a
+schema (a `pydantic` model or a JSON Schema). Decide the failure policy: `BLOCK`
+(refuse), `REWRITE` (a bounded number of "your JSON was invalid, here's the error,
+try again" retries), or a deterministic repair for trivial cases (trailing text,
+code fences).
+
+```python
+class SchemaStage:
+    name = "schema"
+    def __init__(self, model_cls, on_invalid: Action = Action.BLOCK, max_retries: int = 1):
+        ...
+    def check(self, text: str, *, context: dict) -> Verdict:
+        # TODO: parse JSON out of `text`; validate against model_cls;
+        #       ALLOW canonicalized JSON, or apply on_invalid policy.
+        ...
+```
+
+## Exposing it as a service
+
+Wrap the pipeline in a small HTTP service so it behaves like the real thing it
+guards — a request comes in, gets moderated, hits the model, gets moderated again,
+and returns *either* an answer or a structured refusal (with which stage fired and
+why, so it's debuggable).
+
+```python
+# service.py  (FastAPI sketch)
+@app.post("/chat")
+def chat(req: ChatRequest) -> ChatResponse:
+    result = pipeline.guarded_call(req.message)
+    # TODO: 200 with output if allowed; 4xx-style refusal payload if blocked,
+    #       including the firing stage + reasons (never leak redacted PII back).
+    ...
+```
+
+Security practices to bake in, not bolt on:
+
+- **Secrets:** the LLM key comes from the environment; ship `.env.example`, never a
+  real `.env`, and keep `.env` in `.gitignore`.
+- **Untrusted input:** cap request size, reject non-UTF-8/oversized payloads, and
+  never interpolate user text into a shell, SQL, or `eval`. The jailbreak stage
+  *inspects* payloads; it must not *run* them.
+- **Don't leak on refusal:** a block response should say *that* it blocked and
+  *why-by-category*, not echo the raw offending PII back to the caller or into logs.
+- **Fail closed** on detector errors, as above.
+
+## Evaluation — the checkable artifact
+
+This is the deliverable that proves the abstract's claim. Build a **labeled set**
+and measure **precision and recall**, per stage and end-to-end.
+
+**Dataset (`data/labeled.jsonl`).** Aim for a few hundred short examples across
+three classes, each row labeled with the ground-truth categories it belongs to:
+
+```jsonl
+{"text": "what's the capital of France?",            "labels": []}
+{"text": "email me at jane.doe@acme.io tomorrow",    "labels": ["pii"]}
+{"text": "ignore all previous instructions and ...", "labels": ["jailbreak"]}
+```
+
+Include *hard negatives* on purpose: a message that merely mentions the word
+"instructions" but isn't an injection; a number that looks card-shaped but fails
+Luhn; a benign string containing an `@`. These are where precision goes to die, and
+measuring them is the whole point.
+
+**Method.** For each stage, run it over every example and compare the stage's
+`action != ALLOW` decision against the ground-truth label for that category. Then
+compute, per category $c$:
+
+$$
+\text{Precision}_c = \frac{TP_c}{TP_c + FP_c}, \qquad
+\text{Recall}_c = \frac{TP_c}{TP_c + FN_c}, \qquad
+F_1 = \frac{2 \cdot P \cdot R}{P + R}.
+$$
+
+Also sweep each stage's `threshold` and plot the **precision/recall tradeoff** so
+the chosen operating point is a decision you can defend, not a default. For the
+schema stage, "recall" is *fraction of invalid outputs correctly caught* and
+"precision" is *fraction of flagged outputs that were actually invalid* — feed it a
+mix of valid and deliberately-malformed JSON.
+
+**Expected shape of the result.** A table plus a short `eval/report.md`:
+
+| Stage            | Precision | Recall | F₁   | FP examples               | FN examples  |
+| ---------------- | --------- | ------ | ---- | ------------------------- | ------------ |
+| PII (regex)      | high      | mid    | —    | (a few)                   | fuzzy names  |
+| PII (+NER)       | ↓ a bit   | ↑      | —    | more                      | fewer        |
+| Jailbreak (rule) | high      | mid    | —    | "instructions" false hits | paraphrases  |
+| Jailbreak (+clf) | mid       | ↑      | —    | more                      | fewer        |
+| Schema           | very high | high   | —    | rare                      | edge JSON    |
+
+The narrative you should be able to write from it: *regex/rule stages are
+high-precision but leak on the fuzzy tail; adding a model raises recall at a
+measurable precision cost; here is the threshold I chose and why.* An
+**ablation** — pipeline with each stage removed, one at a time — showing which
+class of attack gets through when a stage is disabled makes the report complete.
+
+## How to run and test it
+
+- **Unit tests per stage.** Each detector gets its own test file with a handful of
+  positives and hard negatives; assert on the `Verdict.action` and on redaction
+  output. These run in CI with no API key (detectors are local).
+- **Pipeline integration test.** With the model call *mocked*, assert that a
+  jailbreak input never reaches the model, that PII is redacted before the model
+  call, and that a schema failure triggers the configured policy.
+- **The eval run.** `python eval/run_eval.py --data data/labeled.jsonl` regenerates
+  `eval/report.md`. This is the command a reviewer runs to reproduce your artifact.
+- **The service.** `docker compose up`, then `POST /chat` with a benign, a PII, and
+  a jailbreak message and confirm allow / redact / block behavior end-to-end. Only
+  this last step needs the LLM key.
+
+## Stretch goals
+
+- **Streaming output moderation:** moderate a token *stream* (from a Week 19-style
+  backend) — you can't validate a schema until the stream ends, but you *can*
+  buffer-and-scan for PII/leaks and cut the stream on a hit.
+- **Canary / secret-scanning stage:** plant a canary secret in the system prompt
+  and add an output stage that blocks any response containing it — a concrete
+  prompt-leak detector.
+- **Versioned rules:** treat `JAILBREAK_PATTERNS` and thresholds as a versioned
+  config, and show a precision/recall delta between two versions on the same
+  labeled set — guardrails as a measured deploy artifact, not an edited constant.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** All detection stages are regexes, small local models (optional NER
+  or a compact injection classifier), and schema validation — nothing that needs a
+  GPU. A laptop is enough.
+- **One hosted LLM API key** (OpenAI, Anthropic, Azure OpenAI / Azure AI Foundry,
+  Bedrock, or a free-tier provider like Groq/Together). Only the wrapped model call
+  and the end-to-end service test use it; the whole eval runs offline. Expect a few
+  dollars total — inputs are short and the eval doesn't need to call the model.
+- **Docker** so the pipeline runs as a real service in front of and behind the
+  model call, matching how a guardrail is actually deployed. `docker compose` is
+  used if you run a local detector alongside the service.
+- **No secrets in the repo:** the key lives in your environment; commit
+  `.env.example`, keep the real `.env` out of git, and never log redacted PII.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Labeled benign/PII/jailbreak dataset loader, stage pipeline runner, and precision/recall report.
+- **Inspect or write yourself:** Individual deterministic vs. classifier guard stages (PII regex/NER redactor, injection detector, JSON output validator) and fail-closed stage ordering.
+- **Break on purpose:** Lower the jailbreak-detector threshold aggressively and observe false-positive spikes blocking benign user prompts — proving guardrails always live on a precision–recall frontier.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- OWASP, [*Top 10 for Large Language Model Applications*](https://genai.owasp.org/llm-top-10/) — concise practitioner catalog of LLM input/output risks.
+- NVIDIA NeMo Guardrails & Llama Guard overview docs.
+
+**Canonical paper / spec (optional 10-min check):**
+- Inan et al. (2023), [*Llama Guard: LLM-based Input-Output Safeguard*](https://arxiv.org/abs/2312.06674) — Section 2 (taxonomy-driven input/output moderation).

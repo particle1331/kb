@@ -1,0 +1,112 @@
+---
+id: deep-learning-week-21
+title: 'DL21. Mechanistic Interpretability: Logit Lens, Probing, Patching & Sparse
+  Autoencoders'
+status: active
+source_path: deep-learning/week21.md
+---
+# DL21. Mechanistic Interpretability: Logit Lens, Probing, Patching & Sparse Autoencoders
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 7 — Understanding & Frontier Modalities
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Most engineers treat a trained LLM as a black box that maps text to text. **Mechanistic interpretability** treats it as a readable computer program written onto the **residual stream** — where early layers build local features, middle layers retrieve facts and execute circuits (like induction heads), and late layers promote output token logits. Even if you never become an interpretability researcher, inspecting a real small model with **Logit Lens**, **linear probes**, **activation patching (causal tracing)**, and a toy **Sparse Autoencoder (SAE)** permanently upgrades your intuition for *how* LLMs represent concepts, why hallucinations and steering work, and why correlation in activations is not causation.
+
+## Prerequisites
+
+- [Foundations Week 2 (Residual Stream)](../foundations/week02.md) and [Foundations Week 37 (Representation Geometry & Linear Probes)](../foundations/week37.md) conceptually.
+- Comfort hooking intermediate PyTorch layer activations (`register_forward_hook`).
+
+## Concepts and theory
+
+### 1. The Residual Stream as a Shared Communication Channel
+
+Because every attention head and MLP block *adds* to the residual stream ($\mathbf{x}^{(\ell+1)} = \mathbf{x}^{(\ell)} + \mathbf{a}^{(\ell)} + \mathbf{m}^{(\ell)}$), the final pre-unembedding vector is simply the **linear sum** of the token embedding plus every upstream head and MLP output:
+
+$$
+\mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{\ell=1}^{L} \mathbf{a}^{(\ell)} + \sum_{\ell=1}^{L} \mathbf{m}^{(\ell)}.
+$$
+
+That additive structure means you can inspect *how* a prediction forms layer by layer!
+
+### 2. Logit Lens — Watching a Prediction Form Layer by Layer
+
+Normally, only the final layer $\mathbf{x}^{(L)}$ is passed through the final LayerNorm and unembedding matrix $\mathbf{W}_U \in \mathbb{R}^{d_{\text{model}} \times |V|}$ to produce next-token logits. The **Logit Lens** simply applies $\mathrm{LN}_{\text{final}}$ and $\mathbf{W}_U$ to *every intermediate layer* $\mathbf{x}^{(\ell)}$:
+
+$$
+\mathbf{z}^{(\ell)} = \mathrm{LN}_{\text{final}}\big(\mathbf{x}^{(\ell)}\big)\mathbf{W}_U.
+$$
+
+On a factual prompt like `"The Eiffel Tower is located in"`, you literally watch early layers output generic continuations (`"the"`, `"a"`), middle layers abruptly promote `"Paris"`, and final layers sharpen the probability to $>0.95$. (**Tuned Lens** adds a small learned affine translator per layer to correct rotational drift between early and late layers.)
+
+### 3. Linear Probes vs. Causal Activation Patching (Correlation $\neq$ Causation)
+
+A **linear probe** ($\hat{y} = \sigma(\mathbf{w}^\top \mathbf{x}^{(\ell)} + b)$) tells you whether a concept (e.g. sentiment, truthfulness, language, or syntax) is *linearly decodable* from layer $\ell$. That is **correlational** — the feature might be present without the model actually *using* it!
+
+**Activation Patching (Causal Tracing)** establishes **causation** with a surgical counterfactual:
+1. Run a **clean prompt** $x_{\text{clean}}$ (e.g., *"When Mary and John went to the store, John gave a drink to"* → `"Mary"`) and cache every layer/head activation.
+2. Run a **corrupted prompt** $x_{\text{corrupt}}$ (e.g., swapping `"Mary"` for `"Alice"`, or adding noise) → model no longer predicts `"Mary"`.
+3. Re-run $x_{\text{corrupt}}$, but **patch (overwrite)** *one* single activation (one layer or one attention head) with its cached value from $x_{\text{clean}}$, and measure how much of the logit difference $\Delta = z_{\text{Mary}} - z_{\text{John}}$ is restored!
+
+Any head or MLP whose patch restores a large fraction of $\Delta$ is **causally load-bearing** for that circuit.
+
+### 4. Superposition, Polysemanticity, and Sparse Autoencoders (SAEs)
+
+Why can't we just inspect individual MLP neurons? Because models pack **far more features than dimensions** ($M \gg d_{\text{model}}$) by representing features as nearly-orthogonal directions in $\mathbb{R}^{d_{\text{model}}}$ (**superposition**). As a result, an individual neuron fires on multiple unrelated concepts (**polysemanticity**).
+
+A **Sparse Autoencoder (SAE)** unmixes those directions into an overcomplete, sparse basis ($d_{\text{sae}} = 4\times\text{–}32\times d_{\text{model}}$):
+
+$$
+\mathbf{f} = \mathrm{ReLU}(\mathbf{W}_{\text{enc}}(\mathbf{x} - \mathbf{b}_{\text{dec}}) + \mathbf{b}_{\text{enc}}), \qquad
+\hat{\mathbf{x}} = \mathbf{W}_{\text{dec}}\mathbf{f} + \mathbf{b}_{\text{dec}},
+$$
+
+trained with reconstruction loss plus an $L_1$ (or Top-$K$) sparsity penalty:
+
+$$
+\mathcal{L}_{\text{SAE}} = \|\mathbf{x} - \hat{\mathbf{x}}\|_2^2 + \lambda \|\mathbf{f}\|_1.
+$$
+
+Each column of $\mathbf{W}_{\text{dec}}$ becomes a much cleaner, more **monosemantic** feature direction — and adding $\alpha \cdot \mathbf{w}_j$ to the residual stream at inference time (**activation steering**) shifts model behavior along that concept without changing weights!
+
+## What you will build & measure
+
+Using a tiny open model (e.g. `gpt2` small, 124M params — runs cleanly on CPU in seconds!):
+
+1. **Logit Lens Heatmap:** Hook all 12 layers of `gpt2` on 5 factual/syntactic prompts and plot a `(layer × token_position)` grid showing the top-1 predicted token and probability of the final answer at every layer.
+2. **Causal Activation Patching (IOI Circuit):** Run the Indirect Object Identification prompt pair (*"When Mary and John went to the store, John gave a drink to..."* vs. corrupted subject) and sweep patching across all `12 layers × 12 heads` (`144` tiny forward passes). Plot the `12 × 12` causal-importance heatmap identifying which specific attention heads drive the answer.
+3. **Toy Sparse Autoencoder on Layer-6 Activations:** Collect residual-stream vectors from `gpt2` layer 6 over a few thousand tokens, train a small $4\times$ overcomplete SAE (with $L_1$ or Top-$K$ sparsity), verify reconstruction $R^2$ vs. active feature count ($L_0$), and inspect top-activating text snippets for 5 learned SAE features + test adding one feature vector as a steering nudge.
+
+## Checkable artifacts
+
+- **Logit Lens grid (`logit_lens.png`):** Visual proof of predictions crystalizing across middle-to-late layers.
+- **Head-level patching heatmap (`ioi_patching.png`):** `12 × 12` grid showing only a tiny sparse subset of heads carry the causal logit difference.
+- **SAE sparsity-vs-fidelity curve (`sae_tradeoff.csv`):** Reconstruction MSE / $R^2$ vs. mean active features ($L_0$) across 3 sparsity penalties $\lambda$, plus top-activating token examples for learned features.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** PyTorch forward-hook manager, heatmap plotting, dataset streaming for `gpt2` activations, and SAE training boilerplate.
+- **Inspect or write yourself (~45 lines):** The Logit Lens unembedding call (`ln_f(h) @ W_U`), the single-head activation-patching hook, and the 15-line `SparseAutoencoder` forward + loss (`mse + lam * l1`).
+- **Break on purpose:**
+  1. Patch a *random* early-layer head vs. the top causal head from your heatmap and verify the logit-difference recovery drops to ~0.
+  2. Set $\lambda = 0$ in your SAE and observe $R^2 \to 1$ while $L_0 \approx d_{\text{sae}}$ (dense, uninterpretable basis); crank $\lambda$ too high and watch "dead latents" emerge.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Neel Nanda, [*Mechanistic Interpretability Quickstart / Glossary*](https://www.neelnanda.io/mechanistic-interpretability/glossary) — the clearest plain-English dictionary of residual stream, induction heads, logit lens, patching, and superposition.
+- Callum McDougall (ARENA 3.0), [*Interpretability Tutorials*](https://arena-chapter1-transformer-interp.streamlit.app/) — hands-on mental models for TransformerLens, IOI circuits, and SAEs.
+- Anthropic Transformer Circuits, [*Toy Models of Superposition*](https://transformer-circuits.pub/2022/toy_model/index.html) & [*Scaling Monosemanticity*](https://transformer-circuits.pub/2024/scaling-monosemanticity/) — read the interactive visual intros (first 10 minutes of each!).
+
+**Canonical paper (optional 10-min check):**
+- Wang et al. (2022), [*Interpretability in the Wild: a Circuit for Indirect Object Identification in GPT-2 small*](https://arxiv.org/abs/2211.00593) — skim Figure 2 (the IOI circuit diagram).
+- Bricken et al. (2023), [*Towards Monosemanticity*](https://transformer-circuits.pub/2023/monosemantic-features) — skim the "Problem Setup" section (SAE architecture equation).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU (`gpt2` small 124M runs fast on CPU); optional GPU speeds up SAE training.
+- **Cost:** $0.

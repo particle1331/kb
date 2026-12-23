@@ -88,14 +88,17 @@ def test_learn_records_once_and_resumes_without_index(
     (tmp_path / "collections").mkdir()
     (tmp_path / "collections" / "attention.yaml").write_text(
         "id: attention\ntitle: Attention\ndescription: Study model internals.\n"
-        "items: []\nlessons:\n  - id: scaling\n    title: Why scale?\n"
-        "    objective: Predict the variance.\n",
+        "items: []\nlessons:\n  - id: scaling\n    title: Attention Scaling\n"
+        "    question: Why scale?\n    objective: Predict the variance.\n",
         encoding="utf-8",
     )
     args = ["--root", str(tmp_path), "learn"]
     assert main([*args, "next", "ml", "--json"]) == 0
     [school] = json.loads(capsys.readouterr().out)
     assert school["next"]["next_action"] == "Predict the variance."
+    assert school["next"]["question"] == "Why scale?"
+    assert main([*args, "next", "ml"]) == 0
+    assert "ML: ML102 · Attention Scaling\n  Why scale?\n" in capsys.readouterr().out
 
     manifest = tmp_path / "collections" / "attention.yaml"
     valid = manifest.read_text(encoding="utf-8")

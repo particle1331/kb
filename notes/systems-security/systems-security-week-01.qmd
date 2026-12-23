@@ -1,0 +1,215 @@
+---
+id: systems-security-week-01
+title: SS01. Release Engineering and Returning to a Working Version
+status: active
+source_path: systems-security/week01.md
+---
+# SS01. Release Engineering and Returning to a Working Version
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Release three versions of a supplied small API: one healthy candidate, one that changes its
+response shape, and one that returns a behaviorally wrong answer. Start each candidate next
+to the current version, run the same supplied behavior checks, and either direct the local
+proxy to it or return the proxy to the previous working version.
+
+The artifact is a release transcript showing the exact code, configuration, prompt, model
+label, and schema associated with every decision. The exercise runs locally and does not
+require an application built in an earlier lesson.
+
+## Prerequisites and scope
+
+- Deploying a containerized API and checking readiness from
+  [Guide 10](week10.md), or equivalent local Docker Compose experience.
+- Git revisions, HTTP requests, tests, and basic continuous-integration workflow syntax.
+
+The fixture supplies one API, a local reverse proxy, three candidate configurations, and a
+frozen behavior test. You implement the release manifest, checks, switching state machine,
+and report. A hosted registry, Kubernetes, multi-region traffic, artifact signing, and
+organizational approval system are optional.
+
+## Deep Mental Models & First Principles
+
+- **Immutability beats mutability in deployment:** Mutable tags like `:latest` or unversioned prompt strings make rollback impossible because "previous version" has no unique identity. An AI release artifact is the **tuple** `(code digest, lockfile hash, prompt hash, model/tokenizer revision, config hash, schema version)` — changing any one changes system behavior.
+- **Separate *deployment* from *release*:** Starting a container (`deploy`) and shifting live traffic to it (`release`) are distinct transitions. Blue/green and canary checks work because the old version stays warm and untouched until the new candidate proves itself on real invariants.
+- **Expand-and-contract is why rollback isn't magic:** Application code rolls back in seconds, *destructive* database schema changes do not. Safe rollbacks require forward-and-backward-compatible schemas (explored directly in [Week 12](week12.md)).
+- **Behavior regressions bypass traditional CI:** In AI systems, HTTP 200 and valid JSON say nothing about semantic quality. A tiny frozen behavioral suite (golden normal, abstention, and permission-denial cases) turns silent model/prompt drift into a hard release gate.
+
+## Begin with the previous version available
+
+Run version `v1` behind the proxy and save its image digest and successful behavior-test
+result. Then start candidate `v2` on a different local port without changing proxy traffic.
+Wait for readiness, send the fixed requests directly to `v2`, and switch the proxy only
+after every required check has a result.
+
+Running old and new versions side by side is a **blue/green release**. The brief check of a
+candidate before full promotion is a **canary check**. Returning traffic to the recorded
+working version is a **rollback**. In this lesson rollback changes application code and
+configuration; it does not reverse an unsafe database migration.
+
+Measure the time from the rollback decision until the fixed behavior test passes through
+the proxy again. Keep the old version running until that verification completes.
+
+## Record an immutable release manifest
+
+Each candidate manifest contains:
+
+- Git revision and container-image digest;
+- dependency-lock hash;
+- configuration and prompt hashes;
+- API schema version;
+- model and tokenizer labels;
+- database migration revision, even though the fixture does not migrate data;
+- behavior-test revision and build timestamp.
+
+Reject a floating image tag such as `latest`, a missing field, and an unknown manifest
+schema. Canonically serialize the manifest before hashing it. A human-readable name may
+point to a digest, but it cannot replace the digest in the release record.
+
+## Use four visible check layers
+
+1. **Fast checks:** unit tests, types, dependency lock, and fixture secret scan.
+2. **Compatibility checks:** API response schema and declared migration compatibility.
+3. **Behavior checks:** the supplied normal, abstention, and denied-access requests.
+4. **Candidate check:** readiness, bounded latency, error count, and one complete request
+   through the candidate port.
+
+Each layer emits a machine-readable result with status, duration, and reason. Missing or
+timed-out evidence is a failed check, not an implied pass. The promotion decision names
+every failed layer.
+
+The frozen behavior test is intentionally small. It makes the lesson runnable early and
+checks the fixture's important contract; it does not prove general model quality.
+
+## Project shape and incomplete interfaces
+
+```text
+week01/
+├── pyproject.toml
+├── fixture/
+│   ├── api.py
+│   ├── versions/
+│   └── behavior_cases.jsonl
+├── release_lab/
+│   ├── schema.py
+│   ├── manifest.py
+│   ├── checks.py
+│   ├── switch.py
+│   ├── report.py
+│   └── cli.py
+├── deploy/
+│   ├── compose.yml
+│   └── proxy/
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+@dataclass(frozen=True)
+class CheckResult:
+    name: str
+    passed: bool
+    duration_ms: float
+    reason: str
+
+@dataclass(frozen=True)
+class ReleaseDecision:
+    action: Literal["promote", "hold", "rollback"]
+    reasons: tuple[str, ...]
+
+class DeploymentPort(Protocol):
+    def start_candidate(self, manifest_digest: str) -> str: ...
+    def switch_proxy(self, deployment_id: str) -> None: ...
+    def current_deployment(self) -> str: ...
+
+def decide_release(results: list[CheckResult], *, candidate_received_traffic: bool) -> ReleaseDecision: ...
+```
+
+Keep the decision function independent of Docker and the proxy. State changes occur only
+through the deployment adapter, which makes transition tests fast and deterministic.
+
+## Exercise three candidates
+
+The healthy candidate preserves the response schema and passes the behavior cases. The
+incompatible candidate renames a required response field. The behavioral regression keeps
+the schema but answers one frozen case incorrectly.
+
+For each candidate, record:
+
+- manifest digest and candidate deployment ID;
+- result of every check layer;
+- whether proxy traffic changed;
+- final active deployment;
+- time to verified recovery when rollback was needed.
+
+The healthy candidate should promote. The schema change should stop before traffic moves.
+The behavioral regression may stop before promotion or trigger rollback during the bounded
+candidate check, depending on the state-machine path you implement. Do not tune checks after
+seeing the intended failure.
+
+## Failure-focused tests
+
+Test canonical manifest hashing, missing and floating identifiers, unknown schema versions,
+check timeout, missing result, readiness failure, promotion, hold before traffic, rollback
+after traffic, repeated rollback, and loss of the previous-version reference. A repeated
+rollback must leave the same version active.
+
+One local integration test starts `v1` and the healthy candidate, switches the proxy, and
+then returns to `v1`. Assert the behavior test passes before and after. Keep unit tests on
+fake deployment adapters.
+
+## Build sequence — 15 hours
+
+1. **Run the fixture, 2 hours.** Start `v1`, exercise the proxy, and inspect all three
+   candidates and the frozen behavior cases.
+2. **Manifest and checks, 4 hours.** Implement canonical records and the four result layers.
+3. **Release state machine, 3 hours.** Add candidate start, promotion, hold, rollback, and
+   idempotent recovery.
+4. **Candidate exercise, 3 hours.** Run all three versions and save complete transcripts.
+5. **CI wrapper and report, 3 hours.** Make one workflow call the same local CLI and explain
+   the observed decisions and limitations.
+
+## Commands and artifact
+
+```bash
+uv sync
+uv run pytest tests -q
+docker compose -f deploy/compose.yml up -d current proxy
+uv run python -m release_lab.cli baseline --out artifacts/baseline.json
+uv run python -m release_lab.cli exercise --candidates healthy incompatible regressed --out artifacts/report.md
+uv run python -m release_lab.cli rollback --to artifacts/baseline.json
+```
+
+The report contains immutable manifests, check results, transition transcripts, final proxy
+target, rollback timing, and one limitation. A strict check that blocks a healthy candidate
+or a slow rollback is useful evidence when reported rather than hidden.
+
+## Safety, hardware, and cost
+
+Use only the local disposable Compose project. Candidate containers run without root,
+privileged mode, or a mounted Docker socket. Keep secrets in local environment or CI secret
+storage and out of manifests and logs.
+
+The exercise runs on a laptop and costs $0. A hosted deployment and manual approval flow
+are optional after the local state machine and evidence are complete.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Local API fixture, Docker Compose reverse-proxy config, and release-transcript formatter.
+- **Inspect or write yourself:** Canonical immutable manifest hashing (rejecting `:latest` tags), the 4 check layers, and the pure `decide_release()` promote/hold/rollback state machine.
+- **Break on purpose:** Pass a floating `:latest` image tag or simulate a timed-out check layer — confirm the release gate fails closed and repeated rollback is idempotent.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Martin Fowler, [*Blue Green Deployment*](https://martinfowler.com/bliki/BlueGreenDeployment.html) & *Canary Release* (5-min reads).
+- Google SRE Book, [*Release Engineering*](https://sre.google/sre-book/release-engineering/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Humble & Farley, *Continuous Delivery* (Deployment Pipeline chapter summary).

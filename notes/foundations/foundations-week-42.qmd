@@ -1,0 +1,111 @@
+---
+id: foundations-week-42
+title: F42. Linear Algebra, Low-Rank Geometry & Floating-Point Numerics
+status: active
+source_path: foundations/week42.md
+---
+# F42. Linear Algebra, Low-Rank Geometry & Floating-Point Numerics
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** 0 — Mathematical & Statistical Floor
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Two silent math/hardware blind spots slow down almost every AI engineer later in the stack: **low-rank linear algebra** and **floating-point numerics**. SVD and low-rank structure are the exact geometry behind **LoRA**, **DeepSeek MLA**, **PCA/embedding whitening**, and **weight compression**; orthogonality is why **RoPE** preserves vector norms; and IEEE-754 bit budgets (**FP32 vs. BF16 vs. FP16 vs. FP8**) plus the **log-sum-exp trick** explain why naive softmax overflows to `NaN`, why FP16 training needs `GradScaler` while BF16 does not, why AdamW keeps FP32 master weights ($16\Psi$ memory math), and why outliers wreck naive quantization. This week builds concrete, code-verified intuition for both on tiny CPU experiments so every downstream week clicks immediately.
+
+## Prerequisites
+
+- Comfort with NumPy array operations (`@`, transpose, elementwise ops) and basic vector dot products.
+- No deep learning or GPU required; runs in seconds on CPU.
+
+## Concepts and theory
+
+### 1. SVD & Low-Rank Matrix Factorization (The Geometry of Compression)
+
+Every real matrix $\mathbf{W} \in \mathbb{R}^{m \times n}$ decomposes via the **Singular Value Decomposition (SVD)** into orthogonal rotations and non-negative scaling factors:
+
+$$
+\mathbf{W} = \mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top = \sum_{i=1}^{\min(m, n)} \sigma_i\,\mathbf{u}_i \mathbf{v}_i^\top,
+\qquad \sigma_1 \ge \sigma_2 \ge \dots \ge 0.
+$$
+
+- **Eckart–Young Theorem:** Keeping only the top $r$ singular values gives the **mathematically optimal rank-$r$ approximation** $\mathbf{W}_r = \mathbf{U}_r \boldsymbol{\Sigma}_r \mathbf{V}_r^\top$ in Frobenius and spectral norm.
+- **Why this shows up everywhere in modern AI:**
+  - **LoRA ([Week 23](week23.md)):** Fine-tuning weight updates $\Delta \mathbf{W}$ empirically have very low intrinsic rank, so parameterizing $\Delta \mathbf{W} = \frac{\alpha}{r}\mathbf{B}\mathbf{A}$ with $\mathbf{B} \in \mathbb{R}^{m \times r}, \mathbf{A} \in \mathbb{R}^{r \times n}$ cuts trainable parameters from $mn$ to $r(m+n)$ while capturing most of the update's energy.
+  - **Multi-Head Latent Attention / MLA ([Week 39](week39.md)):** Projects KV states into a low-rank subspace to shrink KV-cache HBM traffic.
+  - **PCA & Embedding Whitening ([Week 37](week37.md)):** Centering and rescaling along the principal singular vectors $\mathbf{V}$ undoes embedding anisotropy ("narrow cone" collapse).
+
+### 2. Orthogonality, Projections & Condition Numbers
+
+- **Orthogonal matrices** ($\mathbf{R}^\top \mathbf{R} = \mathbf{I}$) rotate/reflect without stretching: $\|\mathbf{R}\mathbf{x}\|_2 = \|\mathbf{x}\|_2$ and $(\mathbf{R}\mathbf{x})^\top(\mathbf{R}\mathbf{y}) = \mathbf{x}^\top\mathbf{y}$. This exact property is why **RoPE** ([Week 1](week01.md)) encodes relative position cleanly via $\mathbf{R}_i^\top \mathbf{R}_j = \mathbf{R}_{j-i}$ without distorting query/key magnitudes.
+- **Condition number** $\kappa(\mathbf{H}) = \sigma_{\max} / \sigma_{\min}$ measures how elongated a loss valley is. High $\kappa$ makes plain SGD bounce back and forth across the narrow ravine while crawling along the valley floor — the geometric reason **momentum**, **AdamW**, and **LayerNorm/RMSNorm** exist ([Deep Learning Weeks 2–3](../deep-learning/week02.md)).
+- **Shape-first matrix calculus sanity check:** For $\mathbf{Y} = \mathbf{A}\mathbf{B}$ with $\mathbf{A} \in \mathbb{R}^{p \times q}, \mathbf{B} \in \mathbb{R}^{q \times r}$, upstream gradient $\bar{\mathbf{Y}} \in \mathbb{R}^{p \times r}$ must map to $\bar{\mathbf{A}} \in \mathbb{R}^{p \times q}$ and $\bar{\mathbf{B}} \in \mathbb{R}^{q \times r}$. Only $\bar{\mathbf{Y}}\mathbf{B}^\top$ and $\mathbf{A}^\top\bar{\mathbf{Y}}$ have matching dimensions — a 2-second check that catches half of all backprop bugs.
+
+### 3. Floating-Point Numerics: FP32 vs. BF16 vs. FP16 vs. FP8
+
+A floating-point number packs three fields: **sign (1 bit)**, **exponent** (controls *dynamic range* — largest/smallest representable magnitude), and **mantissa / significand** (controls *precision* — relative spacing between adjacent numbers):
+
+| Format | Total Bits | Exponent Bits | Mantissa Bits | Max Value | Smallest Normal | Key Practical Consequence |
+|---|---:|---:|---:|---:|---:|---|
+| **FP32** | 32 | 8 | 23 | $\approx 3.4 \times 10^{38}$ | $\approx 1.2 \times 10^{-38}$ | Reference precision; used for **AdamW master weights & optimizer states** |
+| **BF16** | 16 | **8** | 7 | $\approx 3.4 \times 10^{38}$ | $\approx 1.2 \times 10^{-38}$ | **Same dynamic range as FP32!** Rarely overflows/underflows → no `GradScaler` needed |
+| **FP16** | 16 | 5 | **10** | **$65{,}504$** | $\approx 6.1 \times 10^{-5}$ | Higher precision than BF16, but tiny dynamic range → gradients underflow to `0` or overflow to `inf` without loss scaling (`GradScaler`) |
+| **FP8 (E4M3 / E5M2)** | 8 | 4 or 5 | 3 or 2 | $448$ / $57{,}344$ | — | Needs per-tensor or per-block scaling factors; E4M3 for weights/activations, E5M2 for gradients |
+
+**The swamping (precision-loss) trap:** In BF16, machine epsilon is $\varepsilon \approx 2^{-7} \approx 7.8 \times 10^{-3}$. If a weight is $w = 1.0$ and your optimizer step is $-\eta g = -10^{-4}$, then $\mathrm{bf16}(1.0 - 10^{-4}) = 1.0$ — **the update silently vanishes to zero!** That single hardware fact is why mixed-precision training ([Deep Learning Week 10](../deep-learning/week10.md) & [Week 24](../deep-learning/week24.md)) keeps **FP32 master weights** even while running matmuls in BF16.
+
+### 4. Numerical Stability Primitives: Log-Sum-Exp & Safe Normalization
+
+Raw textbook formulas routinely blow up in floating point:
+- **Naive softmax** $\frac{e^{z_i}}{\sum_j e^{z_j}}$ overflows to `inf / inf = NaN` in FP32 as soon as any logit $z_i > 88.7$ (and in FP16 as soon as $z_i > 11.1$!).
+- **The Log-Sum-Exp trick:** Subtract $m = \max_j z_j$ first:
+
+$$
+\log \sum_j e^{z_j} = m + \log \sum_j e^{z_j - m},
+\qquad
+\mathrm{softmax}(\mathbf{z})_i = \frac{e^{z_i - m}}{\sum_j e^{z_j - m}}.
+$$
+
+Every exponent satisfies $z_j - m \le 0$, so $e^{z_j - m} \in (0, 1]$ — overflow is impossible, and at least one term equals $1$, so underflow of the denominator to $0$ is also impossible! This exact invariant powers standard softmax, fused cross-entropy, and **FlashAttention's online softmax** ([Week 38](week38.md)).
+
+## What you will build & measure
+
+Three fast, pure-NumPy/PyTorch CPU experiments that turn these concepts into permanent reflexes:
+
+1. **SVD Low-Rank Approximation & Spectrum Decay (`svd_lab.py`):** Take a real pretrained linear weight matrix (or structured synthetic matrix with planted low-rank signal + noise), compute its SVD, plot cumulative spectral energy vs. rank $r$, and measure relative Frobenius error + parameter compression ratio $r(m+n)/(mn)$ across $r \in \{1, 2, 4, 8, 16, 32, 64\}$. Also demonstrate whitening an anisotropic 2D/high-D cloud via $\mathbf{U}\boldsymbol{\Sigma}^{-1}$.
+2. **FP32 vs. BF16 vs. FP16 Failure Lab (`numerics_lab.py`):**
+   - Sweep magnitude $10^{-8} \to 10^{6}$ across `float32`, `float16`, and `bfloat16` to map the exact underflow/overflow cliffs.
+   - Simulate 1,000 small SGD updates ($w \leftarrow w - 10^{-4}$) starting from $w = 1.0$ in pure `bfloat16` vs. `bfloat16` compute + `float32` master weight — showing pure `bfloat16` freezing completely while the master-weight version tracks FP32!
+   - Measure quantization error of a normal vector vs. a vector with a single $50\times$ outlier coordinate (previewing INT8/NF4 outlier sensitivity in [Week 6](week06.md)).
+3. **Stable Log-Sum-Exp & Softmax Stress Test (`stability_lab.py`):** Compare naive `exp(z)/sum(exp(z))` vs. shifted log-sum-exp softmax and log-softmax across logits scaled by $1, 10, 100, 1000$ in FP32 and FP16, verifying exact parity where naive survives and zero `NaN`/`inf` where naive explodes.
+
+## Checkable artifacts
+
+- **SVD compression curve (`svd_energy_vs_rank.png`):** Reconstruction error and parameter savings vs. rank $r$.
+- **Precision & master-weight table (`float_formats_report.csv`):** Underflow/overflow thresholds and 1,000-step update drift for FP32, FP16, pure BF16, and mixed-precision BF16+FP32 master weights.
+- **Stability test suite (`test_numerics.py`):** Unit tests verifying orthogonality norm preservation, Eckart–Young error monotonicity, BF16 swamping reproduction, and `NaN`-free log-sum-exp at $z = 1000$.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic matrix/cloud generators, matplotlib spectrum & precision-cliff plots, and CLI report formatting.
+- **Inspect or write yourself (~45 lines):** Rank-$r$ SVD truncation + compression math, the 10-line BF16 swamping vs. FP32 master-weight loop, and `logsumexp` / `stable_log_softmax`.
+- **Break on purpose:**
+  1. Remove the `m = z.max()` shift from softmax and pass logits around `100.0` (FP32) or `15.0` (FP16) — watch `NaN` appear immediately.
+  2. Run 1,000 steps of `w = (w - lr * grad).to(torch.bfloat16)` with `lr * grad = 1e-4` at `w = 1.0` and observe `w` never moving by a single bit!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- 3Blue1Brown, *Essence of Linear Algebra* (Chapters on Eigenvectors, Change of Basis & Orthogonal Transformations) — 30 minutes of clean geometric intuition.
+- Gregory Gundersen, [*The Log-Sum-Exp Trick*](https://gregorygundersen.com/blog/2020/02/09/log-sum-exp/) — concise 5-minute derivation of overflow/underflow safety.
+- Hugging Face / Tim Dettmers, [*A Gentle Introduction to 8-bit / BF16 / FP16 Precision in Deep Learning*](https://huggingface.co/blog/hf-bitsandbytes-integration) & PyTorch Blog on Mixed Precision — crystal-clear bit diagrams for FP32/BF16/FP16/FP8.
+
+**Canonical paper (optional 10-min check):**
+- Micikevicius et al. (2018), [*Mixed Precision Training*](https://arxiv.org/abs/1710.03740) — skim Figure 1 (FP32 master weights loop) and Section 3.2 (loss scaling for FP16 underflow).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only (~5 seconds runtime).
+- **Cost:** $0.

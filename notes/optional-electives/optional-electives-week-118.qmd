@@ -1,0 +1,392 @@
+---
+id: optional-electives-week-118
+title: MISC18. DQN From Scratch
+status: active
+source_path: optional_electives/week118.md
+---
+# MISC18. DQN From Scratch
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 2 — Deep RL
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Naive Q-learning combined with neural networks diverges without specific
+stabilizers, and this week shows exactly why by removing them one at a time.
+You implement a Deep Q-Network with experience replay and a target network on
+CartPole (or a similarly small control task), then ablate it by removing the
+target network and, separately, removing replay. A training-stability
+comparison across the full agent, the no-target-network variant, and the
+no-replay variant — at identical hyperparameters otherwise — isolates each
+stabilizer's contribution. The result pins down precisely which stabilizer
+fixes which failure mode.
+
+This is the first week of Arc 2. The jump from Arc 1 is that the value
+function is no longer a table you can index — it is a neural network, and that
+single change breaks the convergence guarantees you relied on in Week 4. The
+whole week is about understanding *why* it breaks and *what* the two canonical
+patches actually do.
+
+## Prerequisites
+
+- **Week 4 (Tabular Q-Learning and SARSA)** — DQN is tabular Q-learning with
+  the table replaced by a function approximator. You should be able to write
+  the tabular Q-learning update from memory before starting.
+- **The Bellman optimality equation and bootstrapping** (Weeks 2–3) — you need
+  to be comfortable with the idea that a value estimate is regressed toward a
+  target built from *its own* later estimates.
+- **PyTorch training loops** (Foundations) — defining an MLP, computing a loss,
+  calling `.backward()`, stepping an optimizer, and detaching tensors from the
+  graph. The `.detach()` step is not incidental here; it is load-bearing.
+- **The off-policy idea** — Q-learning learns the greedy policy's values while
+  behaving ε-greedily. Replay only makes sense because Q-learning is off-policy.
+
+## Concepts: why naive Q-learning + a neural net diverges
+
+### From a table to a function approximator
+
+Tabular Q-learning updates one cell at a time:
+
+$$
+Q(s, a) \leftarrow Q(s, a) + \alpha \big[ r + \gamma \max_{a'} Q(s', a') - Q(s, a) \big]
+$$
+
+Each cell is independent. Updating $Q(s,a)$ touches nothing else, and the
+update is a contraction — it provably converges. Replace the table with a
+parameterized network $Q_\theta(s,a)$ and you are now doing regression: one
+gradient step on the loss for a single transition moves *every* weight, and so
+changes $Q_\theta$ at states you never visited. Generalization is exactly what
+you want for large state spaces and exactly what destroys the convergence
+argument.
+
+### The two things that break
+
+**1. A moving target.** The regression target for a transition is
+
+$$
+y = r + \gamma \max_{a'} Q_\theta(s', a')
+$$
+
+but $\theta$ is what you are updating. When you take a gradient step to pull
+$Q_\theta(s,a)$ toward $y$, you also move $Q_\theta(s', a')$ — and therefore
+$y$ itself moves. You are chasing a target that runs away from you as you
+approach it. With bootstrapping, function approximation, and off-policy
+updates all present at once (the "deadly triad"), the estimates can spiral
+upward without bound instead of settling.
+
+**2. Correlated, non-stationary data.** Consecutive transitions in an episode
+are highly correlated — CartPole states one step apart look almost identical.
+SGD assumes roughly i.i.d. samples; feeding it a stream of correlated
+transitions makes each minibatch a narrow, biased slice of experience. Worse,
+the data distribution shifts as the policy improves, so the network keeps
+overfitting to whatever it saw most recently and forgetting the rest.
+
+### The two patches
+
+**Experience replay** stores transitions $(s, a, r, s', \text{done})$ in a
+fixed-size buffer and trains on uniformly sampled minibatches from it. This
+breaks temporal correlation (a batch mixes transitions from many different
+times and episodes) and reuses each transition many times, improving sample
+efficiency. It directly targets failure mode 2.
+
+**A target network** is a periodically-frozen copy $Q_{\theta^-}$ used *only*
+to compute the bootstrap target:
+
+$$
+y = r + \gamma \max_{a'} Q_{\theta^-}(s', a')
+$$
+
+The online network $Q_\theta$ is trained to match $y$; the target network's
+weights $\theta^-$ are held fixed and only synced from $\theta$ every $C$
+steps (a hard copy) or blended slowly (a Polyak/soft update). Because $y$ no
+longer depends on the parameters currently being updated, the target stops
+running away within each interval. This directly targets failure mode 1.
+
+The per-batch loss the online network minimizes is the mean squared (or Huber)
+Bellman error:
+
+$$
+\mathcal{L}(\theta) = \mathbb{E}_{(s,a,r,s') \sim \mathcal{D}}
+\Big[ \big( \underbrace{r + \gamma \max_{a'} Q_{\theta^-}(s', a')}_{\text{fixed target } y} - Q_\theta(s, a) \big)^2 \Big]
+$$
+
+with the terminal case $y = r$ when `done` is true (no bootstrap past the end
+of an episode — a common and consequential bug if you forget it). Huber loss is
+worth preferring over MSE because it caps the gradient magnitude of large
+Bellman errors, which is another mild stabilizer.
+
+The whole ablation this week hinges on being able to switch each of these two
+mechanisms off independently while holding everything else fixed.
+
+## What you're building
+
+A small, instrumentable DQN codebase plus a driver that runs the three-way
+stability ablation. Keep the network tiny (two hidden layers) — CartPole does
+not need more, and a small net makes the failure modes appear faster and
+cleaner.
+
+### Suggested file structure
+
+```
+courses/reinforcement-learning/week05/
+├── README.md            # this guide
+├── network.py           # Q-network (MLP)
+├── replay.py            # replay buffer
+├── agent.py             # DQN agent: act + learn step
+├── trainer.py           # training loop + logging
+├── ablation.py          # runs full / no-target / no-replay, seeded
+├── plot.py              # learning + stability curves from logs
+└── tests/
+    ├── test_replay.py
+    └── test_agent.py
+```
+
+### Stub interfaces
+
+These are shells to fill in — signatures and contracts, not implementations.
+The point of the week is that *you* write the core update.
+
+`network.py`:
+
+```python
+import torch.nn as nn
+
+class QNetwork(nn.Module):
+    """Maps a state vector to one Q-value per discrete action."""
+    def __init__(self, obs_dim: int, n_actions: int, hidden: int = 128):
+        super().__init__()
+        # TODO: small MLP, e.g. obs_dim -> hidden -> hidden -> n_actions
+        ...
+
+    def forward(self, obs):  # obs: (batch, obs_dim) -> (batch, n_actions)
+        ...
+```
+
+`replay.py`:
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class Transition:
+    state: ...
+    action: int
+    reward: float
+    next_state: ...
+    done: bool
+
+class ReplayBuffer:
+    """Fixed-capacity ring buffer with uniform random sampling."""
+    def __init__(self, capacity: int):
+        ...  # TODO: preallocate or use a deque
+
+    def push(self, transition: Transition) -> None:
+        ...  # TODO: overwrite oldest when full
+
+    def sample(self, batch_size: int):
+        ...  # TODO: uniform sample -> batched tensors (s, a, r, s', done)
+
+    def __len__(self) -> int:
+        ...
+```
+
+For the **no-replay** ablation, do not delete this class — instead configure a
+degenerate buffer (capacity == batch size, or a switch that samples only the
+most recent transitions). Keeping one code path with a flag is what makes the
+ablation honest: only the mechanism under test changes.
+
+`agent.py`:
+
+```python
+class DQNAgent:
+    def __init__(self, obs_dim, n_actions, *,
+                 use_target_network: bool = True,
+                 use_replay: bool = True,
+                 gamma: float = 0.99,
+                 target_sync_every: int = ...,   # C, in gradient steps
+                 lr: float = ...):
+        # online net; if use_target_network, a frozen copy synced every C steps
+        ...
+
+    def act(self, state, epsilon: float) -> int:
+        """ε-greedy over Q_online(state)."""
+        ...
+
+    def learn(self, batch) -> float:
+        """One gradient step on the Bellman error. Returns the loss.
+        - target uses Q_target if use_target_network else Q_online
+        - the target tensor MUST be detached from the graph
+        - terminal transitions use y = r (no bootstrap)
+        """
+        ...
+
+    def maybe_sync_target(self, step: int) -> None:
+        ...  # hard copy every C steps, or Polyak update
+```
+
+`trainer.py`:
+
+```python
+def train(agent, env, *, total_steps: int, seed: int,
+          warmup_steps: int, batch_size: int,
+          eps_schedule) -> dict:
+    """Interact, store, learn; log episode returns + loss per step.
+    Returns a dict of logged arrays for plotting/analysis.
+    """
+    ...  # TODO: step loop; push transition; if len(buffer) > warmup: agent.learn
+```
+
+`ablation.py`:
+
+```python
+CONFIGS = {
+    "full":       dict(use_target_network=True,  use_replay=True),
+    "no_target":  dict(use_target_network=False, use_replay=True),
+    "no_replay":  dict(use_target_network=True,  use_replay=False),
+}
+
+def run_ablation(seeds: list[int]) -> dict:
+    """Train each config across all seeds at identical hyperparameters.
+    Return per-config, per-seed logs for aggregation.
+    """
+    ...
+```
+
+## How to build it
+
+Build in dependency order and test each piece before wiring the next in.
+
+1. **`QNetwork`.** A two-hidden-layer MLP. Confirm a forward pass on a batch of
+   random states returns shape `(batch, n_actions)`. Nothing subtle here.
+2. **`ReplayBuffer`.** Get `push`, `sample`, `__len__`, and the full-capacity
+   overwrite behavior right. This is where off-by-one and stale-reference bugs
+   live. Test it in isolation (below) before it touches the agent.
+3. **`DQNAgent.act`.** ε-greedy: random action with probability ε, else
+   `argmax` of the online Q-values. Verify ε=0 is greedy and ε=1 is uniform.
+4. **`DQNAgent.learn`.** The heart of the week. Assemble the target $y$, take
+   the loss against $Q_\theta(s,a)$ for the *actions actually taken* (gather
+   along the action dimension), backprop, step. Two failure points to watch:
+   forgetting to `detach` the target (so gradients leak into the target and the
+   thing collapses), and forgetting the terminal `y = r` case.
+5. **Target sync.** Implement `maybe_sync_target` and the `use_target_network`
+   switch. When the switch is off, the target is computed from the online net —
+   this is the whole no-target ablation.
+6. **`trainer.py`.** The interaction loop: choose action, step env, push
+   transition, and once past a warmup, sample a batch and call `learn`. Decay ε
+   over training. Log episode return and per-step loss.
+7. **`ablation.py` + `plot.py`.** Only after a single `full` run learns
+   CartPole reliably, wire up the three-config, multi-seed driver.
+
+Get the `full` config solving CartPole first. Do not attempt the ablation until
+the full agent is unambiguously working — otherwise you cannot tell an ablation
+effect from a bug.
+
+### Hyperparameters to fix and hold constant
+
+Pick reasonable values once and freeze them across all three configs — the
+ablation is only meaningful at *matched* hyperparameters:
+
+- discount $\gamma \approx 0.99$
+- learning rate $\approx 10^{-3}$ (Adam)
+- batch size $\approx 64$–$128$
+- replay capacity $\approx 10^4$–$10^5$ (full/no-target); degenerate for no-replay
+- target sync $C \approx$ a few hundred to ~1000 gradient steps (or Polyak $\tau \approx 0.005$)
+- ε decayed from $1.0$ to $\approx 0.02$–$0.05$ over early training
+- a warmup of a few hundred–thousand random steps before learning begins
+
+## The checkable artifact: the stability ablation
+
+This is what you are actually producing — a reproducible experiment, not just a
+working agent.
+
+### Methodology
+
+- **Three configurations, one code path:** `full` (target + replay),
+  `no_target` (replay only, target computed from the online net), `no_replay`
+  (target net, but the buffer degenerates so batches are the most-recent,
+  correlated transitions). Every other hyperparameter is identical across all
+  three.
+- **Multiple seeds.** RL results are high-variance; a single seed proves
+  nothing. Run each config over **at least 5 seeds** (more if cheap). Seed
+  Python, NumPy, PyTorch, and the environment reset.
+- **Fixed training budget.** The same `total_steps` (or episodes) for all runs.
+- **Metrics to log per run:** episode return over time, and the per-step
+  Bellman-error loss. Both matter — the loss reveals divergence even when
+  return is still noisy.
+- **Aggregate across seeds:** plot the mean episode return with a shaded
+  min–max or ±1 std band, per config, on shared axes. Optionally report a
+  scalar summary: mean return over the final N episodes, and the fraction of
+  seeds that reached a "solved" threshold (e.g. CartPole return ≥ 475).
+
+### Expected result shape
+
+State your prediction before running, then check it. The canonical outcome:
+
+- **`full`** climbs steadily to the solved threshold and stays there; loss
+  settles to a low, stable band.
+- **`no_target`** learns much more erratically — returns swing wildly, some
+  seeds progress then collapse, and the loss shows the runaway/oscillating
+  signature of the moving target. A fraction of seeds may never solve within
+  the budget. This is failure mode 1 (moving target) made visible.
+- **`no_replay`** learns slowly and unstably, or plateaus well below the full
+  agent, because each batch is a narrow, correlated slice and transitions are
+  seen essentially once. This is failure mode 2 (correlated data) made visible.
+
+The exact severity and which variant looks worse will depend on your
+hyperparameters and seeds — that variability is itself part of the lesson.
+What must hold is the *directional* result: removing either stabilizer
+measurably degrades stability relative to `full`, and the two degrade in
+recognizably different ways. Your write-up should name which stabilizer fixes
+which failure mode, backed by your own curves.
+
+A short results note (a few sentences plus the aggregated plot) committed
+alongside the code is the deliverable. If both ablations look identical to
+`full`, something is wrong — most often the no-replay switch is still sampling
+a real buffer, or the no-target switch is accidentally still detaching a frozen
+copy.
+
+## How to run and test it
+
+Suggested entry points (adapt to your setup):
+
+```
+# smoke-test a single full run
+uv run python trainer.py --config full --seed 0
+
+# the full three-way, multi-seed ablation + plot
+uv run python ablation.py --seeds 0 1 2 3 4
+uv run python plot.py
+```
+
+Tests worth writing (`tests/`):
+
+- **`test_replay.py`** — pushing past capacity overwrites the oldest and keeps
+  `len == capacity`; `sample` returns correctly-shaped, correctly-typed batched
+  tensors; sampling more than is stored is handled deterministically.
+- **`test_agent.py`** — `act(state, epsilon=0.0)` is deterministic and equals
+  the argmax of the online Q-values; `act(state, epsilon=1.0)` is uniform over
+  actions; a single `learn` step reduces the loss on a fixed synthetic batch;
+  the terminal case sets $y = r$ (no bootstrap) when `done` is true; the target
+  tensor carries no gradient (assert `requires_grad` is false on it).
+
+Run the suite:
+
+```
+uv run pytest courses/reinforcement-learning/week05/tests -q
+```
+
+The unit tests protect the two subtle correctness points — terminal handling
+and target detachment — that most often silently corrupt the ablation.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU is entirely sufficient — CartPole-scale problems with a
+  two-layer MLP train in minutes per run on a laptop. A free Colab T4 or
+  similar GPU shortens wall-clock time across the multi-seed sweep but is not
+  required.
+- **Cost:** $0. Gymnasium runs locally; there are no hosted API calls anywhere
+  in this week.
+- **Subscriptions:** none. No Docker or cloud account needed. Budget roughly
+  15–20 hours of AI-assisted work, most of it on `learn` correctness and
+  interpreting the ablation curves rather than on boilerplate.

@@ -1,0 +1,417 @@
+---
+id: optional-electives-week-107
+title: MISC7. Correction-to-Preference-Data Flywheel
+status: active
+source_path: optional_electives/week107.md
+---
+# MISC7. Correction-to-Preference-Data Flywheel
+
+- **Course:** [AI Engineering Applications](../ai-apps/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** This application-specific correction-data loop is outside the 99-build core.
+> Synthetic-data curation and post-training remain in the active Language Models course.
+
+## Abstract
+
+Human corrections are training data if captured in the right format, and most
+applications throw this signal away entirely. This week builds a
+meeting-summarizer with a correction UI, logs each correction as a preference
+pair (the original output rejected, the corrected version chosen), and
+periodically fine-tunes a small distilled model on the accumulated pairs.
+Accuracy-per-dollar is measured for the fine-tuned distilled model against
+calling the base LLM every time, after a fixed number of accumulated
+corrections. The result is a concrete data flywheel turning routine human
+edits into a cheaper, continuously improving model.
+
+## Prerequisites
+
+- Comfortable calling a hosted LLM API and shaping a prompt into structured
+  output — the summarizer front half is Foundations-level agent/inference work.
+- Basic supervised fine-tuning of a small open model with LoRA/PEFT, and enough
+  familiarity with tokenization and a training loop to run one to completion.
+- The calibration/thresholding instinct from the confidence-scoring weeks helps
+  when you decide *which* corrections are worth keeping, but no week's code is
+  needed here — weeks in this course are independent.
+
+## The one idea
+
+Every time a human edits a machine-generated summary, they hand you a labeled
+comparison for free: the text they deleted is a **rejected** response and the
+text they wrote is a **chosen** response, for the *same input*. That is exactly
+the shape a preference optimizer consumes. The naive application logs the final
+summary (or nothing) and discards the edit. The careful application logs the
+*pair* — `(transcript, rejected_summary, chosen_summary)` — and every few
+hundred of them becomes a training set that teaches a small, cheap model to
+produce the corrected style directly, so the expensive base model is called
+less and less over time.
+
+The mechanism this week isolates is the **flywheel**: does routing edits into a
+periodic fine-tune actually buy you a cheaper model at equal quality, or does it
+just feel productive? You prove it with an accuracy-per-dollar number, not a
+vibe.
+
+## Concepts and theory
+
+### Why a preference pair, not just the corrected text
+
+You could log only the corrected summary and do plain supervised fine-tuning
+(SFT) on `(transcript → corrected_summary)`. That works, and you should support
+it as a baseline. But the correction carries *contrastive* information that SFT
+throws away: it tells you not just what good looks like, but what the model
+*actually did wrong* and should be pushed away from. Preference optimization
+uses both sides.
+
+Let the base/distilled model define a policy $\pi_\theta(y \mid x)$ over
+summaries $y$ given transcript $x$. A human correction gives a preferred
+(chosen) response $y_w$ and a dispreferred (rejected) response $y_l$. Direct
+Preference Optimization (DPO) fine-tunes $\pi_\theta$ directly on such pairs,
+with no separate reward model, by minimizing
+
+$$
+\mathcal{L}_{\text{DPO}}(\theta) = -\,\mathbb{E}_{(x,\,y_w,\,y_l)}
+\left[
+\log \sigma\!\left(
+\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+-
+\beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+\right)
+\right]
+$$
+
+where $\pi_{\text{ref}}$ is a frozen copy of the starting model, $\sigma$ is the
+logistic function, and $\beta$ controls how far $\pi_\theta$ is allowed to drift
+from the reference. Intuitively, the term inside $\sigma$ is the model's
+**implicit reward margin**: how much more probability mass (relative to the
+reference) the policy assigns to the chosen summary over the rejected one. The
+loss pushes that margin positive while $\beta$ penalizes wandering too far from
+$\pi_{\text{ref}}$ — which is what keeps a small model from collapsing into
+degenerate outputs after only a few hundred pairs.
+
+You do not need to derive DPO from scratch; you need to know which four tensors
+go into the loss — chosen/rejected log-probs under policy and under reference —
+and that the reference model is frozen. Use a library implementation (e.g. TRL's
+`DPOTrainer`) and treat the loss above as the contract it fulfils.
+
+> **Mental model.** SFT says "write it like this." DPO says "prefer this over
+> that." A correction is literally a "this over that," so it is preference data
+> in its native form — you're storing it, not synthesizing it.
+
+### Distillation, and why the student is small
+
+The base LLM is the teacher; the small open model you fine-tune is the student.
+Two things are happening at once:
+
+1. **Distillation of task behavior** — the student learns to imitate the
+   teacher's summarization competence on your domain of meetings.
+2. **Preference correction** — on top of that, the accumulated human edits steer
+   the student toward *your* corrected style, which the teacher never quite hits.
+
+The student is deliberately small (a few-billion-parameter open model with LoRA)
+so that per-summary inference cost drops by an order of magnitude versus a
+frontier hosted call. The whole economic argument of the week is: pay a fixed,
+occasional fine-tuning cost to move recurring per-call cost down.
+
+### The economic claim, made precise
+
+The checkable claim is about **accuracy per dollar**. Define, over an evaluation
+set of $N$ meetings, an accuracy score $A(\text{system}) \in [0, 1]$ (defined
+below) and a total cost $C(\text{system})$ in dollars to summarize those $N$
+meetings. The metric is
+
+$$
+\text{APD}(\text{system}) = \frac{A(\text{system})}{C(\text{system})}.
+$$
+
+The flywheel wins if, after $K$ accumulated corrections,
+
+$$
+\text{APD}(\text{distilled}_K) > \text{APD}(\text{base LLM every time}),
+$$
+
+ideally with $A(\text{distilled}_K)$ within a small tolerance of the base
+model's accuracy — a cheaper system that is also *good enough*, not merely
+cheaper. Report both the ratio and the raw $(A, C)$ pair so a reader can see
+whether the win came from cost, quality, or both. If you want an
+amortized view, fold the one-time fine-tune cost $C_{\text{ft}}$ into the
+per-meeting denominator over the expected number of future summaries $M$:
+$C(\text{distilled}) = M \cdot c_{\text{infer}} + C_{\text{ft}}$, and show the
+break-even $M$ at which the distilled system overtakes the base model.
+
+### Defining accuracy for a summary
+
+Summarization has no single right answer, so pin down a scoring function and
+keep it fixed across all systems:
+
+- A **reference-based** score against held-out human-corrected summaries
+  (e.g. ROUGE-L or BERTScore) — cheap, deterministic, but blunt.
+- An **LLM-as-judge** score: a strong model rates each summary on a rubric
+  (faithfulness to the transcript, coverage of decisions/action items,
+  absence of hallucinated commitments). Fix the judge model, the rubric, and the
+  temperature; judge every system with the *identical* call.
+
+Use the LLM-judge rubric score as the headline accuracy and report the
+reference-based score alongside it as a sanity check. Both must be computed the
+same way for base and distilled systems, or the APD comparison is meaningless.
+
+## What you're building
+
+A small full-stack flywheel: a summarizer service, a correction UI that emits
+preference pairs, a datastore of those pairs, a periodic fine-tune job, and an
+evaluation harness that produces the accuracy-per-dollar comparison.
+
+```
+week12-correction-flywheel/
+├── README.md
+├── pyproject.toml
+├── .env.example              # API keys, model ids — never commit real .env
+├── app/
+│   ├── summarize.py          # transcript -> summary via base LLM or student
+│   ├── ui.py                 # correction UI: show summary, capture the edit
+│   └── schema.py             # PreferencePair, Summary, Correction dataclasses
+├── data/
+│   ├── store.py              # append/read preference pairs (jsonl or sqlite)
+│   └── curate.py             # filter/dedupe edits into training-worthy pairs
+├── train/
+│   ├── build_dataset.py      # store -> DPO/SFT-ready dataset split
+│   ├── finetune_dpo.py       # LoRA DPO fine-tune of the small student
+│   └── finetune_sft.py       # SFT baseline on corrected text only
+├── eval/
+│   ├── judge.py              # fixed LLM-as-judge rubric scorer
+│   ├── cost.py               # token accounting -> dollars per system
+│   └── benchmark.py          # runs all systems, emits the APD report
+├── datasets/
+│   ├── transcripts/          # meeting transcripts (synthetic or public)
+│   └── eval_set.jsonl        # held-out {transcript, reference_summary}
+└── reports/
+    └── apd_report.md         # generated: accuracy-per-dollar comparison
+```
+
+### Key data shapes
+
+```python
+# app/schema.py
+from dataclasses import dataclass, field
+from datetime import datetime
+
+@dataclass
+class Summary:
+    transcript_id: str
+    text: str
+    model_id: str          # which system produced it (base vs student vN)
+    prompt_version: str
+    created_at: datetime
+
+@dataclass
+class PreferencePair:
+    """One human correction, in preference-optimization native form."""
+    transcript_id: str
+    prompt: str            # the exact input the model saw (transcript + instr.)
+    chosen: str            # the human-corrected summary  (y_w)
+    rejected: str          # the original model summary   (y_l)
+    edit_distance: float   # how large the correction was (for curation)
+    corrector_id: str      # provenance; do NOT store as free-text PII downstream
+    created_at: datetime
+
+    def is_trainworthy(self, min_edit: float, max_edit: float) -> bool:
+        """A pair is useful only if the edit is neither trivial nor a rewrite."""
+        ...  # TODO: threshold on edit_distance; drop no-ops and full rewrites
+```
+
+### The summarizer and correction capture (stubs)
+
+```python
+# app/summarize.py
+from typing import Protocol
+from app.schema import Summary
+
+class SummarizerBackend(Protocol):
+    model_id: str
+    def summarize(self, transcript: str) -> str: ...
+
+class HostedLLM:
+    """Base teacher: a frontier hosted model behind an API key from env."""
+    def __init__(self, model_id: str) -> None:
+        ...  # TODO: read key from env; never hardcode or commit it
+    def summarize(self, transcript: str) -> str:
+        ...  # TODO: build the fixed summarization prompt, call API, return text
+
+class DistilledStudent:
+    """Small local/open model, optionally LoRA-adapted from the last fine-tune."""
+    def __init__(self, base_model_id: str, adapter_path: str | None) -> None:
+        ...  # TODO: load base + optional LoRA adapter
+    def summarize(self, transcript: str) -> str:
+        ...  # TODO: run local inference with the SAME prompt template
+```
+
+```python
+# app/ui.py
+from app.schema import PreferencePair
+
+def capture_correction(transcript_id: str, prompt: str,
+                       original: str, edited: str) -> PreferencePair | None:
+    """Turn a UI edit into a preference pair.
+
+    Returns None when the human made no meaningful change, so no-op 'accepts'
+    don't pollute the training set.
+    """
+    ...  # TODO: compute edit distance; if edited == original -> None;
+         #       else build PreferencePair(chosen=edited, rejected=original, ...)
+```
+
+Any minimal UI works — a Streamlit/Gradio page or a tiny FastAPI form. The UI is
+plumbing; keep it thin. What matters is that the *edit* is captured with the
+exact prompt the model saw, so the stored pair is reproducible.
+
+### The training half (stubs)
+
+```python
+# train/build_dataset.py
+def build_preference_dataset(store_path: str, out_path: str,
+                             min_edit: float, max_edit: float) -> dict:
+    """Read stored pairs, keep only train-worthy ones, split train/val.
+
+    Returns basic stats (kept, dropped, split sizes) for the report.
+    """
+    ...  # TODO: load pairs, filter with is_trainworthy, dedupe, write splits
+```
+
+```python
+# train/finetune_dpo.py
+def finetune_dpo(base_model_id: str, dataset_path: str, out_adapter: str,
+                 beta: float = 0.1, lora_r: int = 16) -> str:
+    """LoRA DPO fine-tune of the student on accumulated preference pairs.
+
+    The reference policy is a frozen copy of `base_model_id`. Returns the path
+    to the saved adapter. Use a library DPO trainer; do not reimplement the loss.
+    """
+    ...  # TODO: load model + frozen ref, wrap in LoRA, run DPOTrainer, save
+```
+
+Provide `finetune_sft.py` with the same signature minus `beta`, training only on
+the `chosen` text, so you can ablate DPO vs SFT vs no-fine-tune.
+
+### The evaluation harness (stubs)
+
+```python
+# eval/judge.py
+def judge_summary(transcript: str, summary: str, rubric: str) -> float:
+    """Fixed LLM-as-judge rubric score in [0, 1]. Same judge/temp for all systems."""
+    ...  # TODO: single deterministic judge call; parse rubric score
+
+# eval/cost.py
+def dollars_for_run(prompt_tokens: int, completion_tokens: int,
+                    price_per_1k_in: float, price_per_1k_out: float) -> float:
+    """Convert measured token usage into dollars for one system."""
+    ...  # TODO: token accounting -> cost; count local student cost too
+
+# eval/benchmark.py
+def run_apd_benchmark(eval_set: str, systems: list) -> dict:
+    """Score every system on the same eval set; emit accuracy, cost, and APD."""
+    ...  # TODO: for each system -> (A, C); compute APD; write reports/apd_report.md
+```
+
+## Build path
+
+1. **Summarize + capture.** Wire `HostedLLM.summarize` and a thin UI. Verify a
+   round trip: transcript in, summary shown, edit captured as a `PreferencePair`
+   with the exact prompt. Confirm a no-op edit yields `None`.
+2. **Store + curate.** Persist pairs (jsonl or SQLite). Implement `is_trainworthy`
+   and `curate.py`: drop trivial edits and near-total rewrites, dedupe repeated
+   transcripts. Bad pairs poison a small fine-tune fast, so curation is real work.
+3. **Seed the flywheel.** You need corrections to train on. Either collect your
+   own by editing summaries in the UI, or bootstrap a labeled set by generating
+   base summaries and having a stronger model (or you) produce corrected versions
+   — document which, since a synthetic seed is a weaker claim than real edits.
+4. **Fine-tune the student.** Get `finetune_dpo.py` to run to completion on a
+   small pair set with LoRA. Sanity-check that the student's implicit reward
+   margin on held-out pairs improves after training.
+5. **Evaluate.** Fix the judge rubric and cost prices. Run `benchmark.py` over
+   base LLM, un-tuned student, SFT student, and DPO student on the same eval set.
+6. **Report.** Emit `apd_report.md` with the accuracy-per-dollar table and the
+   break-even curve.
+
+Budget the week so the fine-tune is small and fast (LoRA on a few-billion-param
+model, a few hundred pairs) — the engineering is the flywheel loop, not a
+heroic training run.
+
+## Evaluation — the accuracy-per-dollar report
+
+This is the checkable artifact. Hold everything constant except the system under
+test: same eval transcripts, same summarization prompt, same judge, same cost
+model.
+
+**Systems compared (at least):**
+
+| System | Description |
+| --- | --- |
+| `base` | Frontier hosted LLM on every meeting (the expensive baseline) |
+| `student-0` | Small model, no fine-tune (cheap but likely worse) |
+| `student-sft` | Small model, SFT on corrected text only |
+| `student-dpo-K` | Small model, DPO on $K$ accumulated preference pairs |
+
+**Methodology.**
+
+- Run every system over the same held-out `eval_set.jsonl` (transcripts *not*
+  used to produce training pairs — no leakage).
+- Score accuracy $A$ with the fixed LLM-judge rubric; report reference-based
+  ROUGE-L/BERTScore alongside as a cross-check.
+- Measure cost $C$ by counting real token usage (hosted prices for `base`; a
+  documented per-token or per-hour cost estimate for the local student), plus the
+  one-time fine-tune cost $C_{\text{ft}}$ tracked separately.
+- Compute $\text{APD} = A / C$ per system and the break-even future-volume $M$
+  where the distilled system overtakes `base` once $C_{\text{ft}}$ is amortized.
+
+**Expected shape of the result** (illustrative — your numbers, not these):
+
+```
+system         accuracy(A)   $/100 mtgs   APD (A per $)
+base              0.86          4.20          0.205
+student-0         0.61          0.35          1.74
+student-sft       0.78          0.35          2.23
+student-dpo-64    0.83          0.35          2.37
+student-dpo-256   0.85          0.35          2.43
+one-time fine-tune cost: $0.90   break-even after ~24 future meetings
+```
+
+The claim is proven only if a distilled system lands close to `base` on $A$
+while beating it on APD, and if APD *rises* as $K$ grows — the flywheel actually
+turning. A useful stretch plot is APD (or $A$) versus $K$, showing the curve
+climb and then flatten as corrections saturate. If the distilled model never
+approaches base accuracy no matter how many pairs you feed it, that is also a
+real result: report it, and say what the ceiling was.
+
+## How to run and test
+
+- `python -m app.ui` — launch the summarizer + correction UI locally.
+- `python -m train.build_dataset` then `python -m train.finetune_dpo` — curate
+  pairs and fine-tune the student adapter.
+- `python -m eval.benchmark` — score all systems and write
+  `reports/apd_report.md`.
+- Unit tests worth writing: `capture_correction` returns `None` on a no-op edit;
+  `is_trainworthy` rejects both trivial and full-rewrite pairs; `dollars_for_run`
+  matches a hand-computed cost; the eval loader refuses transcripts that appear in
+  the training split (leakage guard).
+
+**Security and hygiene.** Read every API key from the environment; ship
+`.env.example`, never a real `.env`. Meeting transcripts are sensitive — keep the
+datastore local, don't commit real transcripts, and treat `corrector_id` as an
+opaque id rather than storing personal data in the training set. The LLM-judge
+and summarizer both consume untrusted transcript text; keep judge output parsing
+strict so a transcript can't smuggle instructions into the rubric score.
+
+## Hardware, cost & subscriptions
+
+- **Compute.** The summarizer, correction UI, curation, and evaluation all run on
+  CPU with hosted API calls. The only GPU-bound step is the periodic LoRA
+  fine-tune of the small student — a single consumer GPU (~8 GB VRAM) or a free
+  Colab T4 / RunPod spot instance is enough; no dedicated GPU is required to *use*
+  the system, only to occasionally retrain it.
+- **Cost.** A few dollars total, in line with the course's under-\$50 target: one
+  hosted LLM key covers base summaries plus the fixed LLM-judge calls, and the
+  fine-tune is short and spot-priced. Keep the eval set modest and the pair count
+  in the low hundreds so a full flywheel turn stays inside the weekly budget.
+- **Subscriptions.** One hosted model provider (OpenAI / Anthropic / Azure OpenAI
+  / Bedrock) for the teacher and the judge; a free Colab/RunPod account for the
+  fine-tune. No Docker, database service, or paid GPU commitment needed.

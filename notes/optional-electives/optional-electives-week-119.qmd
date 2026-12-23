@@ -1,0 +1,387 @@
+---
+id: optional-electives-week-119
+title: MISC19. DQN Improvements
+status: active
+source_path: optional_electives/week119.md
+---
+# MISC19. DQN Improvements
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 2 — Deep RL
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Overestimation bias and sample inefficiency are specific, nameable failure
+modes, each with a specific architectural fix. This week adds Double DQN, a
+Dueling architecture, and prioritized experience replay to the Week 5 agent one
+at a time, in isolation. The incremental performance and stability effect of
+each improvement is measured individually and in combination. Overestimation
+bias and sample efficiency emerge as distinct problems, each mapped to the fix
+that targets it.
+
+## Prerequisites
+
+- **Week 5 (DQN From Scratch), conceptually.** You should understand — without
+  re-reading its code — what a Q-network approximates, why a *target network*
+  (a lagged copy of the online network) stabilizes the bootstrap, and why a
+  *replay buffer* decorrelates consecutive transitions. This week edits exactly
+  those three pieces; nothing else about the training loop changes.
+- **The Bellman optimality backup as a fixed point** (Week 2). Every fix below
+  is a modification to how the TD *target* is formed, so you need to be fluent
+  in the standard target $y = r + \gamma \max_{a'} Q(s', a')$ and why it is a
+  *bootstrapped* estimate.
+- **Bias vs. variance in value estimation** (Week 3). Overestimation is a bias
+  problem; prioritized replay reshapes the *sampling distribution* and so trades
+  bias for variance. Have the vocabulary ready.
+- **PyTorch training-loop mechanics** carried over from Foundations: optimizers,
+  `.detach()` to stop gradients through the target, and how a loss reduction
+  (`mean` vs. per-sample) interacts with a weighting term.
+- **Basic probability**: sampling from a categorical distribution, and what an
+  importance-sampling weight corrects for. Prioritized replay needs both.
+
+## What breaks in vanilla DQN, and why
+
+Week 5 left you with a working DQN. It learns, but it has two named pathologies
+that are not hyperparameter noise — they are structural, and each has a targeted
+fix. This week is about seeing each pathology in isolation and then watching the
+matching fix remove it.
+
+### 1. Overestimation bias (the max operator lies)
+
+The DQN target uses the same network to both **pick** the best next action and
+**evaluate** it:
+
+$$
+y^{\text{DQN}} = r + \gamma\, Q_{\theta^-}\!\big(s', \arg\max_{a'} Q_{\theta^-}(s', a')\big)
+= r + \gamma \max_{a'} Q_{\theta^-}(s', a').
+$$
+
+Because $Q_{\theta^-}$ is a *noisy* estimate, the $\max$ over noisy values is
+systematically biased upward: whichever action happens to have positive
+estimation error this step gets selected *because* of that error, and its
+inflated value is then propagated into the target. This is Jensen's inequality
+biting — $\mathbb{E}[\max] \ge \max \mathbb{E}$ — and it compounds through
+bootstrapping. Symptom: Q-values that climb far above any achievable return, and
+a policy that is confidently wrong.
+
+**Fix — Double DQN.** Decouple *selection* from *evaluation*. Use the online
+network to choose the next action and the target network to score it:
+
+$$
+a^{*} = \arg\max_{a'} Q_{\theta}(s', a'),
+\qquad
+y^{\text{DDQN}} = r + \gamma\, Q_{\theta^-}\!\big(s', a^{*}\big).
+$$
+
+The selection error and the evaluation error now come from two different
+networks, so they no longer collude to inflate the target. Note how small the
+change is: you already *have* both networks from Week 5. Double DQN is a two-line
+edit to how `y` is computed, nothing more.
+
+### 2. Wasted capacity when actions barely matter (no value/advantage split)
+
+In many states the *choice* of action hardly affects the return — you are going
+to fall/succeed regardless — yet a plain Q-network must still learn a separate
+$Q(s,a)$ number for every action in that state. That is statistically wasteful.
+
+**Fix — Dueling architecture.** Split the head into a scalar **state-value**
+stream $V(s)$ and a per-action **advantage** stream $A(s,a)$, then recombine.
+The naive sum $Q = V + A$ is unidentifiable (you can add a constant to $V$ and
+subtract it from $A$), so subtract the advantage mean to pin it down:
+
+$$
+Q(s,a) = V(s) + \Big(A(s,a) - \tfrac{1}{|\mathcal{A}|}\textstyle\sum_{a'} A(s,a')\Big).
+$$
+
+Now the shared $V(s)$ stream can learn "how good is this state" from *every*
+transition regardless of action, which is where the sample-efficiency win comes
+from. This is purely an architectural change *inside the network*; the target
+computation and the training loop are untouched.
+
+### 3. Uniform replay wastes the informative transitions (sample inefficiency)
+
+Vanilla replay samples the buffer uniformly. But most transitions are already
+well-predicted and carry almost no learning signal, while a few high-error
+transitions carry most of it. Learning from them uniformly is slow.
+
+**Fix — Prioritized Experience Replay (PER).** Sample transition $i$ with
+probability proportional to its recent TD error magnitude:
+
+$$
+p_i = \big(|\delta_i| + \epsilon\big)^{\alpha},
+\qquad
+P(i) = \frac{p_i}{\sum_k p_k},
+$$
+
+where $\alpha \in [0,1]$ interpolates between uniform ($\alpha=0$) and greedy
+prioritization ($\alpha=1$), and $\epsilon>0$ keeps every transition reachable.
+This deliberately biases the sampling distribution, so you must correct it with
+**importance-sampling (IS) weights** applied to each sample's loss:
+
+$$
+w_i = \Big(\tfrac{1}{N}\cdot\tfrac{1}{P(i)}\Big)^{\beta},
+\qquad
+w_i \leftarrow \frac{w_i}{\max_j w_j},
+$$
+
+with $\beta$ annealed from a start value toward $1$ over training (full
+correction only matters as the policy converges), and the normalization by
+$\max_j w_j$ keeping updates from exploding. After each update, write the fresh
+$|\delta_i|$ back as the new priority. PER changes the *buffer* and the *loss
+weighting*; the network architecture and the target formula are untouched.
+
+The point of the whole week: each pathology (bias, wasted capacity, sample
+inefficiency) is addressed by touching **one** part of the system (target,
+network, buffer) and *only* that part. Isolation is the pedagogy.
+
+## What you're building
+
+A Week 5 DQN agent extended with three switchable improvements, each guarded by a
+flag so you can turn exactly one on at a time — or all three together (this
+combination is essentially "Rainbow-lite"). The value is in the *ablation*, so
+the code must make single-feature runs trivial to launch.
+
+### Suggested file structure
+
+```
+week06/
+├── README.md
+├── agents/
+│   ├── dqn.py            # Week 5 baseline, reused unchanged as the control
+│   ├── networks.py       # QNetwork  +  DuelingQNetwork
+│   └── targets.py        # standard vs. double-DQN target computation
+├── replay/
+│   ├── uniform.py        # Week 5 uniform buffer (control)
+│   └── prioritized.py    # PER buffer (sum-tree backed)
+├── train.py              # single training run, flags select which fixes are on
+├── config.py             # hyperparameters + feature flags (dataclass)
+├── eval.py               # greedy-policy evaluation over N seeds
+├── run_ablation.py       # orchestrates the full run matrix, writes results
+├── plots.py              # learning curves + Q-value trace plots
+└── tests/
+    └── test_components.py
+```
+
+### Stub interfaces (signatures + docstrings only — you fill the bodies)
+
+```python
+# config.py
+from dataclasses import dataclass
+
+@dataclass
+class Config:
+    env_id: str = "CartPole-v1"
+    seed: int = 0
+    total_steps: int = 100_000
+    gamma: float = 0.99
+    lr: float = 1e-3
+    batch_size: int = 64
+    target_sync: int = 1_000        # steps between target-network syncs
+    # --- feature flags: the whole ablation surface ---
+    double: bool = False            # Double DQN target
+    dueling: bool = False           # value/advantage network head
+    prioritized: bool = False       # PER buffer + IS weights
+    # --- PER-only knobs ---
+    per_alpha: float = 0.6
+    per_beta_start: float = 0.4     # annealed toward 1.0 across training
+    per_eps: float = 1e-5
+```
+
+```python
+# agents/networks.py
+import torch.nn as nn
+
+class QNetwork(nn.Module):
+    """Plain MLP: state -> one Q-value per action (Week 5 baseline)."""
+
+class DuelingQNetwork(nn.Module):
+    """Shared trunk feeding a scalar V(s) stream and an A(s,a) stream.
+
+    forward() must recombine as Q = V + (A - A.mean(dim=-1, keepdim=True))
+    so the decomposition is identifiable. Output shape identical to QNetwork,
+    so nothing downstream needs to know which head is in use.
+    """
+```
+
+```python
+# agents/targets.py
+import torch
+
+def compute_targets(online, target_net, next_states, rewards, dones,
+                    gamma: float, double: bool) -> torch.Tensor:
+    """Return the TD target y for a batch.
+
+    double=False -> y = r + gamma * max_a' Q_target(s', a')
+    double=True  -> a* = argmax_a' Q_online(s', a');  y = r + gamma * Q_target(s', a*)
+    Terminal transitions drop the bootstrap term. Result must be detached.
+    """
+```
+
+```python
+# replay/prioritized.py
+import numpy as np
+
+class PrioritizedReplayBuffer:
+    """Proportional PER backed by a sum-tree for O(log N) sampling.
+
+    Store transitions with a priority; sample a batch by priority; return the
+    sampled transitions, their indices, and their IS weights w_i (max-normalized).
+    beta is passed in per-sample so the caller can anneal it.
+    """
+    def add(self, transition, priority: float | None = None) -> None: ...
+    def sample(self, batch_size: int, beta: float): ...
+    def update_priorities(self, indices, td_errors) -> None: ...
+```
+
+```python
+# train.py
+def train(cfg: "Config") -> dict:
+    """One training run under cfg. Returns a metrics dict:
+    {"returns": [...per episode...], "q_mean_trace": [...], "steps": [...]}.
+    Selects network (dueling flag), target rule (double flag), and buffer
+    (prioritized flag) from cfg. Everything else is the Week 5 loop.
+    """
+```
+
+## How to build it
+
+Build in the order the ablation will consume, and re-verify the baseline before
+adding anything.
+
+1. **Re-establish the control.** Wire the Week 5 DQN into this repo's `train.py`
+   with all three flags `False`. Confirm it reproduces a Week-5-like learning
+   curve on CartPole. This is your reference line for everything else — if it
+   regressed, fix that before proceeding.
+2. **Double DQN first (smallest change).** Implement `compute_targets` with the
+   `double` branch. It touches only target computation. This is where you should
+   *also* start logging the mean predicted Q-value each step, because the whole
+   point of Double DQN is visible in that trace.
+3. **Dueling next.** Add `DuelingQNetwork`, selected by the `dueling` flag. Keep
+   its output shape identical to `QNetwork` so the loss and target code need zero
+   changes. Verify the mean-subtraction is present — without it, training is
+   unstable and you have re-created the identifiability bug.
+4. **Prioritized replay last (most moving parts).** Implement the sum-tree buffer
+   first and unit-test its sampling before touching the training loop. Then wire
+   in: sample with priorities, apply IS weights $w_i$ to the *per-sample* loss
+   before reducing, and write fresh $|\delta_i|$ back via `update_priorities`.
+   Anneal $\beta$ from `per_beta_start` to `1.0` across `total_steps`.
+5. **Compose.** With all four pieces switchable, `run_ablation.py` just iterates
+   over the flag combinations you care about and calls `train` per seed.
+
+Guardrails while building: change one flag at a time; keep every other
+hyperparameter identical across variants (otherwise the ablation is
+uninterpretable); fix seeds and run each variant over several seeds because RL
+variance is large enough to invent effects that aren't there.
+
+## The checkable artifact
+
+**A reproducible ablation report** — a table plus a small set of plots — that
+attributes a measured effect to each improvement individually and in
+combination. This is the deliverable; the code is the means.
+
+### Run matrix
+
+At minimum, five configurations, each over the same set of random seeds (use at
+least 5; more is better):
+
+| Config | double | dueling | prioritized |
+| --- | --- | --- | --- |
+| Baseline (control) | ✗ | ✗ | ✗ |
+| +Double | ✓ | ✗ | ✗ |
+| +Dueling | ✗ | ✓ | ✗ |
+| +PER | ✗ | ✗ | ✓ |
+| All (Rainbow-lite) | ✓ | ✓ | ✓ |
+
+### Metrics and methodology
+
+- **Sample efficiency** — environment steps to first reach a fixed
+  return threshold (e.g. CartPole's solved bar), reported as a per-seed
+  distribution, not a single number. Compare medians with an interquartile band.
+- **Final performance** — mean evaluation return of the *greedy* policy over the
+  last slice of training, averaged across seeds. Evaluation is separate from the
+  exploratory training rollouts (`eval.py`).
+- **Stability** — variance/spread of the return curve across seeds, and the
+  presence or absence of collapses. Report the seed-to-seed band, not just the
+  mean.
+- **Overestimation, specifically** — the mean predicted Q-value trace over
+  training for **Baseline vs. +Double**, ideally against a Monte-Carlo estimate
+  of the true return from the same states. This is the one plot that directly
+  visualizes the bias fix rather than inferring it from returns.
+
+Hold everything constant across configs except the single flag under test; use
+identical seeds across configs so differences are attributable to the flag and
+not to seed luck.
+
+### Expected result shape (predict before you run)
+
+You are checking *directions and mechanisms*, not exact numbers — write your
+predictions down first, then confirm:
+
+- **+Double**: the Q-value trace sits **below** the baseline's inflated trace and
+  closer to the true-return estimate; effect on final return is often modest on
+  CartPole (the bias fix matters more where overestimation is severe).
+- **+Dueling**: an **earlier** rise in the learning curve (better sample
+  efficiency), because $V(s)$ learns from every transition.
+- **+PER**: fewer environment steps to the threshold (its headline benefit is
+  sample efficiency); watch for added variance if IS correction or $\beta$
+  annealing is wrong.
+- **All**: generally best or tied-best on sample efficiency, but *not necessarily
+  strictly additive* — improvements can overlap or interact, and saying so
+  honestly (with the seed bands to back it) is part of the deliverable.
+
+A result where every fix is a huge unambiguous win is a red flag: it usually
+means the baseline was under-tuned. The honest, instructive outcome is
+"overestimation is clearly fixed by Double; sample efficiency clearly improves
+with Dueling and PER; final CartPole return is close across all because the task
+is easy" — and being able to *show* that from the plots is success.
+
+## How to run and test it
+
+Single variant:
+
+```
+python train.py --double --dueling            # any subset of the three flags
+```
+
+Full ablation matrix over seeds, then plots:
+
+```
+python run_ablation.py --seeds 0 1 2 3 4
+python plots.py                                # learning curves + Q-value traces
+```
+
+**Component tests** (`tests/test_components.py`) should pin the parts most likely
+to be silently wrong:
+
+- **Double-target correctness**: on a hand-built batch, `compute_targets(double=True)`
+  selects the argmax with the *online* net and evaluates with the *target* net —
+  assert it differs from the vanilla target when the two nets disagree, and that
+  terminal transitions drop the bootstrap term.
+- **Dueling recombination**: assert `DuelingQNetwork` output shape equals
+  `QNetwork`, and that adding a constant to the advantage stream leaves $Q$
+  unchanged (the mean-subtraction identifiability property).
+- **PER sampling & bookkeeping**: on a tiny buffer, assert sampling frequency
+  tracks priority, that `update_priorities` changes future sampling, and that IS
+  weights are max-normalized to $\le 1$ with the largest weight on the
+  lowest-probability sample.
+- **Determinism**: a fixed seed reproduces the same first-N-step return trace, so
+  ablation differences are real and not seed drift.
+
+Sanity checks while running, not just at the end: the mean-Q trace should not
+diverge to absurd magnitudes on any config; a config that is strictly worse than
+the control at matched hyperparameters means an implementation bug in that
+feature, not a property of the algorithm.
+
+## Hardware, cost & subscriptions
+
+- **Time budget:** ~15–20 hours AI-assisted. Most of it is the ablation matrix
+  (many short runs across seeds), not any single long train.
+- **Hardware:** CPU is entirely sufficient — CartPole-scale networks are tiny. A
+  free Colab T4 or similar GPU only shortens wall-clock on the full seed sweep
+  and is optional (matches the course README: Weeks 1–8 run on CPU).
+- **Cost:** \$0. Gymnasium environments run locally; no hosted API calls
+  anywhere.
+- **Subscriptions / accounts:** none required. No Docker or cloud account unless
+  you *choose* to rent a GPU purely to speed up the sweep.

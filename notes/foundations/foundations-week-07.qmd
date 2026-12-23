@@ -1,0 +1,396 @@
+---
+id: foundations-week-07
+title: F07. Speculative Decoding
+status: active
+source_path: foundations/week07.md
+---
+# F07. Speculative Decoding
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** B — Inference Internals
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Speculative decoding trades extra compute for wall-clock latency, a pattern that
+recurs throughout inference engineering and is worth understanding once in its
+cleanest form. This week pairs a small draft model with a larger target model and
+implements draft-then-verify decoding with acceptance/rejection sampling on top of
+the Week 4 KV-cached decoding loop. Measured speedup is plotted against draft-model
+acceptance rate across at least three draft/target pairings, showing precisely
+where the technique pays off and where it doesn't. This closes the
+inference-internals arc: caching, roofline physics, quantization, and speculation
+have all been understood from first principles rather than treated as black boxes.
+
+## Prerequisites
+
+- **Week 4 (KV-Cached Decoding)** — conceptually. You must already have a mental
+  model of an autoregressive loop where each step reuses a per-layer key/value
+  cache instead of recomputing it. Speculative decoding is a modification of that
+  loop, not a replacement for it. Re-derive the cache here if you didn't keep it.
+- **Week 38 (GPU Roofline & FlashAttention)** — conceptually. Speculation verifies
+  $\gamma$ candidate tokens in a *single* target forward pass; because single-token
+  decode is memory-bandwidth-bound ($I \approx 1 \ll I^\star$), scoring $\gamma$
+  tokens at once costs nearly the same wall-clock time as scoring one. You only
+  need the ability to run one forward pass over a short candidate span and read
+  back a logit *per position*.
+- **Probability**: comfort with categorical distributions, sampling with
+  temperature/top-p, and the idea of one distribution "covering" another. You'll
+  need to reason about $\min(1, p/q)$ acceptance ratios, so being able to follow a
+  short proof that two sampling procedures yield the same distribution matters more
+  than any single formula.
+- **PyTorch**: loading two Hugging Face causal LMs, reading logits for a chosen
+  position, and manipulating the KV cache object (truncating it after a rejection).
+  No training happens this week — both models are frozen.
+
+## The core idea
+
+A large target model $p$ is accurate but slow: each token costs one full forward
+pass, and those passes are *memory-bandwidth bound*, not compute bound — the GPU
+spends most of its time streaming weights, not doing math. A small draft model $q$
+is fast but less accurate. Speculative decoding exploits an asymmetry: **verifying
+several tokens is nearly as cheap as generating one.** A single target forward pass
+over a span of $\gamma$ candidate tokens returns the target's next-token
+distribution at *every* position in that span at once, for roughly the cost of one
+ordinary decode step.
+
+So each iteration does two things:
+
+1. **Draft.** Let the cheap model $q$ autoregress $\gamma$ tokens
+   $x_1, x_2, \dots, x_\gamma$, recording its distribution $q(\cdot \mid \text{prefix}, x_{<i})$ at each step.
+2. **Verify.** Run one target forward pass over the whole span to get
+   $p(\cdot \mid \text{prefix}, x_{<i})$ for every $i$. Walk left to right and decide
+   how many drafted tokens to keep, using a rule that makes the *kept* tokens
+   statistically indistinguishable from tokens the target would have produced on
+   its own.
+
+The magic is in step 2's rule. It is **not** "accept if the draft agrees with the
+target's argmax" — that would bias the distribution and only work at temperature 0.
+The correct rule is *modified rejection sampling*, and it is exact.
+
+### The acceptance rule (why it's unbiased)
+
+For each drafted token $x_i$, with the draft probability $q(x_i)$ and target
+probability $p(x_i)$ (both conditioned on the same accepted prefix), accept $x_i$
+with probability
+
+$$
+a_i = \min\!\left(1, \frac{p(x_i)}{q(x_i)}\right).
+$$
+
+If $x_i$ is accepted, move on to $x_{i+1}$. On the **first rejection** at position
+$i$, discard $x_i$ and all drafted tokens after it, and resample a replacement
+token from the normalized *residual* distribution
+
+$$
+p'(x) = \frac{\max\bigl(0,\; p(x) - q(x)\bigr)}{\sum_{x'} \max\bigl(0,\; p(x') - q(x')\bigr)}.
+$$
+
+If **all** $\gamma$ tokens are accepted, you additionally get a free **bonus
+token** sampled straight from $p$ at position $\gamma + 1$ (the target pass already
+computed that distribution), so a fully-accepted round emits $\gamma + 1$ tokens.
+
+The claim to internalize: a token produced by *(accept $x_i$ w.p. $\min(1, p/q)$,
+else resample from the residual)* is distributed **exactly** as $p$. Sketch the
+proof yourself before coding — it's short and it's the whole point of the week:
+
+$$
+\Pr[\text{emit } x] = \underbrace{q(x)\,\min\!\left(1,\tfrac{p(x)}{q(x)}\right)}_{\text{accepted the draft}} \;+\; \underbrace{\Bigl(1 - \textstyle\sum_{x'} q(x')\min(1,\tfrac{p(x')}{q(x')})\Bigr)\, p'(x)}_{\text{rejected, then resampled}} \;=\; p(x).
+$$
+
+The first term simplifies to $\min(p(x), q(x))$; the rejection mass equals
+$\sum_{x'}\max(0, p(x')-q(x'))$, which cancels the residual's denominator, leaving
+$\min(p(x),q(x)) + \max(0, p(x)-q(x)) = p(x)$. **Output distribution is preserved
+exactly** — speculative decoding changes latency, never the sampling distribution.
+This is the invariant your correctness test will assert.
+
+> One subtlety worth a comment in your code: $p$ and $q$ must be the *same*
+> distribution the loop would sample from — i.e. apply temperature, top-k, and
+> top-p to **both** logits *before* forming $p(x)$ and $q(x)$. Verify against a
+> post-processed distribution, not raw logits, or the "exactness" guarantee is for
+> a distribution you aren't actually sampling from.
+
+### How much can it save?
+
+Let $\alpha$ be the *acceptance rate* — the expected fraction of drafted tokens the
+target keeps. Treating each position as accepted independently with probability
+$\alpha$ (the standard simplifying assumption), the expected number of tokens
+emitted per target forward pass, for a draft length $\gamma$, is
+
+$$
+\mathbb{E}[\text{tokens per pass}] = \frac{1 - \alpha^{\,\gamma + 1}}{1 - \alpha}.
+$$
+
+That numerator's $+1$ is the bonus token. Since each iteration costs **one** target
+pass plus $\gamma$ cheap draft passes, the wall-clock speedup over vanilla decoding
+is approximately
+
+$$
+\text{speedup} \approx \frac{1 - \alpha^{\,\gamma+1}}{(1 - \alpha)\,\bigl(1 + \gamma\,c\bigr)},
+\qquad c = \frac{\text{draft step cost}}{\text{target step cost}}.
+$$
+
+Two lessons fall straight out of this and your benchmark must reproduce them:
+
+- **Speedup is dominated by $\alpha$, and $\alpha$ depends on how well the draft
+  *mimics* the target — not on how "good" the draft is in absolute terms.** A draft
+  from the same family/tokenizer as the target wins.
+- **There is an optimal $\gamma$.** Too small wastes the parallel-verify capacity;
+  too large means later draft tokens are almost always rejected yet still cost
+  draft compute. The curve is concave in $\gamma$ — you will find its peak
+  empirically, and it moves with $\alpha$ and $c$.
+
+A hard constraint: draft and target should share a tokenizer (or you must map
+between vocabularies), otherwise "the token $x_i$" isn't even the same object in
+both models. Pick pairings from one model family to sidestep this.
+
+## What you're building
+
+A small library plus a benchmark harness that wraps two frozen causal LMs. The core
+deliverable is one function — `speculative_generate` — and a correctness test
+proving it samples from the target distribution, then a study that plots speedup vs.
+acceptance rate.
+
+```
+week07-speculative-decoding/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # only if you later add a hosted reference model
+├── src/
+│   └── specdec/
+│       ├── __init__.py
+│       ├── models.py            # load draft/target, unify sampling params
+│       ├── sampling.py          # temperature/top-k/top-p → categorical dist
+│       ├── kv.py                # thin KV-cache helpers: append, rewind_to(n)
+│       ├── baseline.py          # plain autoregressive decode (reference)
+│       ├── speculative.py       # draft-then-verify loop  ← the heart of the week
+│       └── metrics.py           # acceptance rate, tokens/sec, tokens/pass
+├── bench/
+│   ├── pairings.py              # ≥3 (draft, target) configs to sweep
+│   ├── run_benchmark.py         # sweeps γ and pairings, writes results.jsonl
+│   └── plot.py                  # speedup-vs-α figure + γ-sweep figure
+├── tests/
+│   ├── test_distribution.py     # empirical: spec ≈ target sampling (χ² / TVD)
+│   └── test_acceptance.py       # accept-prob and residual-resample unit tests
+└── results/
+    ├── results.jsonl
+    └── speedup_vs_acceptance.png
+```
+
+### Key stub interfaces
+
+Signatures and shells only — the bodies are yours to write. Filling in
+`speculative.py` *is* the week.
+
+```python
+# sampling.py
+from dataclasses import dataclass
+import torch
+
+@dataclass(frozen=True)
+class SamplingParams:
+    temperature: float = 1.0
+    top_k: int | None = None
+    top_p: float | None = None
+
+def logits_to_probs(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
+    """Apply temperature/top-k/top-p, return a normalized categorical distribution.
+
+    CRITICAL: draft and target MUST be post-processed by this same function so the
+    p(x) and q(x) used for acceptance are the distributions actually being sampled.
+    """
+    ...  # TODO: temperature scale → top-k mask → top-p (nucleus) mask → softmax
+```
+
+```python
+# speculative.py
+from dataclasses import dataclass
+import torch
+from .models import ModelPair
+from .sampling import SamplingParams
+
+@dataclass
+class SpecStats:
+    tokens_emitted: int
+    target_forward_passes: int
+    drafted: int
+    accepted: int
+    @property
+    def acceptance_rate(self) -> float:
+        ...  # TODO: accepted / drafted
+
+def accept_or_resample(
+    p: torch.Tensor,        # target dist at this position (post-processed)
+    q: torch.Tensor,        # draft dist that proposed the token
+    drafted_token: int,
+    rng: torch.Generator,
+) -> tuple[bool, int]:
+    """Return (accepted, token_to_emit).
+
+    Accept `drafted_token` with prob min(1, p[t]/q[t]).
+    On rejection, sample from the normalized residual max(0, p - q).
+    """
+    ...  # TODO: implement the modified rejection-sampling rule
+
+def speculative_generate(
+    pair: ModelPair,
+    prompt_ids: torch.Tensor,
+    max_new_tokens: int,
+    gamma: int,                 # draft length per round
+    params: SamplingParams,
+    rng: torch.Generator,
+) -> tuple[torch.Tensor, SpecStats]:
+    """Draft-then-verify decoding. Distribution-equivalent to sampling from target.
+
+    Loop until max_new_tokens:
+      1. draft γ tokens with q, caching q-dists per position
+      2. ONE target forward pass over the γ-span → p-dist per position
+      3. walk positions: accept_or_resample; stop the round at first rejection
+      4. if all γ accepted, emit a bonus token sampled from p at position γ+1
+      5. rewind both KV caches to the last accepted position before next round
+    """
+    ...  # TODO: this is the deliverable — do not import a finished version
+```
+
+```python
+# baseline.py — the reference the speedup is measured against
+def autoregressive_generate(model, prompt_ids, max_new_tokens, params, rng):
+    """Plain one-token-per-forward-pass decode from the SAME target + params.
+    Used both as the latency baseline and as the ground-truth distribution."""
+    ...  # TODO
+```
+
+The trickiest real-world detail is step 5: after a rejection at position $i$ you
+must **rewind** the target and draft KV caches so they only contain the accepted
+prefix, or the next round's cache is corrupt. Give `kv.rewind_to(n)` real thought —
+most first attempts get subtly wrong caches and silently degrade quality. Your
+distribution test is what catches that.
+
+## Build path
+
+1. **Baseline + harness.** Get `autoregressive_generate` working with your Week-4
+   cache and confirm sane text at temperature 1.0. This is both your correctness
+   oracle and your latency denominator.
+2. **Sampling unification.** Implement `logits_to_probs` and unit-test that draft
+   and target produce comparable, normalized distributions over the shared vocab.
+3. **Acceptance primitive.** Implement and unit-test `accept_or_resample` in
+   isolation with hand-built $p$, $q$ tensors: check the accept probability
+   empirically and that rejections resample only from the residual support.
+4. **The loop.** Implement `speculative_generate` for $\gamma = 4$ on one pairing.
+   Get the KV rewind right.
+5. **Correctness gate.** Run the distribution test (below) before trusting any
+   speed number. A fast but biased loop is worthless.
+6. **Benchmark.** Sweep $\gamma$ and pairings, log stats, plot.
+
+## Correctness first: the distribution equivalence test
+
+This is the non-negotiable gate and the intellectual core of the artifact. Because
+speculative decoding is *exactly* distribution-preserving, a large sample from
+`speculative_generate` must match a large sample from `autoregressive_generate` on
+the same target and params:
+
+- Fix a short prompt and fixed target/params.
+- Draw $N$ (e.g. $\ge 20{,}000$) single next-tokens from each method for the
+  identical context (call each generator for one step).
+- Compare the two empirical categorical distributions with total-variation distance
+  and a chi-squared goodness-of-fit test. Expect **TVD → 0** as $N$ grows and a
+  p-value that does **not** reject the null at reasonable $N$.
+- Sanity ablation: deliberately break the rule (e.g. accept on argmax-match only, or
+  skip residual renormalization) and confirm the test now *fails* loudly. If a
+  broken implementation still passes, your test isn't sensitive enough.
+
+Expected shape of the result: a small table of TVD for the correct loop (≈ $10^{-2}$
+or smaller, shrinking with $N$) versus the broken variants (visibly larger, not
+shrinking).
+
+## The checkable artifact: Speedup vs. acceptance-rate benchmark
+
+This is the "Results" claim from the abstract, made concrete. Methodology:
+
+- **Pairings** — at least three `(draft, target)` combinations from a single model
+  family so the tokenizer is shared. Choose them to span a *range of acceptance
+  rates*: e.g. a tiny draft with a mid-size target (low $\alpha$), a small draft
+  with the same target (higher $\alpha$), and a case where draft ≈ target
+  architecture-wise (high $\alpha$ but expensive draft, small net win). Small models
+  (≤ ~1–1.5B params, optionally quantized from Week 6) keep this on one consumer
+  GPU.
+- **Fixed workload** — the same set of prompts, `max_new_tokens`, and
+  `SamplingParams` across every run. Warm up once; measure steady-state.
+- **Measured per run** — empirical acceptance rate $\alpha$ (from `SpecStats`),
+  tokens/sec, and mean accepted tokens per target pass. For each pairing sweep
+  $\gamma \in \{1, 2, 4, 6, 8\}$.
+- **Report** — the primary figure is **wall-clock speedup (vs. the Week-4 baseline)
+  on the y-axis against measured $\alpha$ on the x-axis**, one point per
+  (pairing, γ). Overlay the theoretical curve
+  $\frac{1-\alpha^{\gamma+1}}{(1-\alpha)(1+\gamma c)}$ using each pairing's measured
+  cost ratio $c$. A second figure plots speedup vs. $\gamma$ per pairing to expose
+  the concave optimum.
+
+**Expected shape of the result** (what a correct week produces, not numbers to
+match): speedup rises steeply with $\alpha$ and is $> 1$ only once $\alpha$ clears a
+pairing-dependent threshold; a pairing with very low $\alpha$ can land **below 1×**
+(speculation *loses*), which is a valid and important finding to report, not a bug;
+and the γ-sweep shows a clear interior peak that shifts right as $\alpha$ rises. The
+measured points should track the theoretical curve's trend, with real points a bit
+lower (draft overhead, cache rewinds, launch latency the model ignores).
+
+Write two or three sentences interpreting the plot: which pairing wins, where the
+break-even $\alpha$ sits, and why the "obviously better draft" (larger, closer to
+target) sometimes loses on wall-clock because its per-step cost $c$ eats the higher
+$\alpha$.
+
+## How to run and test
+
+```bash
+uv sync                                   # or: pip install -e .
+pytest tests/ -q                          # correctness gate FIRST — must pass
+python -m bench.run_benchmark --out results/results.jsonl
+python -m bench.plot results/results.jsonl --out results/speedup_vs_acceptance.png
+```
+
+- Gate on the distribution test in CI/pre-commit: no speed number is trustworthy
+  until `test_distribution.py` passes.
+- Log every run's config (models, γ, params, seed) alongside its metrics so a
+  reviewer can reproduce a point on your plot.
+
+## Security & good practice
+
+- Both models here are frozen weights you load and *sample from*; you are not
+  executing model output as code, so the surface is small. Still: treat downloaded
+  checkpoints as untrusted data — load with `safetensors`/`weights_only` paths, not
+  arbitrary pickles, so a malicious checkpoint can't run code on import.
+- No hosted API is required. If you later add a hosted "reference" target for a
+  sanity check, keep the key in `.env` (provide a committed `.env.example`, never
+  the real `.env`) and never hard-code it or print it in logs.
+- Pin model revisions/hashes in `pairings.py` so your benchmark is reproducible and
+  can't silently change under you.
+
+## Hardware, cost & subscriptions
+
+- **GPU**: a single consumer GPU (≥ 8 GB VRAM) or a free/cheap cloud GPU (Colab
+  free tier, or a RunPod/Vast spot instance at ~\$0.20–0.40/hr) is sufficient —
+  *two* small models (draft + target) must be resident at once, which is the only
+  reason CPU-only is impractical here. Keep both models ≤ ~1–1.5B params (quantize
+  the target with your Week-6 code if VRAM is tight) and nothing else is needed.
+- **Cost**: **\$0** on a local or free-tier GPU; a few cents at most if you rent a
+  spot GPU for the benchmark sweep. No hosted LLM API is required this week.
+- **Subscriptions / infra**: none required. Docker is *optional*; the week's core
+  loop runs as a plain Python process. Hugging Face access is needed only to download
+  the open checkpoints (a free account, or none for ungated models).
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Hugging Face model loading, KV-cache truncation helper, multi-pairing benchmark runner, and speedup-vs-$\alpha$ plotting scripts.
+- **Inspect or write yourself (~35 lines):** The exact modified rejection-sampling loop — acceptance ratio $\min(1, p(x_i)/q(x_i))$, residual resampling $\mathrm{norm}(\max(0, p - q))$, bonus token on full acceptance, and KV-cache rollback on first rejection.
+- **Break on purpose:**
+  1. Replace modified rejection sampling with naive argmax-agreement acceptance (or skip residual renormalization) and watch the distribution-equivalence chi-squared / TVD test fail loudly.
+  2. Pair a mismatched/weak draft model (low $\alpha$) or set $\gamma$ too large and watch wall-clock speedup drop below $1\times$ (proving speculation can *hurt* latency when draft overhead outweighs accepted tokens).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Jay Mody / Hugging Face Blog, [*Assisted Generation: a new direction toward low-latency text generation*](https://huggingface.co/blog/assisted-generation) — crisp visual walkthrough of draft-then-verify and KV-cache rollback.
+- Lilian Weng (Lil'Log) / Horace He, [*Speculative Decoding & Roofline Intuition*](https://pytorch.org/blog/hitchhikers-guide-speculative-decoding/) — connects parallel verification directly to memory-bandwidth-bound decode.
+
+**Canonical paper (optional 10-min check):**
+- Leviathan et al. (2023), [*Fast Inference from Transformers via Speculative Decoding*](https://arxiv.org/abs/2211.17192) — skim Algorithm 1 and Appendix A.1 (the 6-line proof that the output distribution equals $p$ exactly).

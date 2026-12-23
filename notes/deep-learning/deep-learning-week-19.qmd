@@ -1,0 +1,400 @@
+---
+id: deep-learning-week-19
+title: DL19. Verifiable-Reward Post-Training (RLVR and GRPO)
+status: active
+source_path: deep-learning/week19.md
+---
+# DL19. Verifiable-Reward Post-Training (RLVR and GRPO)
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 6 — Verifiable Rewards and Synthetic Data
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Week 15's PPO pipeline optimizes against a *learned* reward model — and a learned
+scorer can be gamed. But whole classes of tasks have a *checkable* answer:
+arithmetic that either evaluates correctly, code that either passes its tests,
+output that either validates against a schema. For those, the reward is computed
+directly by a program and cannot be hacked the way a neural scorer can. This week
+implements **reinforcement learning from verifiable rewards (RLVR)** on the Week 13
+SFT checkpoint: a deterministic reward function (final answer matches / tests pass /
+format validates) replaces the reward model, and **Group-Relative Policy
+Optimization (GRPO)** removes the value network entirely — instead of a learned
+critic, it samples a group of $K$ completions per prompt and uses their mean reward
+as the baseline, keeping the same KL penalty back to the frozen reference policy you
+built in Week 15. You measure held-out pass-rate before and after training and
+compare against both the Week 13 SFT baseline and the Week 15 reward-model PPO run,
+then ablate the group size $K$ and the KL term to show the group baseline standing in
+for the critic and the KL penalty preventing the reward-hacking collapse. An optional
+process-reward variant scores intermediate steps rather than only the final outcome.
+The end result is the post-training recipe behind modern reasoning models —
+verifiable rewards plus critic-free GRPO — built on your own model and measured
+against the baselines it improves on.
+
+## Prerequisites
+
+- **Week 13 (SFT)** — this optimizes *your* SFT checkpoint. The policy must already
+  produce roughly the right output format before RL can shape it; RL amplifies
+  behavior the SFT model can already reach, it does not teach format from scratch.
+- **Week 15 (RLHF with PPO)** — you reuse its machinery almost wholesale: the
+  clipped policy-gradient surrogate, per-token log-prob computation, the frozen
+  **reference policy**, and the KL penalty. GRPO is Week 15 with the critic deleted
+  and the reward source swapped.
+- **Week 14 (Reward Modeling)** — conceptual contrast only. RLVR *replaces* the
+  learned reward model with a program; understanding what a learned scorer buys you
+  (and how it gets gamed) is what makes "verifiable" meaningful.
+- **Week 16 (DPO)** — the RL-free comparison point; useful mental anchor for "what
+  problem is the RL loop actually solving."
+- **Math:** the clipped surrogate objective and a KL-divergence term (both from
+  Week 15), extended here to a **group-relative advantage** baseline (below).
+
+## Concepts and theory
+
+### Why verifiable rewards change the game
+
+A learned reward model $r_\phi$ is a differentiable approximation of human
+preference. Optimizing a policy against it hard enough finds inputs where
+$r_\phi$ is *wrong but high* — reward hacking. The Week 15 KL penalty exists partly
+to slow that down.
+
+A **verifiable reward** is instead a program $R(x, y) \in \{0, 1\}$ (or a small
+bounded scalar) that checks the completion $y$ for prompt $x$ against ground truth:
+
+$$
+R(x, y) =
+\begin{cases}
+1 & \text{extracted answer} == \text{gold, or all unit tests pass, or schema validates} \\
+0 & \text{otherwise.}
+\end{cases}
+$$
+
+There is no function to hack — the reward *is* the task. You still keep a KL term,
+but now it guards fluency and reference-anchoring, not scorer robustness.
+
+### GRPO: dropping the critic
+
+PPO estimates an advantage $A_t = R - V_\psi(s_t)$ using a learned value network
+$V_\psi$ trained alongside the policy — extra parameters, extra instability, extra
+compute. GRPO's insight: if you sample a **group** of $K$ completions
+$\{y_1, \dots, y_K\}$ for the *same* prompt $x$, the group's own mean reward is a
+zero-extra-parameter baseline. For completion $i$ with reward $R_i = R(x, y_i)$, the
+**group-relative advantage** is the standardized reward:
+
+$$
+\hat{A}_i = \frac{R_i - \mu}{\sigma + \varepsilon},
+\qquad
+\mu = \frac{1}{K}\sum_{j=1}^{K} R_j,
+\qquad
+\sigma = \sqrt{\frac{1}{K}\sum_{j=1}^{K}(R_j - \mu)^2}.
+$$
+
+Every token in completion $i$ shares that scalar advantage $\hat{A}_i$ (outcome
+supervision). The policy objective is the same clipped surrogate as PPO, summed over
+the group and over tokens, with the per-token importance ratio
+$\rho_{i,t} = \dfrac{\pi_\theta(y_{i,t}\mid x, y_{i,<t})}{\pi_{\theta_\text{old}}(y_{i,t}\mid x, y_{i,<t})}$:
+
+$$
+\mathcal{L}_{\text{GRPO}}(\theta) =
+-\,\mathbb{E}\!\left[
+\frac{1}{K}\sum_{i=1}^{K} \frac{1}{|y_i|} \sum_{t}
+\min\!\big(\rho_{i,t}\,\hat{A}_i,\;
+\text{clip}(\rho_{i,t}, 1-\epsilon, 1+\epsilon)\,\hat{A}_i\big)
+\right]
++\; \beta\, \mathbb{D}_{\text{KL}}\!\big[\pi_\theta \,\|\, \pi_{\text{ref}}\big].
+$$
+
+Note what disappeared versus Week 15: no $V_\psi$, no GAE, no critic loss term. The
+group mean does the baseline's job. What stayed: clipping (for trust-region-ish
+stability across the inner epochs) and the KL-to-reference penalty $\beta$.
+
+### The KL term, again
+
+Implement KL to the frozen reference $\pi_\text{ref}$ (the SFT checkpoint) exactly as
+in Week 15. A numerically stable per-token estimator (the "k3" / unbiased form) is:
+
+$$
+\hat{d}_{\text{KL}}(x_t) = \frac{\pi_\text{ref}}{\pi_\theta} - \log\frac{\pi_\text{ref}}{\pi_\theta} - 1 \;\ge\; 0,
+$$
+
+evaluated on the *sampled* tokens. As in Week 15, removing $\beta$ is expected to let
+the policy drift into degenerate high-reward-looking text; you will demonstrate this
+in the ablation.
+
+### Reward shaping without over-shaping
+
+Keep the base reward binary and honest. If you add small auxiliary terms (e.g. a tiny
+bonus for producing the required answer delimiters), keep them an order of magnitude
+below the correctness signal so the model can't farm format bonuses instead of
+solving the task. Log each reward component separately so shaping is auditable.
+
+## What you're building
+
+A small RLVR/GRPO trainer that loads the Week 13 SFT policy, samples groups of
+completions on verifiable prompts, scores them with a **pluggable, sandboxed** reward
+verifier, and takes GRPO steps — plus an eval harness that reports pass-rate against
+the SFT and Week 15 PPO baselines.
+
+```
+week19-rlvr-grpo/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # paths to checkpoints; never commit real .env
+├── configs/
+│   ├── grpo_math.yaml           # K, epsilon, beta, group/batch sizes, lr, sampling temp
+│   └── grpo_format.yaml         # a second, cheaper verifiable task (schema/format)
+├── src/
+│   ├── policy.py                # load SFT ckpt as trainable policy + frozen reference
+│   ├── sampling.py              # batched group sampling: K completions per prompt
+│   ├── rewards/
+│   │   ├── base.py              # Verifier protocol: R(prompt, completion) -> RewardBreakdown
+│   │   ├── math_answer.py       # parse final answer, compare to gold
+│   │   ├── schema_format.py     # validate against a JSON/regex schema
+│   │   └── code_tests.py        # OPTIONAL: run unit tests in a sandbox
+│   ├── advantage.py             # group-relative standardized advantage
+│   ├── kl.py                    # per-token KL(pi_theta || pi_ref), stable estimator
+│   ├── grpo.py                  # clipped surrogate + KL; the training step
+│   ├── train.py                 # outer loop: sample -> reward -> advantage -> update
+│   └── eval/
+│       ├── passrate.py          # held-out pass@1 (and pass@k) scorer
+│       └── report.py            # emit results table + ablation rows
+├── data/
+│   ├── train_prompts.jsonl      # {prompt, gold} verifiable items
+│   └── heldout_prompts.jsonl    # disjoint eval split
+├── tests/
+│   ├── test_advantage.py        # group baseline math, zero-variance group edge case
+│   ├── test_rewards.py          # verifier correctness incl. adversarial completions
+│   └── test_grpo_step.py        # shape/gradient-flow checks on a tiny model
+└── scripts/
+    └── run_ablation.py          # sweep K and beta; write report rows
+```
+
+### Key stub interfaces
+
+Signatures and shells only — fill in the bodies yourself.
+
+```python
+# src/rewards/base.py
+from dataclasses import dataclass, field
+from typing import Protocol
+
+@dataclass
+class RewardBreakdown:
+    total: float
+    components: dict[str, float] = field(default_factory=dict)  # audit each shaping term
+
+class Verifier(Protocol):
+    def __call__(self, prompt: str, completion: str, gold: str | None = None) -> RewardBreakdown:
+        """Deterministic, side-effect-free scoring. MUST NOT trust completion text as code
+        outside a sandbox. Returns a bounded reward and its component breakdown."""
+        ...
+```
+
+```python
+# src/rewards/math_answer.py
+def extract_answer(completion: str) -> str | None:
+    """Pull the final answer from a delimited region (e.g. between answer tags).
+    Return None if no well-formed answer is present."""
+    ...
+
+class MathAnswerVerifier:
+    def __call__(self, prompt, completion, gold=None) -> "RewardBreakdown":
+        # TODO: extract_answer -> normalize -> compare to gold -> 1.0/0.0
+        # TODO: optional tiny format bonus << correctness signal
+        ...
+```
+
+```python
+# src/sampling.py
+from dataclasses import dataclass
+
+@dataclass
+class Group:
+    prompt: str
+    gold: str | None
+    completions: list[str]                 # length K
+    token_logprobs_old: list["Tensor"]     # per-completion, under pi_theta_old
+    completion_token_ids: list["Tensor"]
+
+def sample_group(policy, prompt: str, gold, k: int, temperature: float) -> Group:
+    """Draw K completions for one prompt; cache old-policy per-token log-probs and
+    token ids for the importance ratio. No grad."""
+    ...
+```
+
+```python
+# src/advantage.py
+def group_relative_advantage(rewards: "Tensor", eps: float = 1e-6) -> "Tensor":
+    r"""Return \hat A_i = (R_i - mean) / (std + eps) over one group.
+    Handle the zero-variance group (all-correct or all-wrong): advantage -> 0."""
+    ...
+```
+
+```python
+# src/grpo.py
+from dataclasses import dataclass
+
+@dataclass
+class GRPOConfig:
+    k: int
+    clip_epsilon: float          # e.g. 0.2
+    kl_beta: float               # KL penalty coefficient
+    inner_epochs: int            # reuse of each sampled batch
+    lr: float
+    temperature: float
+
+def grpo_loss(new_logprobs, old_logprobs, advantages, ref_logprobs, cfg: GRPOConfig):
+    """Clipped surrogate over group+tokens minus beta*KL(pi_theta || pi_ref).
+    Returns (loss, metrics: reward_mean, kl, clip_frac, adv_std)."""
+    # TODO: rho = exp(new - old); surrogate = min(rho*A, clip(rho,1±eps)*A)
+    # TODO: kl via stable estimator on sampled tokens; loss = -surrogate.mean() + beta*kl
+    ...
+```
+
+```python
+# src/train.py
+def train(cfg: "GRPOConfig", policy, reference, verifier, prompts) -> None:
+    """Outer loop:
+      1. sample K completions per prompt (policy in eval/no-grad) -> Group
+      2. score each with `verifier` (sandboxed) -> rewards
+      3. group_relative_advantage
+      4. for inner_epochs: recompute new logprobs, grpo_loss, step
+      5. log reward_mean, pass_rate_est, kl, clip_frac; checkpoint periodically."""
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Load policy + frozen reference.** Wrap the Week 13 SFT checkpoint twice: one
+   trainable `policy`, one `reference` with grads disabled. Confirm identical outputs
+   at step 0 and that reference params never update.
+2. **Group sampling.** Implement `sample_group`: temperature sampling of $K$
+   completions per prompt, caching per-token old log-probs and token ids. Verify $K$
+   distinct completions come back and cached log-probs match a fresh forward pass on
+   the same tokens.
+3. **A verifier you trust.** Start with `MathAnswerVerifier` (cheapest, fully
+   deterministic) or `schema_format`. Unit-test it against adversarial completions:
+   empty output, correct-answer-in-wrong-place, format-farming attempts. The verifier
+   is the ground truth of the whole week — test it harder than the trainer.
+4. **Advantage.** Implement `group_relative_advantage`; explicitly handle the
+   zero-variance group (all $K$ right or all wrong → advantage 0, no gradient signal).
+5. **GRPO step.** Implement `grpo_loss`: importance ratio, clipped surrogate over the
+   group, KL-to-reference penalty. Shape-check on a tiny model before scaling.
+6. **Outer loop + logging.** Wire `train`; log reward mean, running pass-rate, KL, and
+   clip fraction every step. A healthy run shows reward mean rising while KL stays
+   bounded.
+7. **Eval harness.** Implement `passrate.py`: greedy (or low-temp) pass@1 on the
+   held-out split, scored by the *same* verifier. Snapshot the SFT baseline before any
+   training.
+8. **(Optional) process reward.** Add a variant that scores intermediate steps (e.g.
+   partial credit per correct reasoning step) rather than only the final outcome, and
+   compare its sample efficiency to outcome-only reward.
+
+## Benchmarks
+
+The checkable artifact is a **held-out pass-rate benchmark** with two ablation
+sweeps. All pass-rates are computed by the *same programmatic verifier* on the
+*disjoint* `heldout_prompts.jsonl` split — never on training prompts.
+
+**Primary comparison** (pass@1 on held-out verifiable tasks):
+
+| Model | Held-out pass@1 |
+| --- | --- |
+| Week 13 SFT (baseline, no RL) | reference floor |
+| Week 15 reward-model PPO | ≈ SFT or modestly above |
+| **Week 19 RLVR + GRPO** | **highest — the claim to demonstrate** |
+
+**Expected shape of the result:** GRPO with verifiable rewards should lift held-out
+pass@1 clearly above the SFT floor, and should meet or beat the Week 15 PPO run
+*without* the reward-hacking fragility — because the reward is a program, the gains
+transfer to held-out items instead of exploiting a learned scorer. Report pass@1 and
+optionally pass@k; expect the RLVR gain to be largest on pass@1 (the policy
+concentrates probability on correct completions).
+
+**Ablation A — group size $K$.** Sweep $K \in \{2, 4, 8, 16\}$. Expected: variance of
+$\hat{A}$ falls and the update direction stabilizes as $K$ grows, with diminishing
+returns past a point; very small $K$ (e.g. 2) gives a noisy baseline and slower, less
+stable improvement. Plot held-out pass@1 and training reward variance vs $K$.
+
+**Ablation B — KL term $\beta$.** Compare $\beta > 0$ against $\beta = 0$. Expected:
+with $\beta = 0$ the policy drifts from the reference and produces
+fluent-looking-but-degenerate or format-farming outputs whose *training* reward may
+even look fine but whose *held-out* pass-rate stalls or collapses — the same failure
+mode Week 15 showed, reproduced here. This is the load-bearing result: it shows the
+KL penalty is still doing real work even when the reward itself can't be hacked.
+
+Report each as a small table plus a short paragraph on where measured numbers diverge
+from the expected shape and why (toy scale, verifier coverage, sampling temperature).
+
+## How to run and test it
+
+```bash
+# environment
+cp .env.example .env            # set SFT_CHECKPOINT path etc. Do NOT commit .env
+uv sync                         # or: pip install -e .
+
+# unit tests first — the verifier and advantage math must be correct before RL
+pytest -q
+
+# snapshot the SFT baseline pass-rate BEFORE training
+python -m src.eval.passrate --checkpoint $SFT_CHECKPOINT --split data/heldout_prompts.jsonl
+
+# train
+python -m src.train --config configs/grpo_math.yaml
+
+# evaluate the trained policy and emit the comparison table
+python -m src.eval.report --config configs/grpo_math.yaml
+
+# ablations (sweeps K and beta, writes report rows)
+python scripts/run_ablation.py --config configs/grpo_math.yaml
+```
+
+**Tests to write** (in `tests/`): advantage math including the zero-variance group;
+verifier correctness against adversarial/format-farming completions; a `grpo_step`
+shape-and-gradient-flow check on a tiny model; and a determinism check that the same
+seed reproduces the same group and reward. Treat verifier tests as the highest
+priority — a wrong reward silently trains the wrong behavior.
+
+## Security
+
+This week executes and scores model output, so treat the reward path as untrusted:
+
+- **Never `eval`/`exec` model text directly.** The optional `code_tests.py` verifier
+  must run generated code in a **sandbox** (separate process, no network, restricted
+  filesystem, CPU/memory/time limits) and never in the trainer's own interpreter.
+  Prefer the arithmetic/format verifiers unless you have a real sandbox.
+- **Validate all extracted answers** before comparison; a verifier must fail closed
+  (reward 0) on malformed or missing output, never crash the loop.
+- **No secrets in the repo.** Keep checkpoint paths and any tokens in `.env`; commit
+  only `.env.example`. Nothing here requires a hosted API key.
+- **Log rewards by component** so a suspiciously high reward can be traced to the term
+  that produced it — your first line of defense against accidental reward hacking.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** a single consumer GPU is sufficient — a free Colab T4 or a RunPod
+  spot instance (~\$0.20–\$0.40/hr). The model is small; the only real cost over
+  Week 15 is sampling $K$ completions per prompt, which scales GPU time roughly
+  linearly in $K$ (keep $K$ modest during development). CPU-only is viable for the
+  unit tests and a tiny smoke run, though full training wants the GPU.
+- **Cost:** \$0 to a few dollars of spot/free GPU time; comfortably inside the
+  course's under-\$50 total. No paid API is involved.
+- **Subscriptions:** none required. The reward is computed programmatically from the
+  model's own outputs; there is no hosted LLM, no reward-model API, and no external
+  data service. Docker is optional but recommended for the code-execution sandbox if
+  you build the `code_tests.py` verifier.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Batched group sampler, held-out pass@1/pass@k evaluator, and ablation table.
+- **Inspect or write yourself:** Deterministic programmatic verifier $R(x, y)$, **group-relative standardized advantage** $\hat{A}_i = (R_i - \mu)/(\sigma + \varepsilon)$ (handling the zero-variance all-pass/all-fail group cleanly!), clipped GRPO surrogate, and unbiased $k_3$ KL estimator.
+- **Break on purpose:** Set group size $K=1$ (no group baseline) or drop the zero-variance guard (`sigma == 0` → `NaN` gradients!), and set $\beta=0$ to verify KL still protects fluency even with unhackable rewards.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Sebastian Raschka, [*Understanding Reasoning LLMs (RLVR & GRPO)*](https://magazine.sebastianraschka.com/p/understanding-reasoning-llms) — clearest step-by-step explanation of DeepSeek-R1 & GRPO.
+- Hugging Face TRL `GRPOTrainer` docs & Nathan Lambert's *RLHF Book* (GRPO section).
+
+**Canonical paper / spec (optional 10-min check):**
+- Shao et al. (2024), [*DeepSeekMath (GRPO)*](https://arxiv.org/abs/2402.03300) — Figure 4 (PPO vs. GRPO diagram) & Equation 3.

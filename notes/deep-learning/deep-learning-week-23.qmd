@@ -1,0 +1,118 @@
+---
+id: deep-learning-week-23
+title: DL23. Diffusion Models & Flow Matching From First Principles
+status: active
+source_path: deep-learning/week23.md
+---
+# DL23. Diffusion Models & Flow Matching From First Principles
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 7 — Understanding & Frontier Modalities
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Autoregressive next-token prediction dominates discrete text, while **iterative denoising / continuous transport** — **Diffusion Models** and their cleaner modern successor **Flow Matching (Rectified Flow)** — dominate images, video, audio, and protein/3D generation (Stable Diffusion 3, Flux, Sora, Veo). Underneath the intimidating stochastic differential equations lies an astonishingly simple idea: **blend clean data with Gaussian noise along a path from $t=0$ to $t=1$, train a neural network to predict the noise or velocity pointing back toward clean data, and step backward from pure noise at inference time.** This week implements both a minimal **DDPM** and a **Rectified Flow (Flow Matching)** model from scratch on a 2D toy distribution (like Swiss Roll / two moons) — where you can *literally watch* the vector field and curved vs. straight sampling trajectories in 2D — plus **Classifier-Free Guidance (CFG)**, demystifying the entire non-autoregressive half of modern generative AI in one weekend.
+
+## Prerequisites
+
+- [Week 1 (Autograd)](week01.md) or basic PyTorch MLP training loops.
+- Basic multivariate Gaussian intuition ($\mathbf{x}_t = a_t \mathbf{x}_1 + b_t \mathbf{x}_0$).
+
+## Concepts and theory
+
+### 1. Why Continuous Media Uses Iterative Denoising Instead of One-Shot Regression
+
+If you train a network to map random noise $\mathbf{z}$ to an image in a single MSE step, it averages over all valid possibilities and outputs a blurry gray smudge. Generating complex multimodal continuous distributions works dramatically better when you break the hard jump (pure noise $\to$ sharp data) into **many small, easy local steps**!
+
+### 2. Denoising Diffusion (DDPM) in 3 Equations
+
+1. **Forward noising process (closed form — no loop needed!):** Given clean data $\mathbf{x}_0 \sim p_{\text{data}}$ and noise $\boldsymbol{\varepsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$, jump directly to any noise level $t \in \{1, \dots, T\}$:
+
+$$
+\mathbf{x}_t = \sqrt{\bar{\alpha}_t}\,\mathbf{x}_0 + \sqrt{1 - \bar{\alpha}_t}\,\boldsymbol{\varepsilon},
+$$
+
+where $\bar{\alpha}_t$ decays smoothly from $1$ (clean) to $\approx 0$ (pure Gaussian noise).
+2. **Training objective (predict the noise!):** A network $\boldsymbol{\varepsilon}_\theta(\mathbf{x}_t, t)$ sees a noisy sample and its timestep $t$, and minimizes plain MSE:
+
+$$
+\mathcal{L}_{\text{DDPM}}(\theta) = \mathbb{E}_{t, \mathbf{x}_0, \boldsymbol{\varepsilon}}\!\left[\,\|\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}_\theta(\mathbf{x}_t, t)\|_2^2\,\right].
+$$
+
+(Mathematically, predicting $\boldsymbol{\varepsilon}$ is proportional to estimating the **score function** $\nabla_{\mathbf{x}_t} \log p_t(\mathbf{x}_t)$ — the vector pointing uphill toward higher data density!)
+3. **Reverse sampling:** Start from $\mathbf{x}_T \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ and iteratively subtract predicted noise (stochastic DDPM or deterministic ODE sampler DDIM) down to $t=0$.
+
+### 3. Flow Matching / Rectified Flow — The Cleaner, Faster Modern Standard
+
+Why did Stable Diffusion 3, Flux, and modern video models switch from DDPM to **Flow Matching (Rectified Flow)**? Because DDPM paths are curved and need complex variance schedules ($\beta_t, \bar{\alpha}_t$), whereas Flow Matching simply draws a **straight line** from noise $\mathbf{x}_0 \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ to clean data $\mathbf{x}_1 \sim p_{\text{data}}$:
+
+$$
+\mathbf{x}_t = (1 - t)\,\mathbf{x}_0 + t\,\mathbf{x}_1, \qquad t \in [0, 1].
+$$
+
+The instantaneous velocity along that straight path is constant: $\mathbf{v}^\star = \frac{d\mathbf{x}_t}{dt} = \mathbf{x}_1 - \mathbf{x}_0$. Train a network $\mathbf{v}_\theta(\mathbf{x}_t, t)$ with plain MSE:
+
+$$
+\mathcal{L}_{\text{FM}}(\theta) = \mathbb{E}_{t, \mathbf{x}_0, \mathbf{x}_1}\!\left[\,\|(\mathbf{x}_1 - \mathbf{x}_0) - \mathbf{v}_\theta(\mathbf{x}_t, t)\|_2^2\,\right].
+$$
+
+At inference time, sample $\mathbf{x}_0 \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ and integrate the ODE $\frac{d\mathbf{x}}{dt} = \mathbf{v}_\theta(\mathbf{x}_t, t)$ forward from $t=0 \to 1$ using Euler (or midpoint/Heun) steps: $\mathbf{x}_{t + \Delta t} = \mathbf{x}_t + \Delta t\,\mathbf{v}_\theta(\mathbf{x}_t, t)$! Because trajectories are nearly straight, **Flow Matching produces sharp outputs in 10–25 steps** instead of 100–1,000!
+
+### 4. Classifier-Free Guidance (CFG) — How Prompt Adherence Actually Works
+
+Conditioning a model on a text prompt $c$ alone often produces safe, weakly prompt-adherent outputs. **Classifier-Free Guidance** trains *one* network both conditionally $\mathbf{v}_\theta(\mathbf{x}_t, t, c)$ and unconditionally $\mathbf{v}_\theta(\mathbf{x}_t, t, \varnothing)$ (simply by randomly dropping the condition $c \to \varnothing$ on 10–20% of training steps). At inference time, extrapolate away from the unconditional prediction with guidance scale $w > 1$:
+
+$$
+\tilde{\mathbf{v}}_\theta(\mathbf{x}_t, t, c) = \mathbf{v}_\theta(\mathbf{x}_t, t, \varnothing) + w\,\Big(\mathbf{v}_\theta(\mathbf{x}_t, t, c) - \mathbf{v}_\theta(\mathbf{x}_t, t, \varnothing)\Big).
+$$
+
+- $w = 1$: standard conditional sampling (diverse, sometimes ignores prompt details).
+- $w \in [3, 7]$: sharp, strongly aligned with $c$ (trading diversity for fidelity).
+- $w \gg 10$: oversaturated / burned-out artifacts (over-extrapolating off the data manifold!).
+
+### 5. Scaling to Real Images & Video: Latent Diffusion + DiT
+
+Running denoising directly on $1024 \times 1024 \times 3$ pixels is prohibitively expensive. Modern systems compress images into a **small latent grid** (e.g., $8\times$ smaller spatially via a pretrained **VAE**), then replace the older U-Net denoiser with a **Diffusion Transformer (DiT)** — the exact same transformer block from [Foundations Week 2](../foundations/week02.md) applied to latent patches, conditioned on timestep $t$ and prompt $c$ via **AdaLN (Adaptive LayerNorm)**! That unifies image, video, and language engineering onto a single scalable architecture.
+
+## What you will build & measure
+
+A fast, crystal-clear 2D PyTorch lab (trains in <30 seconds on laptop CPU!) on a **class-conditional 2D dataset** (e.g. 8 Gaussians ring or Two Moons + class label $c \in \{0, 1\}$):
+
+1. **DDPM vs. Flow Matching Head-to-Head:** Using the *exact same* tiny MLP architecture (taking `(x_t, sin/cos(t), class_emb)`), train:
+   - a **DDPM** noise predictor $\boldsymbol{\varepsilon}_\theta(\mathbf{x}_t, t, c)$, and
+   - a **Flow Matching** velocity predictor $\mathbf{v}_\theta(\mathbf{x}_t, t, c)$.
+2. **Sampling-Step Sweep (Quality vs. Compute):** Evaluate sample quality (e.g. 2D Wasserstein / MMD distance to the true data distribution) across $N_{\text{steps}} \in \{5, 10, 20, 50, 100\}$ for DDPM vs. Flow Matching. Plot the actual 2D particle trajectories from noise to data to *see* straight vs. curved paths!
+3. **Classifier-Free Guidance Sweep:** Sweep guidance scale $w \in \{0, 1, 2, 5, 12\}$ on the class-conditional Flow Matching model and plot class accuracy vs. sample diversity (variance/spread) — watching mode sharpening turn into overshooting artifacts at $w=12$.
+
+## Checkable artifacts
+
+- **Trajectory visualization (`trajectories_ddpm_vs_fm.png`):** Side-by-side 2D particle paths from Gaussian noise to the target distribution showing straight Flow Matching paths vs. noisier DDPM paths.
+- **Step-efficiency curve (`steps_vs_mmd.png`):** Distribution distance (MMD/Wasserstein) vs. number of inference steps ($5 \to 100$), showing Flow Matching reaching low error in far fewer steps.
+- **CFG tradeoff plot (`cfg_sweep.png`):** Samples and class-fidelity vs. diversity metrics for $w \in \{0, 1, 2, 5, 12\}$.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** 2D dataset generator (Two Moons / 8-Gaussians), sinusoidal timestep embeddings, MMD/Wasserstein metric helper, and trajectory quiver/scatter plots.
+- **Inspect or write yourself (~45 lines):** The 6-line Flow Matching training step (`x_t = (1-t)*x0 + t*x1`, target `x1 - x0`), the 8-line Euler ODE sampler, the DDPM forward/reverse formulas, and the 3-line CFG extrapolation formula.
+- **Break on purpose:**
+  1. Remove timestep conditioning $t$ from the network input and watch generation collapse (the model can't distinguish small noise from large noise!).
+  2. Crank CFG to $w = 15$ and watch particles fly past the true moons off the data manifold (the exact 2D equivalent of "deep-fried" over-guided images).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Lilian Weng (Lil'Log), [*What are Diffusion Models?*](https://lilianweng.github.io/posts/2021-07-11-diffusion-models/) — structured, clear walkthrough of DDPM, DDIM, and CFG.
+- Tor Fjelde / Cambridge MLG or Peter Holderrieth (MIT 6.S184), [*Introduction to Flow Matching and Diffusion Models*](https://diffusion.csail.mit.edu/) — extraordinarily clean, unified intuition showing Flow Matching first and DDPM as a special case.
+- Sander Dieleman, [*Guidance: a cheat code for diffusion models*](https://sander.ai/2022/05/26/guidance.html) — crystal-clear geometric intuition for CFG.
+
+**Canonical papers (optional 10-min check):**
+- Ho et al. (2020), [*Denoising Diffusion Probabilistic Models (DDPM)*](https://arxiv.org/abs/2006.11239) — skim Algorithm 1 (training, 6 lines) and Algorithm 2 (sampling, 6 lines).
+- Lipman et al. (2022), [*Flow Matching for Generative Modeling*](https://arxiv.org/abs/2210.02747) & Liu et al. (2022), [*Rectified Flow*](https://arxiv.org/abs/2209.03003) — skim Figure 1 (curved vs. straight trajectories).
+- Peebles & Xie (2023), [*Scalable Diffusion Models with Transformers (DiT)*](https://arxiv.org/abs/2212.09748) — skim Figure 3 (AdaLN-Zero DiT block).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only (<1 minute total training time for 2D models).
+- **Cost:** $0.

@@ -1,0 +1,400 @@
+---
+id: deep-learning-week-03
+title: DL03. Regularization & Generalization
+status: active
+source_path: deep-learning/week03.md
+---
+# DL03. Regularization & Generalization
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 1 — Foundations of Learning
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Generalization is a measurable, controllable property of a model, not something
+you hope for after training finishes. This week you implement dropout, weight
+decay, and BatchNorm/LayerNorm from scratch on top of your Week 1 autograd
+engine, deliberately overfit a small model, and then apply each regularizer one
+at a time to watch the train/validation gap close. The gap curves — isolated per
+regularizer and then combined — quantify each technique's individual
+contribution to closing the *same* overfit. By the end, generalization is a dial
+you can turn and measure, not a property you discover after the fact.
+
+## Prerequisites
+
+- **Week 1 (Autograd Engine From Scratch)** — every regularizer here is a node
+  (or a train/eval-aware transform) in your own reverse-mode graph. You must be
+  able to add an op with a correct backward pass and trust your gradient checks.
+- **Week 2 (MLP + the Optimizer Zoo)** — the model being regularized is the same
+  hand-built MLP, trained with your SGD/momentum/Adam. Weight decay in particular
+  interacts with the optimizer, so you need that loop under your control.
+- **Conceptual comfort** with the bias–variance framing, cross-entropy / MSE
+  loss, and reading a train-vs-validation curve. Enough probability to treat
+  dropout as sampling a Bernoulli mask and to reason about expectations.
+- No prior week's *code* is needed beyond your own autograd + MLP; re-derive
+  anything you're unsure of rather than importing it.
+
+## What "generalization" means here, precisely
+
+Let $f_\theta$ be your model and $\mathcal{D}$ the true data distribution. The
+quantity you actually care about is the **expected risk**
+
+$$
+R(\theta) = \mathbb{E}_{(x,y)\sim\mathcal{D}}\big[\,\ell(f_\theta(x), y)\,\big],
+$$
+
+but you can only ever measure the **empirical risk** on a finite sample:
+
+$$
+\hat{R}_S(\theta) = \frac{1}{|S|}\sum_{(x,y)\in S} \ell(f_\theta(x), y).
+$$
+
+The **generalization gap** is $R(\theta) - \hat{R}_{\text{train}}(\theta)$, and
+your validation set is a Monte-Carlo estimate of $R$. Overfitting is simply this
+gap growing while train risk keeps falling. Every regularizer in this week is a
+different way of shrinking that gap, and the whole point of the artifact is to
+*attribute* the shrinkage to a specific mechanism rather than to luck.
+
+Two mental models you'll lean on:
+
+- **Bias–variance.** Expected test error decomposes (for squared loss) into
+  $\text{bias}^2 + \text{variance} + \sigma^2_{\text{noise}}$. Regularizers
+  trade a little bias for a large drop in variance. You won't estimate this
+  decomposition rigorously, but it explains *why* every curve you draw has the
+  same shape.
+- **Effective capacity.** Weight decay and dropout both reduce the *usable*
+  hypothesis space without removing parameters. Capacity you can no longer reach
+  is capacity you can no longer overfit with.
+
+## The three regularizers, from scratch
+
+### Dropout
+
+At training time, sample a mask $m \sim \text{Bernoulli}(1-p)$ elementwise on a
+layer's activations $h$ and zero out the dropped units. To keep the expected
+activation unchanged between train and eval, use **inverted dropout**: scale the
+surviving activations up by $\frac{1}{1-p}$ during training and do nothing at
+eval time.
+
+$$
+\tilde{h} = \frac{1}{1-p}\, m \odot h, \qquad m_i \sim \text{Bernoulli}(1-p).
+$$
+
+The backward pass is just the same mask (and scale) applied to the incoming
+gradient — dropout is a per-example, per-step random linear map, so
+$\frac{\partial \tilde{h}}{\partial h} = \frac{1}{1-p} m$. The subtlety that
+trips people up is *state*: the mask sampled on the forward pass must be reused
+on the backward pass, and the layer must behave differently in `train` vs `eval`
+mode.
+
+### Weight decay (and its two disguises)
+
+The L2-penalty view adds $\frac{\lambda}{2}\lVert\theta\rVert_2^2$ to the loss,
+so the gradient gains a $\lambda\theta$ term:
+
+$$
+\mathcal{L}_{\text{reg}}(\theta) = \mathcal{L}(\theta) + \frac{\lambda}{2}\lVert\theta\rVert_2^2,
+\qquad
+\nabla_\theta \mathcal{L}_{\text{reg}} = \nabla_\theta \mathcal{L} + \lambda\theta.
+$$
+
+The **decoupled** view (AdamW-style) skips the loss term and instead shrinks the
+weights directly in the update:
+
+$$
+\theta \leftarrow \theta - \eta\,\big(\nabla_\theta \mathcal{L}\big) - \eta\,\lambda\,\theta.
+$$
+
+For plain SGD these coincide; for Adam they emphatically do not, because the
+adaptive denominator rescales the coupled penalty but not the decoupled one.
+Implement **both** and expose which one you're using — the difference is a small
+but real ablation axis.
+
+### BatchNorm and LayerNorm
+
+Both normalize activations, but over different axes. BatchNorm normalizes each
+feature across the **batch** dimension; LayerNorm normalizes each example across
+its **feature** dimension. In both cases:
+
+$$
+\hat{x} = \frac{x - \mu}{\sqrt{\sigma^2 + \varepsilon}}, \qquad
+y = \gamma\,\hat{x} + \beta,
+$$
+
+where $\mu,\sigma^2$ are the mean/variance over the normalization axis and
+$\gamma,\beta$ are learned per-feature scale/shift. Two implementation facts do
+most of the damage if you get them wrong:
+
+1. **BatchNorm has train/eval divergence.** At train time you use batch
+   statistics; at eval you use a running (EMA) mean/variance accumulated during
+   training. LayerNorm has no such split — it's the same at train and eval,
+   which is exactly why transformers prefer it.
+2. **The backward pass through the normalization is not the identity.** $\mu$
+   and $\sigma^2$ depend on every element in the reduction, so the Jacobian
+   couples them. Either derive the closed-form BatchNorm/LayerNorm backward, or
+   — cleaner given Week 1 — compose it from primitive autograd ops (subtract,
+   mean, `rsqrt`, multiply) and let your engine differentiate it. Prefer the
+   composed version and *gradient-check it*; hand-derived norm backprop is a
+   classic silent-bug source.
+
+> Note: whether BatchNorm reduces the generalization gap or mostly just speeds
+> optimization is genuinely contested. Treat that as a hypothesis your artifact
+> tests, not a fact to assert.
+
+## What you're building
+
+A small, self-contained repo: a hand-built MLP, three regularizers as
+autograd-aware modules, a deliberately-overfitting training setup, and an
+experiment runner that produces the gap curves. Everything runs on CPU.
+
+```
+week03-regularization/
+├── README.md
+├── pyproject.toml               # or requirements.txt; numpy + a plotting lib
+├── .gitignore
+├── autograd/
+│   ├── __init__.py
+│   ├── tensor.py                # your Week 1 engine (Value/Tensor + backward)
+│   └── ops.py                   # mean, var, rsqrt, mask ops used by norms
+├── nn/
+│   ├── __init__.py
+│   ├── module.py                # base Module: params(), train()/eval() mode
+│   ├── mlp.py                   # the model under test
+│   ├── dropout.py               # inverted dropout, train/eval aware
+│   ├── norm.py                  # BatchNorm1d + LayerNorm, running stats
+│   └── weight_decay.py          # coupled + decoupled variants
+├── data/
+│   └── dataset.py               # tiny dataset + train/val split
+├── experiments/
+│   ├── config.py                # dataclass of hyperparameters
+│   ├── train.py                 # training loop, logs train/val each epoch
+│   └── run_ablation.py          # runs the regularizer sweep, writes results
+├── results/
+│   ├── curves/                  # per-run train/val gap plots (gitignored)
+│   └── summary.json             # final gap numbers per configuration
+└── tests/
+    ├── test_gradcheck.py        # finite-difference checks for each new op
+    └── test_modes.py            # dropout/BN behave differently in train vs eval
+```
+
+### Key stub interfaces
+
+```python
+# nn/module.py
+class Module:
+    def __init__(self) -> None:
+        self.training: bool = True
+
+    def parameters(self) -> list["Tensor"]:
+        ...  # TODO: collect learnable tensors (recurse into submodules)
+
+    def train(self) -> None:
+        ...  # TODO: set self.training = True on self and all children
+
+    def eval(self) -> None:
+        ...  # TODO: set self.training = False on self and all children
+
+    def __call__(self, x: "Tensor") -> "Tensor":
+        return self.forward(x)
+
+    def forward(self, x: "Tensor") -> "Tensor":
+        raise NotImplementedError
+```
+
+```python
+# nn/dropout.py
+class Dropout(Module):
+    def __init__(self, p: float) -> None:
+        super().__init__()
+        self.p = p  # drop probability
+
+    def forward(self, x: "Tensor") -> "Tensor":
+        # if not self.training: return x unchanged
+        # else: sample Bernoulli(1-p) mask, scale by 1/(1-p), reuse mask in backward
+        ...
+```
+
+```python
+# nn/norm.py
+class BatchNorm1d(Module):
+    def __init__(self, num_features: int, eps: float = 1e-5, momentum: float = 0.1) -> None:
+        super().__init__()
+        # gamma (init 1), beta (init 0): learnable
+        # running_mean, running_var: buffers, NOT learnable
+        ...
+
+    def forward(self, x: "Tensor") -> "Tensor":
+        # train: normalize with batch stats, update running stats via EMA
+        # eval:  normalize with running stats
+        ...
+
+
+class LayerNorm(Module):
+    def __init__(self, normalized_shape: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        ...  # gamma, beta; identical behavior train and eval
+
+    def forward(self, x: "Tensor") -> "Tensor":
+        ...  # normalize over feature axis per-example
+```
+
+```python
+# nn/weight_decay.py
+def l2_penalty(params: list["Tensor"], lam: float) -> "Tensor":
+    """Coupled weight decay: add (lam/2) * sum(||w||^2) to the loss."""
+    ...
+
+def apply_decoupled_decay(params: list["Tensor"], lr: float, lam: float) -> None:
+    """Decoupled (AdamW-style): shrink weights in-place after the optimizer step."""
+    ...  # w -= lr * lam * w, applied post-update, no graph
+```
+
+```python
+# experiments/config.py
+from dataclasses import dataclass
+
+@dataclass
+class RunConfig:
+    seed: int = 0
+    hidden_sizes: tuple[int, ...] = (256, 256)
+    epochs: int = 200
+    lr: float = 1e-2
+    batch_size: int = 32
+    # regularizer switches — exactly one "on" per ablation row (plus baseline + combined)
+    dropout_p: float = 0.0
+    weight_decay: float = 0.0
+    decoupled_decay: bool = False
+    use_batchnorm: bool = False
+    use_layernorm: bool = False
+    train_subset: int = 200  # deliberately tiny to force overfit
+```
+
+## How to build it (milestones)
+
+1. **Reuse the engine, add the missing ops.** Bring in your Week 1 autograd and
+   Week 2 MLP. Add `mean`, `var`, and `rsqrt` (or `sqrt` + reciprocal) as ops
+   with tested backward passes — the norms need them. Gradient-check each new op
+   against finite differences before building anything on top.
+2. **Engineer a clean overfit.** Pick a small dataset (a 2-class toy like
+   two-moons, a small tabular set, or a tiny MNIST/Fashion-MNIST subset). Shrink
+   the *training* set (e.g. 100–300 examples) and/or grow the model until, with
+   **no** regularization, train accuracy → ~100% while validation clearly lags.
+   This overfit is your controlled baseline; everything is measured against it.
+   Fix seeds so it's reproducible.
+3. **Implement dropout.** Wire train/eval mode through `Module`. Verify with a
+   test that eval output is deterministic and train output varies, and that the
+   *expected* activation is preserved (inverted scaling).
+4. **Implement weight decay, both flavors.** Coupled via `l2_penalty` added to
+   the loss; decoupled via a post-step shrink. Confirm they coincide under plain
+   SGD and diverge under Adam.
+5. **Implement BatchNorm1d + LayerNorm.** Learnable $\gamma,\beta$; running
+   stats for BN. Gradient-check the composed forward. Add a test asserting BN's
+   eval path uses running stats, not the current batch.
+6. **Build the ablation runner.** One function trains from an identical seed and
+   initialization for a given `RunConfig`, logging train/val loss and accuracy
+   each epoch. `run_ablation.py` sweeps: baseline (no reg), dropout-only,
+   weight-decay-only, BatchNorm-only, LayerNorm-only, and an all-combined run.
+7. **Produce the artifact** (below) and write `results/summary.json`.
+
+Budget ~15–20 hours: the norms' backward pass and getting a *clean,
+reproducible* overfit are where the time goes, not the plotting.
+
+## The checkable artifact — Regularization Ablation
+
+**Claim to demonstrate:** each regularizer, applied alone, measurably shrinks the
+same overfit gap, and you can attribute the shrinkage to the mechanism.
+
+**Methodology.**
+
+- Fix everything except the regularizer: identical seed, initialization, data
+  split, optimizer, learning rate, epoch count. Only the regularizer switch
+  changes between rows. This is what makes the comparison an *ablation* rather
+  than a set of unrelated runs.
+- Define the metric as the final-epoch **generalization gap**, e.g.
+  $\text{gap} = \text{acc}_{\text{train}} - \text{acc}_{\text{val}}$ (or the
+  loss gap). Report both the gap and the absolute validation metric — a
+  regularizer that closes the gap by *hurting train* is different from one that
+  *lifts validation*, and the table should make that visible.
+- Run each configuration over **multiple seeds** (e.g. 3–5) and report
+  mean ± std. A single-seed win is noise, not a result.
+- Ablate the two extra axes you built: coupled vs decoupled weight decay, and
+  BatchNorm vs LayerNorm on the identical model.
+
+**Expected shape of the result.**
+
+- A **table**, roughly:
+
+  | Config | Train acc | Val acc | Gap (train − val) |
+  | --- | --- | --- | --- |
+  | Baseline (no reg) | ~1.00 | low | large |
+  | Dropout only | slightly ↓ | ↑ | smaller |
+  | Weight decay only | ↓ | ↑ | smaller |
+  | BatchNorm only | ~1.00 | ↑ / mixed | smaller / mixed |
+  | LayerNorm only | ~1.00 | ↑ / mixed | smaller / mixed |
+  | All combined | ↓ | highest | smallest |
+
+- A **figure** overlaying train and validation curves for the baseline vs each
+  regularizer, so the gap closing is visible, not just tabulated.
+- A one-paragraph reading of the results, including at least one honest surprise
+  (e.g. BatchNorm helping optimization more than generalization, or the combined
+  run underperforming the best single regularizer — both are common and worth
+  reporting truthfully rather than tuning away).
+
+The result is *directional*, not a leaderboard: the point is that turning each
+dial has a measurable, attributable effect on the gap.
+
+## How to run and test it
+
+```bash
+# set up (uv, or plain venv + pip)
+uv sync                     # or: pip install -r requirements.txt
+
+# sanity: every custom op passes its finite-difference gradient check
+uv run pytest tests/test_gradcheck.py -q
+
+# train/eval mode behaves correctly (dropout, BatchNorm)
+uv run pytest tests/test_modes.py -q
+
+# reproduce the full ablation and write results/summary.json + curves
+uv run python -m experiments.run_ablation --seeds 0 1 2 3 4
+```
+
+Testing priorities, in order:
+
+- **Gradient checks are non-negotiable.** Each new op (`mean`, `var`, `rsqrt`,
+  dropout mask, BN/LN forward) must pass a finite-difference check to a set
+  tolerance (e.g. relative error $< 10^{-4}$) before you trust any curve.
+- **Mode tests.** Assert eval-time dropout is identity; assert BatchNorm's eval
+  path is independent of the current batch (feed two different batches at eval,
+  get the same normalization from running stats).
+- **Overfit sanity.** A fast test that the baseline config reaches near-perfect
+  train accuracy — if it can't overfit, there's no gap to close and the whole
+  artifact is meaningless.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The model and dataset are deliberately tiny — the
+  overfit is engineered, not a consequence of scale. No GPU required.
+- **Cost:** \$0. No hosted API, no cloud resources, no Docker required this week.
+- **Subscriptions:** none. Everything runs locally with NumPy (or your own
+  engine) plus a plotting library.
+- **Security:** minimal surface this week — no model output is executed, no
+  network service, no secrets. Standard hygiene still applies: keep results and
+  any downloaded dataset caches out of version control via `.gitignore`, and
+  don't commit large artifacts (`results/curves/`) to the repo.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic overfit dataset, ablation sweep harness, and train/val gap plots.
+- **Inspect or write yourself:** Inverted dropout (`mask / (1 - p)` during train, identity during eval), weight decay, and `BatchNorm` (batch stats + running EMA) vs. `LayerNorm` (per-example stats).
+- **Break on purpose:** Forget to call `model.eval()` with dropout/BatchNorm active at test time — watch test accuracy drop erratically and vary across batch sizes!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Andrej Karpathy, *Building makemore Part 3: Activations & Gradients, BatchNorm* (YouTube) — best visual explanation of activation saturation and normalization ever recorded.
+
+**Canonical paper / spec (optional 10-min check):**
+- Srivastava et al. (2014), [*Dropout*](https://jmlr.org/papers/v15/srivastava14a.html) — Figure 1 & Section 2.
+- Ba et al. (2016), [*Layer Normalization*](https://arxiv.org/abs/1607.06450) — Section 3.

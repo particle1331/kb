@@ -1,0 +1,337 @@
+---
+id: optional-electives-week-116
+title: MISC16. Monte Carlo vs. Temporal Difference
+status: active
+source_path: optional_electives/week116.md
+---
+# MISC16. Monte Carlo vs. Temporal Difference
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 1 — Foundations
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+The bias–variance tradeoff between full-episode returns and bootstrapped
+estimates is the design axis every value-based method that follows sits on.
+This week you implement Monte Carlo policy evaluation and TD(0) on the same
+gridworld from Week 2 — now treating the transition and reward functions as
+*unknown*, learnable only from sampled experience. You compare variance and
+convergence speed directly between the two estimators on identical episodes.
+The goal is that the bias–variance tradeoff becomes something you *measure* in
+your own variance numbers, not a claim you accept on faith.
+
+## Prerequisites
+
+- **Week 2 (MDPs and Dynamic Programming)** — you reuse the exact gridworld,
+  but this week the agent no longer has access to $P(s'\mid s,a)$ or $R(s,a)$.
+  Value iteration gave you a *ground-truth* $V^\pi$ to check against; keep that
+  around, it becomes your oracle.
+- **Expectation and variance** at a working level: you should be comfortable
+  with $\mathbb{E}[G_t]$, sample means as unbiased estimators, and why an
+  estimator built from more random quantities tends to have higher variance.
+- **The return** $G_t = \sum_{k=0}^{\infty}\gamma^k R_{t+k+1}$ and the
+  **Bellman expectation equation** for a fixed policy $\pi$:
+  $V^\pi(s) = \mathbb{E}_\pi[R_{t+1} + \gamma V^\pi(S_{t+1}) \mid S_t = s]$.
+  MC estimates the left definition; TD(0) estimates the right one.
+- **Sampling an episode** from a policy: repeatedly draw $a\sim\pi(\cdot\mid s)$,
+  step the environment, collect $(s, a, r, s')$ until a terminal state.
+
+## The one idea this week
+
+Both methods estimate the *same* quantity — the value $V^\pi(s)$ of following a
+fixed policy $\pi$ — but they build the estimate from different targets.
+
+**Monte Carlo (MC)** waits until an episode ends, computes the actual realized
+return from each state, and averages those returns:
+
+$$
+V(S_t) \leftarrow V(S_t) + \alpha\,\big(G_t - V(S_t)\big),
+\qquad
+G_t = R_{t+1} + \gamma R_{t+2} + \gamma^2 R_{t+3} + \cdots
+$$
+
+The target $G_t$ is an *unbiased* sample of $V^\pi(S_t)$ — its expectation is
+exactly the true value. But it is the sum of many random rewards across a whole
+episode, so its **variance is high**. MC also cannot update at all until the
+episode terminates.
+
+**Temporal Difference, TD(0)** replaces the rest-of-episode return with a
+*bootstrapped* estimate — one real reward plus the current guess of the next
+state's value:
+
+$$
+V(S_t) \leftarrow V(S_t) + \alpha\,\big(\underbrace{R_{t+1} + \gamma V(S_{t+1})}_{\text{TD target}} - V(S_t)\big)
+$$
+
+The quantity $\delta_t = R_{t+1} + \gamma V(S_{t+1}) - V(S_t)$ is the **TD
+error**. Because the target reuses $V(S_{t+1})$ — itself a current, imperfect
+estimate — TD(0) is **biased** while $V$ is still wrong. But it depends on only
+*one* random reward and one random transition, so its **variance is far
+lower**, and it can update after every single step (online, no need to wait for
+the episode to end).
+
+That is the whole tension in one line:
+
+| | Target | Bias | Variance | Updates |
+|---|---|---|---|---|
+| **MC** | $G_t$ (full return) | unbiased | high | end of episode |
+| **TD(0)** | $R_{t+1} + \gamma V(S_{t+1})$ | biased (bootstrapped) | low | every step |
+
+Both converge to the true $V^\pi$ under standard step-size conditions
+($\sum_t \alpha_t = \infty$, $\sum_t \alpha_t^2 < \infty$). What differs is
+*how noisily* they get there — and that difference is exactly what you will
+quantify.
+
+A few conceptual anchors worth internalizing before you build:
+
+- **Why MC is unbiased:** $\mathbb{E}_\pi[G_t \mid S_t = s] = V^\pi(s)$ by
+  definition of the value function. No approximation enters the target.
+- **Why TD is biased early:** the target contains $V(S_{t+1})$, your *estimate*,
+  not the true $V^\pi(S_{t+1})$. The bias shrinks as $V$ improves.
+- **Why TD has lower variance:** the MC target accumulates the randomness of
+  every reward and transition until termination; the TD target absorbs all of
+  that future randomness into a single (deterministic-given-$V$) number
+  $\gamma V(S_{t+1})$.
+- **First-visit vs. every-visit MC:** first-visit averages only the return
+  following the *first* time a state is seen in an episode; every-visit uses all
+  occurrences. First-visit is the cleaner unbiased estimator and the one to
+  start with.
+
+## What you're building
+
+A small, fully instrumented policy-evaluation lab on the Week 2 gridworld. It
+fixes one policy $\pi$, generates episodes by *sampling* (never reading the
+model), and runs both estimators over identical episode streams so the only
+difference is the update rule. It logs per-state value estimates over time and
+compares them against the Week 2 value-iteration oracle.
+
+Suggested layout — adapt names to taste, but keep the model-free boundary
+strict:
+
+```
+week03/
+├── README.md                # this guide
+├── gridworld.py             # Week 2 env, reward/transition hidden behind step()
+├── policy.py                # the fixed policy π being evaluated
+├── episodes.py              # sample_episode(): rolls out π, returns trajectory
+├── mc_eval.py               # first-visit (and every-visit) Monte Carlo evaluation
+├── td_eval.py               # TD(0) evaluation
+├── oracle.py                # loads/recomputes Week 2 V^π as ground truth
+├── experiment.py            # runs both over identical episodes, logs estimates
+├── metrics.py               # RMSE-to-oracle, per-state variance across seeds
+├── plots.py                 # convergence + variance figures
+└── tests/
+    └── test_eval.py         # correctness + convergence-in-expectation checks
+```
+
+### Stub interfaces (shape, not solution)
+
+The environment must expose **only** a sampling interface — no peeking at the
+dynamics from the learning code:
+
+```python
+# gridworld.py
+class GridWorld:
+    def reset(self) -> State:
+        """Return a start state."""
+        ...
+
+    def step(self, state: State, action: Action) -> tuple[State, float, bool]:
+        """Return (next_state, reward, done). The ONLY window into dynamics."""
+        # TODO: internally uses Week 2's P and R, but callers never see them
+        ...
+```
+
+```python
+# episodes.py
+def sample_episode(env, policy, max_steps: int = ...) -> list[tuple[State, Action, float]]:
+    """Roll out `policy` in `env` until termination (or max_steps).
+
+    Returns an ordered trajectory [(s0, a0, r1), (s1, a1, r2), ...].
+    This same trajectory is fed to BOTH estimators so the episode stream
+    is identical — that is what makes the comparison fair.
+    """
+    ...
+```
+
+```python
+# mc_eval.py
+def mc_first_visit_update(V: dict, episode: list, gamma: float, alpha: float) -> None:
+    """One MC pass over a finished episode.
+
+    Walk the trajectory backward accumulating G_t = r_{t+1} + gamma * G_{t+1}.
+    For each state's FIRST visit, nudge V[s] toward G_t:
+        V[s] += alpha * (G_t - V[s])
+    Note: no V[s'] appears anywhere — MC never bootstraps.
+    """
+    ...  # TODO: backward return accumulation + first-visit mask
+```
+
+```python
+# td_eval.py
+def td0_update(V: dict, s, r: float, s_next, done: bool,
+               gamma: float, alpha: float) -> float:
+    """One online TD(0) step. Return the TD error delta for logging.
+
+        target = r + (0.0 if done else gamma * V[s_next])
+        delta  = target - V[s]
+        V[s]  += alpha * delta
+
+    Called once per transition, mid-episode. No return accumulation.
+    """
+    ...  # TODO
+```
+
+```python
+# metrics.py
+def rmse_to_oracle(V: dict, V_star: dict) -> float:
+    """Root-mean-square value error against the Week 2 ground truth."""
+    ...
+
+def per_state_variance(estimates_across_seeds: list[dict]) -> dict:
+    """Variance of each state's estimate across independent seeds,
+    at a fixed number of episodes. This is the headline number."""
+    ...
+```
+
+## How to build it
+
+Work in this order — each step is checkable before the next.
+
+1. **Recreate the Week 2 gridworld behind `step()`.** The dynamics can stay
+   deterministic or add mild stochasticity (e.g. a slip probability), but the
+   learning code must reach them *only* through `reset()`/`step()`. If you find
+   yourself importing $P$ or $R$ into `mc_eval.py` or `td_eval.py`, stop — that
+   defeats the week.
+
+2. **Fix a policy $\pi$.** The simplest honest choice is uniform-random over
+   legal actions. You are doing *policy evaluation*, not control — $\pi$ never
+   changes. A fixed non-trivial policy (e.g. the Week 2 optimal policy) is also
+   fine and makes the oracle comparison sharper.
+
+3. **Compute the oracle $V^\pi$.** Run Week 2 policy evaluation (iterative
+   Bellman backups with the *known* model) to convergence to get the true
+   $V^\pi$ for *this exact* $\pi$. This is ground truth — it is the only place
+   the true model is allowed. Everything model-free is measured against it.
+
+4. **Implement first-visit MC.** Roll out an episode, walk it backward
+   accumulating $G_t$, update each state's first visit. Verify the sign
+   convention: the update moves $V[s]$ *toward* the observed return.
+
+5. **Implement TD(0).** Update online, once per transition, using
+   $r + \gamma V(s')$ (with the $\gamma V(s')$ term zeroed at terminal states —
+   a classic off-by-one bug lives here). Log the TD error $\delta_t$.
+
+6. **Drive both from one episode stream.** In `experiment.py`, sample an
+   episode *once* and feed the identical trajectory to both updaters (MC after
+   the episode, TD step-by-step through it). Keep separate $V$ tables. Reusing
+   the same episodes is what isolates the estimator from sampling luck.
+
+7. **Sweep seeds.** Repeat the whole run over many independent seeds so you can
+   measure *variance across seeds* at a fixed episode budget — not just a single
+   noisy curve.
+
+Common traps to watch for:
+
+- Forgetting to zero the bootstrap term at terminal states in TD(0).
+- Comparing MC and TD on *different* episodes (then variance differences are
+  confounded by sampling differences).
+- Using a decaying $\alpha$ for one method and constant for the other — hold the
+  step-size schedule identical across both, or you are measuring the schedule,
+  not the estimator.
+- Reporting only final RMSE and skipping the variance measurement — variance is
+  the point of the week.
+
+## Bias–variance comparison of MC vs. TD(0)
+
+The checkable artifact. Not code — a methodology and the shape of result to
+expect.
+
+**Setup.** Fix the gridworld, the policy $\pi$, the discount $\gamma$, and a
+single shared step-size schedule $\alpha$. Precompute the oracle $V^\pi$ via
+Week 2 dynamic programming. Choose an episode budget $N$ (e.g. a few hundred to
+a few thousand episodes) and a seed set (e.g. 30–100 seeds).
+
+**Procedure.**
+
+1. For each seed, generate the episode stream once. Run MC and TD(0) over that
+   *same* stream, snapshotting each method's $V$ table at fixed episode counts
+   $\{1, 2, 5, 10, 25, 50, \dots, N\}$.
+2. At each snapshot, record two numbers per method:
+   - **Accuracy:** $\mathrm{RMSE}\big(V, V^\pi\big)$ against the oracle.
+   - **Spread:** the per-state estimate, retained per seed, so variance across
+     seeds can be computed at that snapshot.
+3. Aggregate across seeds: for each snapshot, compute mean RMSE and the
+   across-seed variance of the value estimates (average the per-state variance,
+   or report a representative state).
+
+**Expected result shape.**
+
+- **Variance:** TD(0)'s across-seed variance should sit **clearly below** MC's
+  at every early-to-mid snapshot. This is the headline number and the whole
+  point — you should be able to state a ratio (TD variance is some fraction of
+  MC variance) rather than gesture at a claim.
+- **Convergence speed:** TD(0)'s mean RMSE should drop **faster** in the early
+  episodes because each step contributes signal, whereas MC must wait for whole
+  episodes and each update is noisier.
+- **Bias:** MC's estimate should be unbiased throughout (its error is pure
+  variance); TD(0) may show a small transient bias while $V$ is still poor,
+  visible as a slight systematic offset early that shrinks as it converges.
+- **Endpoint:** both mean curves should approach the oracle $V^\pi$ (RMSE → a
+  small value bounded by the constant step size) — confirming they estimate the
+  *same* quantity by different routes.
+
+A clean way to present it: two panels — RMSE-vs-episodes (both methods, mean ±
+band) and variance-vs-episodes (both methods). The gap between the two variance
+curves *is* the bias–variance tradeoff, measured.
+
+State a falsifiable expectation before you run it: e.g. "at 50 episodes, TD(0)
+across-seed variance will be at least 2× smaller than MC's." Then check it.
+
+## How to run and test it
+
+Run the experiment and produce the figures:
+
+```bash
+python experiment.py --episodes 2000 --seeds 50 --gamma 0.99 --alpha 0.05
+python plots.py       # emits the RMSE and variance panels
+```
+
+Tests should assert *behavior*, not just that code runs:
+
+- **Convergence to the oracle.** After a large episode budget, both MC and
+  TD(0) $V$ tables should be within a small tolerance of the Week 2 oracle
+  $V^\pi$ (tolerance scaled to the constant step size). This catches sign
+  errors and the terminal-state bootstrap bug at once.
+- **MC unbiasedness.** Averaged over many seeds at a *fixed* episode count, the
+  MC estimate for a chosen state should center on $V^\pi(s)$ with no systematic
+  offset. A persistent offset means a first-visit/every-visit or discounting bug.
+- **TD error sanity.** For a policy already evaluated to the fixed point, the
+  mean TD error $\mathbb{E}[\delta_t]$ over sampled transitions should be
+  approximately zero. A nonzero mean means $V$ isn't at the fixed point (or the
+  target is miscomputed).
+- **Variance ordering.** At a mid-range snapshot, measured TD(0) across-seed
+  variance should be strictly less than MC's — the artifact's central claim,
+  encoded as a test so a regression can't hide.
+- **Determinism.** Same seed ⇒ identical episode stream ⇒ reproducible curves.
+
+```bash
+python -m pytest tests/ -v
+```
+
+If the convergence and unbiasedness tests pass but the variance-ordering test is
+flaky, increase the seed count before touching the algorithm — the ordering is
+statistical, and a too-small seed set is the usual culprit.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** Tabular estimates on the Week 2 gridworld; no GPU, no
+  accelerator, nothing beyond a laptop.
+- **$0.** Everything runs locally — no hosted API calls, no cloud resources, no
+  Docker required this week.
+- **No subscriptions or accounts** of any kind. The only dependency is a Python
+  environment with NumPy (and a plotting library for the figures).
+- **Budget ~15–20 hours** AI-assisted: most of it goes into the seed-swept
+  variance measurement and getting the fair-comparison harness right, not into
+  the update rules themselves — those are two lines each.

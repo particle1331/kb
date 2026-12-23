@@ -1,0 +1,55 @@
+id: phase-03
+title: Phase 3 — Inference, Quantization, Instrumentation & Serving (Weeks 18–24)
+description: Turn hardware intuition into fast, cheap, observable, guaranteed-valid generation under real concurrent load.
+status: active
+lessons:
+- id: week-018
+  title: Weight-Only Quantization (INT8 / NF4)
+  objective: Per-channel/group scaling, outlier sensitivity & why INT4 speeds up decode
+  abstract: Per-channel/group scaling, outlier sensitivity & why INT4 speeds up decode
+  resources: '`Deep Core`'
+- id: week-019
+  title: Speculative Decoding
+  objective: Draft-then-verify parallel decode + exact $\min(1, p/q)$ rejection sampling preserving $p$
+  abstract: Draft-then-verify parallel decode + exact $\min(1, p/q)$ rejection sampling preserving $p$
+  resources: '`Agent-Lab + Audit`'
+- id: week-020
+  title: On-Device Inference (GGUF / ONNX)
+  objective: '`mmap` weight loading, quant-vs-quality cliff, physical-core thread scaling'
+  abstract: '`mmap` weight loading, quant-vs-quality cliff, physical-core thread scaling'
+  resources: '`Agent-Lab + Audit`'
+- id: week-021
+  title: Grammar-Constrained Decoding
+  objective: Finite-state acceptors + vocabulary trie masking turning JSON into a hard guarantee
+  abstract: Finite-state acceptors + vocabulary trie masking turning JSON into a hard guarantee
+  resources: '`Deep Core`'
+- id: week-022
+  title: Streaming Chat With Real Cancellation
+  objective: Propagating client disconnects all the way down to stop zombie server generation
+  abstract: Propagating client disconnects all the way down to stop zombie server generation
+  resources: '`Agent-Lab + Audit`'
+- id: week-023
+  title: Instrumenting an LLM Request Path
+  objective: Correlated OpenTelemetry traces, metrics, logs, token counts & stage latency
+  abstract: Correlated OpenTelemetry traces, metrics, logs, token counts & stage latency
+  resources: '`Agent-Lab + Audit`'
+- id: week-024
+  title: Production Inference Serving
+  objective: Continuous batching, PagedAttention, TTFT/ITL goodput & bounded admission control
+  abstract: Continuous batching, PagedAttention, TTFT/ITL goodput & bounded admission control
+  resources: '`Agent-Lab + Audit`'
+items:
+- ref: note:foundations-week-06
+  lesson: week-018
+- ref: note:foundations-week-07
+  lesson: week-019
+- ref: note:foundations-week-26
+  lesson: week-020
+- ref: note:ai-apps-week-01
+  lesson: week-021
+- ref: note:foundations-week-19
+  lesson: week-022
+- ref: note:foundations-week-22
+  lesson: week-023
+- ref: note:systems-security-week-04
+  lesson: week-024

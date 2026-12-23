@@ -1,0 +1,9 @@
+id: foundations-week02-lab
+title: Residual Stream, Pre- vs. Post-Norm & Tiny Decoder LM
+summary: Residual stream as a shared bus; identity gradient path in pre-norm
+status: active
+featured: false
+source_path: foundations/week02
+notes:
+- foundations-week-02
+test: false

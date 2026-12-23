@@ -1,0 +1,474 @@
+---
+id: foundations-week-02
+title: F02. The Full Transformer Block and a Tiny Decoder-Only LM
+status: active
+source_path: foundations/week02.md
+---
+# F02. The Full Transformer Block and a Tiny Decoder-Only LM
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** A — Transformer Mechanics
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+A transformer is more than its attention sublayer: the residual stream it reads
+from and writes to, and where normalization sits relative to it, measurably affect
+trainability. This week builds both an encoder-only and a causal decoder-only
+transformer block from the Week 1 attention primitive, then trains the
+decoder-only version as a tiny character-level language model on a small corpus.
+Loss curves show pre-norm training more stably than post-norm at matched learning
+rates, and the trained model produces coherent short character sequences. The
+residual stream established here is the backbone that every later architectural
+variant — mixture-of-experts, adapters, LoRA — modifies rather than replaces.
+
+## Prerequisites
+
+- **Week 1 (Attention and Multi-Head Attention)** — conceptual, not code-level. You
+  need a working multi-head attention module that accepts a causal-mask flag and
+  that you understand as a differentiable soft lookup. Reuse *your* primitive; if
+  you no longer have it, re-derive it rather than importing a finished version, so
+  the block you assemble this week is genuinely yours.
+- **PyTorch fluency** — `nn.Module`, a hand-written training loop, an optimizer,
+  autograd, and moving tensors between CPU and GPU. No new framework is introduced.
+- **Probability basics** — cross-entropy, log-likelihood, and perplexity. All three
+  are defined below, but you should not be meeting them for the first time here.
+
+## What you build this week
+
+A small, honest transformer library and a training harness that culminates in a
+trained char-level LM and a normalization-placement ablation. In order:
+
+1. A **position-wise feed-forward** (FFN) sublayer.
+2. A **residual + normalization wrapper** switchable between **pre-norm** and
+   **post-norm**.
+3. A **transformer block** that composes attention + FFN through that wrapper and
+   is parameterized as **encoder** (bidirectional) or **decoder** (causal) by mask
+   alone.
+4. A **decoder-only LM**: token embedding + positions + a stack of causal blocks +
+   a final norm + a tied output head.
+5. A **training loop and sampler** over a small character corpus.
+6. An **ablation harness** that trains pre-norm and post-norm variants at matched
+   learning rates and emits the comparison plot, a perplexity table, and samples.
+
+The artifact that proves the week is the
+[pre-norm vs post-norm ablation](#checkable-artifact--pre-norm-vs-post-norm-ablation).
+
+## Concepts and theory
+
+### The residual stream is the object you are building
+
+Resist the mental model of a transformer as a pipeline that reshapes a tensor
+stage by stage. Model it instead as a **shared bus** — the *residual stream* — of
+shape $(B, T, d_{\text{model}})$ that each sublayer *reads from* and to which it
+*adds* an update. A block with an attention sublayer $f_1$ and an FFN sublayer
+$f_2$ computes:
+
+$$
+x' = x + f_1(x), \qquad y = x' + f_2(x')
+$$
+
+The additive `+` is the entire trick. Because each sublayer *contributes* rather
+than *overwrites*, the Jacobian carries an identity term straight back to the
+input:
+
+$$
+\frac{\partial y}{\partial x} =
+\left(I + \frac{\partial f_2}{\partial x'}\right)
+\left(I + \frac{\partial f_1}{\partial x}\right)
+$$
+
+Those leading $I$ factors are why deep stacks train at all: even a near-zero
+sublayer Jacobian cannot kill the gradient, because the identity path survives.
+Every later architectural idea in this program is a modification of an update on
+this same bus — LoRA adds a low-rank term to a sublayer's *weights*, adapters
+insert an extra $f_i$, MoE routes the FFN's $f_2$ — none of them replace the
+stream. Build it once, deliberately, this week.
+
+### Normalization placement: the axis of the ablation
+
+Layer normalization can sit on either side of the residual add, and which side
+decides whether a deep stack trains at a fixed learning rate.
+
+**Post-norm** (the original 2017 placement) normalizes *after* the add, so the LN
+sits directly on the residual path:
+
+$$
+x' = \mathrm{LN}\!\big(x + f_1(x)\big), \qquad
+y = \mathrm{LN}\!\big(x' + f_2(x')\big)
+$$
+
+**Pre-norm** (GPT-2 onward, and essentially every modern LLM) normalizes the
+sublayer's *input* and leaves the residual path clean:
+
+$$
+x' = x + f_1\!\big(\mathrm{LN}(x)\big), \qquad
+y = x' + f_2\!\big(\mathrm{LN}(x')\big)
+$$
+
+In pre-norm the additive identity path from input to output is never squashed by
+an LN, so the gradient reaches the first layer intact. In post-norm the gradient
+magnitude at the input is a *product* of LN Jacobians across all layers, which is
+why deep post-norm stacks historically need learning-rate warmup and careful init
+to train at all. Pre-norm's known cost is that unnormalized activations on the
+stream can grow with depth — a **single final `LayerNorm` before the head** tames
+that, and you should include one. Use plain `LayerNorm` this week; the placement is
+what matters, not the norm flavor.
+
+### The position-wise FFN
+
+Between the attention sublayers, each position is passed independently through a
+two-layer MLP that expands to an inner width $d_{\text{ff}}$ (conventionally
+$4\,d_{\text{model}}$) and projects back:
+
+$$
+\mathrm{FFN}(x) = W_2\,\phi(W_1 x + b_1) + b_2, \qquad
+W_1 \in \mathbb{R}^{d_{\text{ff}} \times d_{\text{model}}},\;
+W_2 \in \mathbb{R}^{d_{\text{model}} \times d_{\text{ff}}}
+$$
+
+with $\phi$ typically `GELU`. It is *position-wise* because the same weights apply
+to every position on its own: attention is where positions exchange information;
+the FFN is where each position computes in isolation. These two matrices dominate
+the parameter count — about $2\,d_{\text{model}}\,d_{\text{ff}}$ per block, so a
+$4\times$ expansion puts roughly two-thirds of a block's weights in the FFN.
+
+### Causal masking is the *only* encoder/decoder difference
+
+Structurally, your encoder and decoder blocks are identical except for the
+attention mask.
+
+- **Encoder** (bidirectional): every position attends to every other. You build it
+  mainly to see the block factor cleanly and to have it available later.
+- **Decoder** (causal): position $t$ may attend only to positions $\le t$. Enforce
+  this by adding a large negative value to the attention logits strictly above the
+  diagonal *before* the softmax:
+
+$$
+\mathrm{mask}_{ij} =
+\begin{cases} 0 & j \le i \\ -\infty & j > i \end{cases}
+$$
+
+Causality is what makes next-token prediction a valid objective: the loss at
+position $t$ must never see token $t{+}1$. An off-by-one in this mask yields a model
+that drives loss to near zero and is useless — it has learned to copy the token it
+was allowed to peek at. This is why the mask gets a first-class test (see
+[How to run and test](#how-to-run-and-test)).
+
+### The language-model objective and perplexity
+
+The decoder-only LM predicts the next character. Given $x_{1:T}$ it emits logits
+$z_t \in \mathbb{R}^{|V|}$ at each position and is trained with the mean per-token
+cross-entropy against the true next token:
+
+$$
+\mathcal{L} = -\frac{1}{T}\sum_{t=1}^{T}
+\log \mathrm{softmax}(z_t)_{\,x_{t+1}}
+$$
+
+Report quality as **perplexity**, $\mathrm{ppl} = e^{\mathcal{L}}$ — the effective
+branching factor, i.e. how many equally likely characters the model is choosing
+among on average. Over a ~65-symbol character vocabulary, random guessing sits at
+$\mathrm{ppl}\approx 65$; a small trained model on a coherent corpus should land
+well under 10 and produce word-shaped output.
+
+## Project structure
+
+You write everything below from scratch. A layout that keeps the block library, the
+LM, and the experiment harness cleanly separated:
+
+```
+week02-transformer-block/
+├── README.md
+├── pyproject.toml                # or requirements.txt: torch, matplotlib, numpy
+├── data/
+│   └── corpus.txt                # small public-domain text (see Data)
+├── src/
+│   ├── attention.py              # your Week-1 MHA, causal-mask capable (re-derived)
+│   ├── ffn.py                    # position-wise feed-forward sublayer
+│   ├── norm.py                   # residual + norm wrapper (pre/post switch)
+│   ├── block.py                  # TransformerBlock (encoder | decoder)
+│   ├── model.py                  # DecoderLM: embeddings + blocks + tied head
+│   ├── data.py                   # char vocab, encode/decode, batch sampler
+│   ├── train.py                  # training loop + eval + checkpoint
+│   └── sample.py                 # autoregressive generation
+├── experiments/
+│   └── ablation.py               # trains pre vs post, writes plot + samples
+├── tests/
+│   ├── test_shapes.py            # block/model I-O shapes
+│   ├── test_causal_mask.py       # future-token leakage test (critical)
+│   └── test_overfit.py           # tiny-batch memorization sanity check
+└── artifacts/
+    ├── loss_prenorm_vs_postnorm.png
+    ├── samples_prenorm.txt
+    ├── samples_postnorm.txt
+    └── ablation_report.md
+```
+
+## Stub interfaces
+
+Contracts, not implementations. Fill the bodies in yourself.
+
+```python
+# norm.py
+import torch.nn as nn
+from torch import Tensor
+
+class ResidualNorm(nn.Module):
+    """Wrap a sublayer with a residual connection and a LayerNorm, placed either
+    before the sublayer (pre-norm) or after the add (post-norm)."""
+    def __init__(self, d_model: int, *, pre_norm: bool = True) -> None:
+        super().__init__()
+        # TODO: self.norm = nn.LayerNorm(d_model); store pre_norm flag
+        ...
+
+    def forward(self, x: Tensor, sublayer) -> Tensor:
+        # pre-norm:  return x + sublayer(self.norm(x))
+        # post-norm: return self.norm(x + sublayer(x))
+        ...
+```
+
+```python
+# ffn.py
+class FeedForward(nn.Module):
+    """Position-wise two-layer MLP: d_model -> d_ff -> d_model with GELU."""
+    def __init__(self, d_model: int, d_ff: int | None = None,
+                 dropout: float = 0.0) -> None:
+        super().__init__()
+        # TODO: default d_ff = 4 * d_model; Linear -> GELU -> Linear -> Dropout
+        ...
+
+    def forward(self, x: Tensor) -> Tensor: ...
+```
+
+```python
+# block.py
+class TransformerBlock(nn.Module):
+    """Attention sublayer + FFN sublayer, each wrapped by a ResidualNorm.
+    causal=True builds a decoder block; causal=False an encoder block."""
+    def __init__(self, d_model: int, n_heads: int, d_ff: int | None = None,
+                 *, causal: bool = True, pre_norm: bool = True,
+                 dropout: float = 0.0) -> None:
+        super().__init__()
+        # TODO: MultiHeadAttention(...); FeedForward(...); two ResidualNorm wrappers
+        ...
+
+    def forward(self, x: Tensor) -> Tensor:
+        # x = attn_res(x, lambda h: self.attn(h, causal=self.causal))
+        # x = ffn_res(x, self.ffn)
+        # return x
+        ...
+```
+
+```python
+# model.py
+class DecoderLM(nn.Module):
+    """Token embedding + positional info + N causal blocks + final norm + head.
+    Tie the output projection weight to the token embedding."""
+    def __init__(self, vocab_size: int, d_model: int, n_layers: int,
+                 n_heads: int, max_seq_len: int, *, pre_norm: bool = True,
+                 dropout: float = 0.0) -> None:
+        super().__init__()
+        # TODO: embedding; positions (learned or RoPE from Week 1);
+        #       ModuleList of TransformerBlock(causal=True, pre_norm=...);
+        #       final LayerNorm; lm_head tied to the embedding weight
+        ...
+
+    def forward(self, idx: Tensor) -> Tensor:
+        """idx: (B, T) int64 -> logits: (B, T, vocab_size)."""
+        ...
+```
+
+```python
+# data.py
+class CharDataset:
+    """Build a char<->int vocabulary from text and sample (x, y) blocks where
+    y is x shifted one position to the right."""
+    def __init__(self, text: str, block_size: int) -> None: ...
+    def encode(self, s: str) -> list[int]: ...
+    def decode(self, ids: list[int]) -> str: ...
+    def get_batch(self, batch_size: int, device) -> tuple[Tensor, Tensor]:
+        """Return (x, y), each of shape (batch_size, block_size)."""
+        ...
+```
+
+```python
+# train.py
+from dataclasses import dataclass
+
+@dataclass
+class TrainConfig:
+    d_model: int = 128
+    n_layers: int = 4
+    n_heads: int = 4
+    block_size: int = 128
+    batch_size: int = 64
+    lr: float = 3e-4          # DELIBERATELY matched across the ablation arms
+    max_steps: int = 5000
+    pre_norm: bool = True
+    seed: int = 0
+
+def train(cfg: TrainConfig, data: CharDataset) -> dict:
+    """Run the loop; return history {step: (train_loss, val_loss)} and the model.
+    No LR warmup and no gradient clipping in the baseline — the whole point of the
+    ablation is to observe each placement *without* those crutches."""
+    ...
+```
+
+```python
+# sample.py
+import torch
+
+@torch.no_grad()
+def generate(model: DecoderLM, data: CharDataset, prompt: str, n_new: int,
+             temperature: float = 1.0, top_k: int | None = None) -> str:
+    """Autoregressively sample n_new characters, cropping context to block_size."""
+    ...
+```
+
+## Data
+
+Use one small **public-domain** plain-text corpus so there is nothing to license
+and nothing secret to handle — the Tiny Shakespeare file (~1 MB) is the canonical
+choice, but any single Project Gutenberg book works. Commit the text (or a small
+download script) so runs are reproducible, and split ~90/10 into train/val by
+character offset. There are no API keys, tokens, or `.env` values this week: the
+only external input is a static text file you control, so keep it in-repo and treat
+it as the sole data dependency.
+
+## How to build it — milestones
+
+Work bottom-up so each layer is tested before the next one leans on it.
+
+1. **FFN + ResidualNorm.** Implement both; unit-test output shapes; confirm the
+   pre/post switch actually moves where the `LayerNorm` sits (inspect, or assert
+   that pre-norm leaves an un-normalized residual path).
+2. **TransformerBlock.** Compose attention + FFN. Test that both `causal=False`
+   and `causal=True` return $(B, T, d_{\text{model}})$ and that the decoder block
+   passes the leakage test.
+3. **DecoderLM.** Stack blocks; add embeddings, positions, the tied head, and the
+   final norm. Test `(B, T) -> (B, T, |V|)`.
+4. **Overfit one batch.** Before any real run, train on a *single* small batch for
+   a few hundred steps and confirm loss falls to near zero. If it cannot memorize
+   one batch, there is a bug — fix it here, not after a long run.
+5. **Full training run.** Train the pre-norm baseline to completion, sample from
+   it, and confirm the output is word-shaped rather than gibberish.
+6. **Ablation.** Wrap training in a harness that runs pre- and post-norm at the
+   **same** LR and seed, logs both loss curves, and dumps samples from each.
+
+Rough budget: FFN/norm/block ~2–3 h, model + data ~2–3 h, training + debugging
+~4–6 h, ablation + writeup ~3–4 h — about 15–20 hours of AI-assisted engineering.
+
+## Checkable artifact — pre-norm vs post-norm ablation
+
+This is the experiment that demonstrates the abstract's claim that *pre-norm trains
+more stably than post-norm at matched learning rates*.
+
+**Method.** Train two otherwise-identical `DecoderLM`s — same depth, width, heads,
+data, batch size, seed, and step count, and crucially the **same learning rate with
+no warmup and no gradient clipping** — differing only in `pre_norm=True` vs
+`pre_norm=False`. Log train and val loss every $k$ steps for both. Repeat across a
+small LR sweep (e.g. `{3e-4, 1e-3, 3e-3}`) so any divergence is shown to be a
+placement effect rather than a single-LR fluke. Fix and record every seed
+(`torch`, `numpy`, Python `random`).
+
+**Expected shape of the result.** At a moderate LR both arms may converge, with
+post-norm noticeably noisier early. As the LR rises the curves should separate:
+post-norm's loss turns unstable, plateaus high, or diverges to NaN, while pre-norm
+keeps descending smoothly. The headline plot is **train loss vs step, one line per
+(placement, LR)**, making the stability gap visible at a glance. Pair it with a
+final val-perplexity table and a few samples from each placement — pre-norm's
+should read as plausible characters/words; a diverged post-norm run's should be
+noise.
+
+Suggested table shape:
+
+| placement | LR   | final val loss | final val ppl | training outcome     |
+| --------- | ---- | -------------- | ------------- | -------------------- |
+| pre-norm  | 3e-3 | …              | …             | stable               |
+| post-norm | 3e-3 | …              | …             | diverged / plateaued |
+
+**Report.** `artifacts/ablation_report.md` should state the shared hyperparameters
+and seeds, embed `loss_prenorm_vs_postnorm.png`, give the perplexity table, include
+representative samples from `samples_prenorm.txt` / `samples_postnorm.txt`, and end
+with one honest paragraph on what you observed — including any LR at which post-norm
+*did* train fine, since the effect is a stability *margin*, not a claim that
+post-norm never works.
+
+## How to run and test
+
+Provide a couple of entry points and a real test suite. Sketch:
+
+```bash
+# train the pre-norm baseline and sample from it
+python -m src.train --pre-norm --max-steps 5000
+python -m src.sample --prompt "To be" --n-new 300
+
+# run the full ablation (writes plot + samples + report into artifacts/)
+python -m experiments.ablation --lrs 3e-4 1e-3 3e-3 --seed 0
+```
+
+Correctness lives in the tests this week, not in the training curve:
+
+- **`test_shapes.py`** — block and model produce the documented shapes over a range
+  of `(B, T)`; encoder and decoder blocks both round-trip.
+- **`test_causal_mask.py`** — the critical one. Feed a batch, then change *only* the
+  token at position $t{+}1$ and assert the decoder's logits at position $t$ are
+  **unchanged** within float tolerance. If they move, future information is leaking
+  through the mask and every downstream number is meaningless. Add the dual check
+  that an encoder block *does* change under the same perturbation.
+- **`test_overfit.py`** — the model drives loss on a single fixed mini-batch to near
+  zero within a few hundred steps; guards against dead gradients, a detached graph,
+  or mis-wired LR.
+
+Seed `torch`, `numpy`, and Python `random`, and record the seeds in the report so
+the two ablation arms are genuinely comparable. Nothing here executes untrusted
+input or exposes a network service, so the only security discipline that applies is
+the ordinary one: keep the corpus in-repo, commit no secrets, and if you later add
+any credential-bearing step, ship a `.env.example` rather than a real `.env`.
+
+## Mental model to carry forward
+
+You did not build "a transformer" so much as the *residual stream and the two kinds
+of update that write into it* — mix-across-positions (attention) and
+think-per-position (FFN) — plus the normalization discipline that keeps a deep stack
+of those updates trainable. Every later architectural idea in this program is a
+modification of an update, or a new update spliced onto the *same* bus: KV-caching
+changes how attention is computed, quantization changes how weights are stored,
+LoRA/adapters/MoE add or route updates. Holding the residual stream as the fixed
+backbone — and normalization placement as the thing that decides whether depth
+trains at all — is the durable takeaway.
+
+## Stretch goals (optional)
+
+- Swap `LayerNorm` for `RMSNorm` and confirm the pre/post-norm story is unchanged.
+- Point the encoder block at a toy masked-token task to watch bidirectional
+  attention earn its keep.
+- Plot residual-stream activation norm vs depth for pre- vs post-norm, tying the
+  stability result back to the growing-activations story in the theory section.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** A single consumer GPU (8 GB VRAM is ample), or a free Colab / cheap
+  RunPod spot instance, trains the tiny char LM and the full ablation sweep in
+  minutes to tens of minutes. **CPU also works** — just slower; shrink `max_steps`,
+  `d_model`, or `block_size` to keep CPU runs short.
+- **Cost:** **\$0.** No hosted API and no rented GPU are required; a free GPU tier
+  only speeds things up if you want it.
+- **Subscriptions:** None. No Docker, no API key, and no cloud account this week —
+  the only external dependency is a public-domain text file.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Character dataset loader, training/logging boilerplate, checkpointing, and loss-curve plots.
+- **Inspect or write yourself:** The 15-line `TransformerBlock` (pre-norm vs. post-norm residual stream), the causal upper-triangular `-inf` mask, and next-token shifted cross-entropy.
+- **Break on purpose:** Shift the causal mask by 1 index so position $t$ sees token $t+1$ (watch val loss plunge toward 0 while autoregressive sampling produces gibberish), and run post-norm at a high LR without warmup.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Andrej Karpathy, *Let's build GPT: from scratch, in code, spelled out* (YouTube) — best single walkthrough of decoder-only LM mechanics.
+- Sebastian Raschka, *Build a Large Language Model (From Scratch)* (Chapters 3–4).
+
+**Canonical paper / spec (optional 10-min check):**
+- Xiong et al. (2020), [*On Layer Normalization in the Transformer Architecture*](https://arxiv.org/abs/2002.04745) — Figure 1 & Figure 2 (why pre-norm stabilizes gradients).

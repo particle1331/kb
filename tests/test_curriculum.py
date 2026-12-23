@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 import yaml
 
 from kb.loader import load_repository
@@ -14,10 +15,11 @@ def _write(path: Path, payload: dict) -> None:
 def _course() -> dict:
     return {
         "id": "first-course", "title": "First course", "description": "A proper study path.",
-        "start": "exercise", "importance": 4,
+        "importance": 4,
         "lessons": [
-            {"id": "intro", "title": "What are the assumptions?", "objective": "State them."},
-            {"id": "exercise", "title": "Can you apply them?", "objective": "Check.",
+            {"id": "intro", "title": "Assumptions", "question": "  What are the assumptions?  ",
+             "objective": "State them.", "resources": "  [Primer](https://example.com/primer)  "},
+            {"id": "exercise", "title": "Application", "objective": "Check.",
              "minutes": 20},
         ],
         "items": [{"ref": "note:reading", "lesson": "exercise"}, "note:further-reading"],
@@ -61,14 +63,16 @@ def test_curriculum_preserves_order_and_optional_material(tmp_path: Path) -> Non
     assert [(lesson.id, lesson.minutes) for lesson in course.lessons] == [
         ("intro", None), ("exercise", 20),
     ]
+    assert [lesson.question for lesson in course.lessons] == ["What are the assumptions?", None]
+    assert [lesson.resources for lesson in course.lessons] == ["[Primer](https://example.com/primer)", None]
     assert [item.lesson for item in course.items] == ["exercise", None]
 
 
 def test_curriculum_validation_reports_dangling_and_conflicting_sources(tmp_path: Path) -> None:
     _content(tmp_path)
     _write(tmp_path / "collections" / "first-course.yaml", {
-        **_course(), "start": "missing-lesson", "lessons": [
-            {"id": "exercise", "title": "Exercise", "objective": "Check.", "minutes": True},
+        **_course(), "lessons": [
+            {"id": "exercise", "title": "Exercise", "question": "", "objective": "Check.", "minutes": True},
             {"id": "exercise", "title": "Duplicate", "objective": "Check.", "minutes": 0},
         ],
         "items": [{"ref": "note:reading", "lesson": "unknown"}, "note:reading"],
@@ -86,10 +90,63 @@ def test_curriculum_validation_reports_dangling_and_conflicting_sources(tmp_path
         "broken-course-ref", "broken-lesson-ref", "conflicting-course-outline",
         "conflicting-material-placement",
         "duplicate-course", "duplicate-course-code", "duplicate-lesson", "duplicate-school",
-        "invalid-course-start", "invalid-learning-field", "invalid-lesson-start",
+        "invalid-course-start", "invalid-learning-field",
     } <= {diag.code for diag in diags}
     assert {diag.level for diag in diags if diag.code != "duplicate-collection-item"} == {"error"}
     assert sum("positive integer" in d.message for d in diags) == 2
+    assert any("'lessons[1].question' must be a non-empty string." in d.message for d in diags)
+
+
+@pytest.mark.parametrize("resources", [None, ["Reading"], " \n "])
+def test_lesson_resources_require_nonempty_markdown(tmp_path: Path, resources: object) -> None:
+    _content(tmp_path)
+    course = _course()
+    course["lessons"][0]["resources"] = resources
+    _write(tmp_path / "collections" / "first-course.yaml", course)
+    [diag] = validate_repository(load_repository(tmp_path))
+    assert diag.code == "invalid-learning-field"
+    assert diag.message == "'lessons[1].resources' must be a non-empty string."
+
+
+def test_lesson_resources_validate_citations_and_wikilinks(tmp_path: Path) -> None:
+    _content(tmp_path)
+    course = _course()
+    course["lessons"][0]["resources"] = "Read [@missing-paper] and [[missing-note]]."
+    path = "collections/first-course.yaml"
+    _write(tmp_path / path, course)
+    diags = validate_repository(load_repository(tmp_path))
+    assert {(diag.code, diag.path) for diag in diags} == {
+        ("missing-reference", path), ("broken-wikilink", path),
+    }
+
+
+def test_inline_lesson_body_validates_prose_and_types(tmp_path: Path) -> None:
+    _content(tmp_path)
+    course = _course()
+    course["lessons"][0]["body"] = "Try [[missing-local-lab]] and [@missing-paper]."
+    course["lessons"][1]["body"] = ["not", "prose"]
+    _write(tmp_path / "collections" / "first-course.yaml", course)
+    assert {d.code for d in validate_repository(load_repository(tmp_path))} == {
+        "broken-wikilink", "missing-reference", "invalid-learning-field",
+    }
+
+
+def test_path_authoring_rejects_ambiguous_order_and_invalid_start(tmp_path: Path) -> None:
+    _content(tmp_path)
+    group = {"title": "Check", "outcome": "Check a result.",
+             "courses": [{"id": "first-course", "code": "ML101"}]}
+    planned = {"title": "Future", "outcome": "Next.", "courses": [
+        {"id": "future", "title": "Future", "question": "Next?", "code": "ML102"},
+    ]}
+    school = _school([], paths=[group])
+    _write(tmp_path / "curriculum.yaml", {"schools": [school]})
+    assert "invalid-learning-field" in {d.code for d in validate_repository(load_repository(tmp_path))}
+    del school["courses"]
+    for paths in ([], [group, {**planned, "title": "Check"}], [group, {**planned, "courses": []}]):
+        _write(tmp_path / "curriculum.yaml", {"schools": [{**school, "paths": paths}]})
+        assert "invalid-learning-field" in {d.code for d in validate_repository(load_repository(tmp_path))}
+    _write(tmp_path / "curriculum.yaml", {"schools": [{**school, "paths": [planned, group]}]})
+    assert "invalid-course-start" in {d.code for d in validate_repository(load_repository(tmp_path))}
 
 
 def test_no_curriculum_preserves_legacy_collection(tmp_path: Path) -> None:

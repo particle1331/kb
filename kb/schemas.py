@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, Literal
 
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 NOTE_STATUSES = frozenset({"seed", "draft", "active", "evergreen"})
-COLLECTION_STATUSES = frozenset({"draft", "active", "complete"})
+COLLECTION_STATUSES = frozenset({"draft", "active", "paused", "complete"})
 COLLECTION_IMPORTANCE_MIN = 1
 COLLECTION_IMPORTANCE_MAX = 6
 PROJECT_STATUSES = frozenset({"idea", "active", "paused", "archived"})
@@ -117,6 +118,11 @@ class Lesson:
     title: str
     objective: str
     minutes: int | None = None
+    question: str | None = None
+    resources: str | None = None
+    body: str | None = None
+    answer: str | None = None
+    abstract: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,7 +137,6 @@ class Collection:
     importance: int | None = None
     tags: tuple[str, ...] = ()
     raw_metadata: dict[str, Any] = field(default_factory=dict)
-    start: str | None = None
     lessons: tuple[Lesson, ...] = ()
 
     @property
@@ -140,11 +145,18 @@ class Collection:
 
 
 @dataclass(frozen=True)
+class StudyPath:
+    title: str
+    outcome: str
+
+
+@dataclass(frozen=True)
 class CourseEntry:
     id: str
     code: str
     title: str = ""
     question: str = ""
+    path: StudyPath | None = None
 
     @property
     def is_outline(self) -> bool:
@@ -158,6 +170,11 @@ class School:
     purpose: str
     start: str | None = None
     courses: tuple[CourseEntry, ...] = ()
+
+    @property
+    def paths(self) -> tuple[tuple[StudyPath | None, tuple[CourseEntry, ...]], ...]:
+        """The first path is the main sequence. Flat catalogs form one unnamed path."""
+        return tuple((path, tuple(entries)) for path, entries in groupby(self.courses, key=lambda c: c.path))
 
 
 @dataclass(frozen=True)
@@ -233,6 +250,7 @@ class Project:
     raw_metadata: dict[str, Any] = field(default_factory=dict)
     language: str | None = None
     roadmap: ProjectRoadmap | None = None
+    featured: bool = True
 
     @property
     def urn(self) -> str:

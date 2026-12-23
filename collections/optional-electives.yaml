@@ -1,0 +1,238 @@
+id: optional-electives
+title: Optional Electives (Weeks 101–133)
+description: Optional specializations, deeper implementation labs, and deduplicated security/classic-RL guides stored in [optional_electives/](optional_electives/README.md).
+  Pick any week on demand.
+status: active
+lessons:
+- id: week-101
+  title: Continuous Batching Scheduler
+  objective: Iteration-level scheduling, prefill/decode interleaving & KV-memory admission math
+  abstract: Iteration-level scheduling, prefill/decode interleaving & KV-memory admission math
+  resources: '`Deep Core`'
+- id: week-102
+  title: An MCP Server From Scratch
+  objective: JSON-RPC 2.0 framing, capability discovery & wire-level Model Context Protocol
+  abstract: JSON-RPC 2.0 framing, capability discovery & wire-level Model Context Protocol
+  resources: '`Agent-Lab + Audit`'
+- id: week-103
+  title: Structural Diff Compaction
+  objective: AST-guided caller/callee context selection beating raw diff truncation/summarization
+  abstract: AST-guided caller/callee context selection beating raw diff truncation/summarization
+  resources: '`Agent-Lab + Audit`'
+- id: week-104
+  title: Logprob-Calibrated Extraction Confidence
+  objective: Per-field token logprob confidence beating self-reported LLM confidence calls
+  abstract: Per-field token logprob confidence beating self-reported LLM confidence calls
+  resources: '`Agent-Lab + Audit`'
+- id: week-105
+  title: Agentic Zoom for Visual Grounding
+  objective: Giving a VLM an active crop/zoom action to recover fine text & chart detail
+  abstract: Giving a VLM an active crop/zoom action to recover fine text & chart detail
+  resources: '`Agent-Lab + Audit`'
+- id: week-106
+  title: Confidence-Gated Agent Actions
+  objective: Threshold-swept autonomy vs. human escalation on simulated inbox actions
+  abstract: Threshold-swept autonomy vs. human escalation on simulated inbox actions
+  resources: '`Agent-Lab + Audit`'
+- id: week-107
+  title: Correction-to-Preference-Data Flywheel
+  objective: Capturing user edits as `(chosen, rejected)` preference pairs to distill cheaper models
+  abstract: Capturing user edits as `(chosen, rejected)` preference pairs to distill cheaper models
+  resources: '`Agent-Lab + Audit`'
+- id: week-108
+  title: Incremental ASR-to-LLM Prefill
+  objective: Speculative streaming prefill latency wins vs. wasted-work rollback on ASR revisions
+  abstract: Speculative streaming prefill latency wins vs. wasted-work rollback on ASR revisions
+  resources: '`Agent-Lab + Audit`'
+- id: week-109
+  title: Face Clustering for a Photo Library
+  objective: Identity embeddings, thresholded graph clustering & precision/recall tradeoffs
+  abstract: Identity embeddings, thresholded graph clustering & precision/recall tradeoffs
+  resources: '`Agent-Lab + Audit`'
+- id: week-110
+  title: Incremental On-Device Media Index
+  objective: Content-hash deduplication & durable local media index lifecycle
+  abstract: Content-hash deduplication & durable local media index lifecycle
+  resources: '`Agent-Lab + Audit`'
+- id: week-111
+  title: A Guardrails Pipeline
+  objective: Pluggable input/output PII, jailbreak & schema validation stages on a P/R frontier
+  abstract: Pluggable input/output PII, jailbreak & schema validation stages on a P/R frontier
+  resources: '`Agent-Lab + Audit`'
+- id: week-112
+  title: Adversarial Evaluation & Security Regression Testing
+  objective: Paired attack + hard-negative benign suites; freezing every bypass in CI
+  abstract: Paired attack + hard-negative benign suites; freezing every bypass in CI
+  resources: '`Agent-Lab + Audit`'
+- id: week-113
+  title: Agent Tool Authorization & Resource Permissions
+  objective: Standalone SQLite RBAC/ABAC policy enforcement point with `BEGIN IMMEDIATE`
+  abstract: Standalone SQLite RBAC/ABAC policy enforcement point with `BEGIN IMMEDIATE`
+  resources: '`Agent-Lab + Audit`'
+- id: week-114
+  title: SLA-Driven Reliability & Rollback
+  objective: Graceful model/cache fallback, business-metric alerting & rehearsed rollback playbooks
+  abstract: Graceful model/cache fallback, business-metric alerting & rehearsed rollback playbooks
+  resources: '`Agent-Lab + Audit`'
+- id: week-115
+  title: 'Enterprise Capstone: Design Doc + Non-Technical Pitch'
+  objective: Executive sign-off design doc, alternatives matrix & 1-page stakeholder ROI pitch
+  abstract: Executive sign-off design doc, alternatives matrix & 1-page stakeholder ROI pitch
+  resources: '`Design / Reading`'
+- id: week-116
+  title: Monte Carlo vs. Temporal Difference
+  objective: Full-episode returns vs. bootstrapped TD(0) bias–variance tradeoffs
+  abstract: Full-episode returns vs. bootstrapped TD(0) bias–variance tradeoffs
+  resources: '`Deep Core`'
+- id: week-117
+  title: Tabular Q-Learning & SARSA
+  objective: Off-policy vs. on-policy control learning visibly different Cliff Walking routes
+  abstract: Off-policy vs. on-policy control learning visibly different Cliff Walking routes
+  resources: '`Deep Core`'
+- id: week-118
+  title: DQN From Scratch
+  objective: Experience replay + target networks stabilizing neural Q-learning
+  abstract: Experience replay + target networks stabilizing neural Q-learning
+  resources: '`Deep Core`'
+- id: week-119
+  title: DQN Improvements
+  objective: Double DQN overestimation fix, dueling value/advantage heads & prioritized replay
+  abstract: Double DQN overestimation fix, dueling value/advantage heads & prioritized replay
+  resources: '`Deep Core`'
+- id: week-120
+  title: Actor-Critic (A2C)
+  objective: Bootstrapped TD advantage estimates trading small bias for big variance drops
+  abstract: Bootstrapped TD advantage estimates trading small bias for big variance drops
+  resources: '`Deep Core`'
+- id: week-121
+  title: Generalized Advantage Estimation (GAE)
+  objective: Standalone $\lambda$ bias–variance dial between TD(0) and Monte Carlo returns
+  abstract: Standalone $\lambda$ bias–variance dial between TD(0) and Monte Carlo returns
+  resources: '`Deep Core`'
+- id: week-122
+  title: Continuous Control With SAC
+  objective: Maximum-entropy off-policy sample efficiency vs. on-policy PPO
+  abstract: Maximum-entropy off-policy sample efficiency vs. on-policy PPO
+  resources: '`Deep Core`'
+- id: week-123
+  title: Model-Based RL
+  objective: Learned dynamics world models + MPC/random-shooting planning efficiency
+  abstract: Learned dynamics world models + MPC/random-shooting planning efficiency
+  resources: '`Deep Core`'
+- id: week-124
+  title: Offline RL
+  objective: Distributional shift & conservative CQL penalties on fixed pre-collected datasets
+  abstract: Distributional shift & conservative CQL penalties on fixed pre-collected datasets
+  resources: '`Deep Core`'
+- id: week-125
+  title: Multi-Agent Self-Play
+  objective: Non-stationary opponents, ELO tracking & policy-pool self-play curricula
+  abstract: Non-stationary opponents, ELO tracking & policy-pool self-play curricula
+  resources: '`Deep Core`'
+- id: week-126
+  title: Critic-Free Policy Optimization (GRPO on Control)
+  objective: Group-relative baselines verified on classic control environments without an LLM
+  abstract: Group-relative baselines verified on classic control environments without an LLM
+  resources: '`Deep Core`'
+- id: week-127
+  title: Attention From Scratch (Custom Autograd)
+  objective: Scaled dot-product attention wired directly on your custom autograd engine
+  abstract: Scaled dot-product attention wired directly on your custom autograd engine
+  resources: '`Deep Core`'
+- id: week-128
+  title: Multi-Head Attention + Positional Encoding (Custom Autograd)
+  objective: MHA projections & positional encodings differentiated through custom autograd
+  abstract: MHA projections & positional encodings differentiated through custom autograd
+  resources: '`Deep Core`'
+- id: week-129
+  title: The Full Transformer Block (Custom Autograd)
+  objective: End-to-end transformer block backward pass with zero PyTorch autograd magic
+  abstract: End-to-end transformer block backward pass with zero PyTorch autograd magic
+  resources: '`Deep Core`'
+- id: week-130
+  title: Tokenizer From Scratch (Language Models Variant)
+  objective: BPE tokenizer companion build paired directly with the pretraining track
+  abstract: BPE tokenizer companion build paired directly with the pretraining track
+  resources: '`Deep Core`'
+- id: week-131
+  title: Building a User Interface with Flet
+  objective: Declarative Python UI state management for lightweight internal AI tools
+  abstract: Declarative Python UI state management for lightweight internal AI tools
+  resources: '`Agent-Lab + Audit`'
+- id: week-132
+  title: 'A Full-Stack App: UI, API & Database Migrations'
+  objective: Flet + FastAPI + SQLModel + Alembic wired into a local full-stack app
+  abstract: Flet + FastAPI + SQLModel + Alembic wired into a local full-stack app
+  resources: '`Agent-Lab + Audit`'
+- id: week-133
+  title: Local Prompt Versioning & A/B Testing
+  objective: Git-tracked prompt registry & fixed-horizon A/B harness (paired with Week 50 mSPRT)
+  abstract: Git-tracked prompt registry & fixed-horizon A/B harness (paired with Week 50 mSPRT)
+  resources: '`Agent-Lab + Audit`'
+items:
+- ref: note:optional-electives-week-101
+  lesson: week-101
+- ref: note:optional-electives-week-102
+  lesson: week-102
+- ref: note:optional-electives-week-103
+  lesson: week-103
+- ref: note:optional-electives-week-104
+  lesson: week-104
+- ref: note:optional-electives-week-105
+  lesson: week-105
+- ref: note:optional-electives-week-106
+  lesson: week-106
+- ref: note:optional-electives-week-107
+  lesson: week-107
+- ref: note:optional-electives-week-108
+  lesson: week-108
+- ref: note:optional-electives-week-109
+  lesson: week-109
+- ref: note:optional-electives-week-110
+  lesson: week-110
+- ref: note:optional-electives-week-111
+  lesson: week-111
+- ref: note:optional-electives-week-112
+  lesson: week-112
+- ref: note:optional-electives-week-113
+  lesson: week-113
+- ref: note:optional-electives-week-114
+  lesson: week-114
+- ref: note:optional-electives-week-115
+  lesson: week-115
+- ref: note:optional-electives-week-116
+  lesson: week-116
+- ref: note:optional-electives-week-117
+  lesson: week-117
+- ref: note:optional-electives-week-118
+  lesson: week-118
+- ref: note:optional-electives-week-119
+  lesson: week-119
+- ref: note:optional-electives-week-120
+  lesson: week-120
+- ref: note:optional-electives-week-121
+  lesson: week-121
+- ref: note:optional-electives-week-122
+  lesson: week-122
+- ref: note:optional-electives-week-123
+  lesson: week-123
+- ref: note:optional-electives-week-124
+  lesson: week-124
+- ref: note:optional-electives-week-125
+  lesson: week-125
+- ref: note:optional-electives-week-126
+  lesson: week-126
+- ref: note:optional-electives-week-127
+  lesson: week-127
+- ref: note:optional-electives-week-128
+  lesson: week-128
+- ref: note:optional-electives-week-129
+  lesson: week-129
+- ref: note:optional-electives-week-130
+  lesson: week-130
+- ref: note:optional-electives-week-131
+  lesson: week-131
+- ref: note:optional-electives-week-132
+  lesson: week-132
+- ref: note:optional-electives-week-133
+  lesson: week-133

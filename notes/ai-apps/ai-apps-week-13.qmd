@@ -1,0 +1,424 @@
+---
+id: ai-apps-week-13
+title: AI13. Contrastive Fine-Tuning for Code Retrieval
+status: active
+source_path: ai-apps/week13.md
+---
+# AI13. Contrastive Fine-Tuning for Code Retrieval
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Generic embeddings underperform on domain-specific retrieval, and closing that
+gap with contrastive fine-tuning is cheap relative to the accuracy it buys.
+This week builds semantic code search using AST-based chunking by function or
+class, then contrastively fine-tunes an embedding model on the repo's own
+function/docstring pairs. Recall@k is measured for the fine-tuned embedding
+model against a generic off-the-shelf embedding model on the same repo's
+held-out queries. Domain-specific contrastive fine-tuning comes out as a
+cheap, high-leverage fix for retrieval quality that is used far less often
+than it should be.
+
+## Prerequisites
+
+- Comfort with embedding-based retrieval: encoding text to vectors, cosine
+  similarity, and top-k nearest-neighbor search (from Foundations' retrieval
+  material). You should already know what an ANN index does; here a brute-force
+  cosine scan is fine because corpora are small.
+- Working knowledge of Python's `ast` module or `tree-sitter` — enough to walk a
+  parse tree and pull out function and class nodes with their source spans.
+- Basic PyTorch training-loop literacy: batches, a loss, an optimizer step, and
+  moving tensors to a GPU. You will fine-tune a small transformer; you do not
+  need to implement attention.
+- Conceptual familiarity with contrastive learning (positive/negative pairs). If
+  the terms *anchor*, *positive*, *in-batch negative*, and *temperature* are new,
+  the theory section below is enough to start.
+
+## Why generic embeddings miss on code
+
+An off-the-shelf sentence embedding model was trained to place semantically
+similar *natural-language* sentences near each other. Code retrieval asks a
+different question: given a natural-language intent ("parse the retry-after
+header and back off"), find the *function* that implements it. Two properties of
+code break the generic model's assumptions:
+
+- **Vocabulary shift.** Identifiers like `exponential_backoff`,
+  `RetryAfterParser`, or `_coalesce_windows` are rare or absent in web-text
+  pretraining. The model has weak or arbitrary representations for exactly the
+  tokens that carry the most retrieval signal.
+- **Structural meaning.** The same three lines mean different things as a
+  top-level function versus a nested closure versus a method on a stateful class.
+  A model tuned on prose sentence pairs has no pressure to encode that.
+
+The fix is not a bigger generic model — it is *cheap domain adaptation*. You have
+a free, in-domain, weakly-labeled training set sitting in the repo already: every
+documented function is a `(natural-language description, code)` pair. Contrastive
+fine-tuning pulls each description toward its own function and pushes it away from
+every other function in the batch. A few hundred to a few thousand such pairs,
+trained for minutes on a T4, is usually enough to move Recall@k substantially.
+
+## The contrastive objective
+
+You are training a **bi-encoder**: one tower (possibly shared weights) embeds the
+query text, another embeds the code chunk, and relevance is their cosine
+similarity. Let $f$ map a query $q$ to a unit vector and $g$ map a code chunk $d$
+to a unit vector. Define similarity as
+
+$$\text{sim}(q, d) = \frac{f(q)\cdot g(d)}{\lVert f(q)\rVert\,\lVert g(d)\rVert}.$$
+
+Given a batch of $N$ matched pairs $\{(q_i, d_i)\}$, treat $d_i$ as the positive
+for $q_i$ and every other $d_{j\neq i}$ in the batch as a negative. The
+**InfoNCE** (a.k.a. multiple-negatives-ranking) loss is
+
+$$\mathcal{L} = -\frac{1}{N}\sum_{i=1}^{N}
+\log\frac{\exp\!\big(\text{sim}(q_i, d_i)/\tau\big)}
+{\sum_{j=1}^{N}\exp\!\big(\text{sim}(q_i, d_j)/\tau\big)},$$
+
+where $\tau$ is a temperature (typically $0.05$–$0.1$). Small $\tau$ sharpens the
+softmax and penalizes near-misses harder. Two consequences worth internalizing
+before you code:
+
+- **Batch size is your negative count.** With in-batch negatives, each anchor
+  sees $N-1$ negatives for free. Larger batches give a stronger, harder signal —
+  which is exactly why this week benefits from a GPU with enough VRAM to hold a
+  batch of, say, 32–128 pairs.
+- **False negatives are real.** If two different functions in the same batch
+  genuinely satisfy the same description, the loss wrongly pushes them apart. For
+  a single repo this is rare; note it, and consider deduplicating near-identical
+  functions before batching.
+
+An optional refinement is **hard negatives**: for each anchor, mine a code chunk
+that the *generic* model ranks highly but that is not the true positive, and add
+it to the batch. Hard negatives sharpen the decision boundary and often buy the
+last few points of Recall@k. Treat this as a stretch goal, not the baseline.
+
+## Evaluation metric, defined up front
+
+Decide the metric before you build, because it shapes the data split. Retrieval
+quality is **Recall@k**: over a held-out query set, the fraction of queries whose
+true target function appears in the top $k$ retrieved chunks.
+
+$$\text{Recall@}k = \frac{1}{|Q|}\sum_{q\in Q}
+\mathbb{1}\!\left[d^{\star}(q)\in \text{TopK}_k(q)\right],$$
+
+where $d^{\star}(q)$ is the ground-truth chunk for query $q$ and
+$\text{TopK}_k(q)$ is the $k$ nearest chunks under cosine similarity. Report a
+small sweep — $k\in\{1,5,10\}$ — plus **MRR** (mean reciprocal rank) as a
+rank-sensitive companion:
+
+$$\text{MRR} = \frac{1}{|Q|}\sum_{q\in Q}\frac{1}{\text{rank}(d^{\star}(q))}.$$
+
+The headline number of the week is the *delta*: fine-tuned minus generic, same
+corpus, same queries, same $k$.
+
+## What you're building
+
+A small command-line tool plus a training script:
+
+1. **Index build** — parse a target repository into function/class chunks, embed
+   them, and store vectors + metadata.
+2. **Search** — embed a natural-language query and return the top-k chunks.
+3. **Pair mining** — turn documented functions into `(query, code)` training
+   pairs and hold out a disjoint evaluation set.
+4. **Fine-tune** — train the bi-encoder with the contrastive loss above.
+5. **Benchmark** — score generic vs. fine-tuned on the held-out queries and emit
+   a report.
+
+### Suggested file structure
+
+```
+code-retrieval/
+├── README.md
+├── pyproject.toml
+├── .env.example              # embedding/model config; never commit real secrets
+├── src/
+│   └── coderetr/
+│       ├── __init__.py
+│       ├── chunking.py       # AST → CodeChunk list
+│       ├── pairs.py          # CodeChunk → (query, code) training/eval pairs
+│       ├── embed.py          # thin wrapper around the encoder(s)
+│       ├── index.py          # build/save/load vector index + brute-force search
+│       ├── train.py          # contrastive fine-tuning loop
+│       ├── evaluate.py       # Recall@k / MRR over held-out queries
+│       └── cli.py            # `index`, `search`, `train`, `bench` subcommands
+├── data/
+│   ├── chunks.jsonl          # generated; gitignored
+│   └── splits/               # train/eval pair ids; committed for reproducibility
+├── artifacts/
+│   └── report.json           # benchmark output (the checkable artifact)
+└── tests/
+    ├── test_chunking.py
+    └── test_evaluate.py
+```
+
+### Key stub interfaces
+
+Chunking — one node per function or class, carrying enough metadata to reconstruct
+its location and to mine a query from it:
+
+```python
+# src/coderetr/chunking.py
+from dataclasses import dataclass
+from pathlib import Path
+
+@dataclass(frozen=True)
+class CodeChunk:
+    id: str            # stable hash of (path, qualname, span)
+    path: str
+    qualname: str      # e.g. "RetryPolicy.next_delay"
+    kind: str          # "function" | "method" | "class"
+    start_line: int
+    end_line: int
+    code: str          # source text of the node
+    docstring: str | None
+
+def iter_code_chunks(repo_root: Path) -> "Iterator[CodeChunk]":
+    """Walk every .py file under repo_root, parse with `ast`, and yield one
+    CodeChunk per function/method/class definition.
+
+    Skip files that fail to parse. Record byte/line spans so `code` can be
+    sliced from the source exactly.
+    """
+    ...  # TODO: os.walk → ast.parse → ast.walk for FunctionDef/AsyncFunctionDef/ClassDef
+```
+
+Pair mining — turn a documented chunk into a supervised pair, and define the
+query used at eval time:
+
+```python
+# src/coderetr/pairs.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Pair:
+    query: str   # natural-language side (docstring summary or signature gloss)
+    code: str    # positive code side
+    chunk_id: str
+
+def mine_pairs(chunks: "Iterable[CodeChunk]") -> list[Pair]:
+    """Build (query, code) pairs from chunks that have a usable docstring.
+
+    Query source options (pick and document one):
+      - first line / summary of the docstring, or
+      - a templated gloss of the signature when no docstring exists.
+    Strip the docstring OUT of `code` so the model can't cheat by matching it
+    verbatim — retrieval at inference time won't have it.
+    """
+    ...  # TODO
+
+def split_pairs(pairs: list[Pair], eval_frac: float, seed: int) -> tuple[list[Pair], list[Pair]]:
+    """Deterministic disjoint train/eval split BY chunk_id (never leak a chunk
+    across the split). Persist the ids under data/splits/ for reproducibility."""
+    ...  # TODO
+```
+
+Encoder wrapper — swappable so the benchmark can run the same code path for the
+generic and fine-tuned models:
+
+```python
+# src/coderetr/embed.py
+from typing import Protocol
+import numpy as np
+
+class Encoder(Protocol):
+    def encode(self, texts: list[str], *, is_query: bool) -> np.ndarray:
+        """Return L2-normalized embeddings, shape (len(texts), dim)."""
+        ...
+
+def load_encoder(model_id: str, *, weights_path: str | None = None) -> Encoder:
+    """Load a base sentence-embedding model; if weights_path is given, load the
+    fine-tuned checkpoint instead. Same interface either way."""
+    ...  # TODO
+```
+
+Index + search — brute force is acceptable at repo scale; keep it swappable:
+
+```python
+# src/coderetr/index.py
+import numpy as np
+
+class VectorIndex:
+    def build(self, chunks: list["CodeChunk"], encoder: "Encoder") -> None: ...
+    def save(self, path: str) -> None: ...
+    @classmethod
+    def load(cls, path: str) -> "VectorIndex": ...
+    def search(self, query: str, encoder: "Encoder", k: int) -> list[tuple[str, float]]:
+        """Return [(chunk_id, score), ...] top-k by cosine similarity."""
+        ...  # TODO: normalize query embedding, dot against matrix, argpartition top-k
+```
+
+Training loop — the heart of the week; leave the loss wiring as a milestone, not
+a giveaway:
+
+```python
+# src/coderetr/train.py
+def train_contrastive(
+    pairs: list["Pair"],
+    base_model_id: str,
+    *,
+    epochs: int,
+    batch_size: int,
+    temperature: float,
+    lr: float,
+    out_path: str,
+) -> None:
+    """Fine-tune a bi-encoder with in-batch-negative InfoNCE.
+
+    Milestones (implement in order):
+      1. Tokenize query/code sides; build a DataLoader that yields aligned batches.
+      2. Forward both sides through the encoder → embeddings; L2-normalize.
+      3. Compute the N×N similarity matrix / temperature; the diagonal is the
+         positive. Cross-entropy against the diagonal targets = InfoNCE.
+      4. Backprop, optimizer step, log loss; save the checkpoint to out_path.
+    """
+    ...  # TODO: do NOT ship a finished loop — build it from the milestones above
+```
+
+Evaluation — pure function over an index and a query set:
+
+```python
+# src/coderetr/evaluate.py
+from dataclasses import dataclass
+
+@dataclass
+class RetrievalReport:
+    recall_at: dict[int, float]   # {1: .., 5: .., 10: ..}
+    mrr: float
+    n_queries: int
+
+def evaluate(index: "VectorIndex", encoder: "Encoder",
+             eval_pairs: list["Pair"], ks: tuple[int, ...]) -> RetrievalReport:
+    """For each eval query, rank all chunks; record whether/where the true
+    chunk_id appears. Aggregate into Recall@k and MRR."""
+    ...  # TODO
+```
+
+## Build path
+
+1. **Chunk a real repo.** Point `iter_code_chunks` at a mid-sized open-source
+   Python package (a few hundred to a few thousand functions). Verify spans by
+   round-tripping: slice `code` from source and confirm it re-parses.
+2. **Mine pairs and split.** Generate `(query, code)` pairs, strip docstrings out
+   of the code side, and split *by chunk id* into train/eval. Commit the split
+   ids so the benchmark is reproducible.
+3. **Baseline index + search.** Build the index with a generic embedding model
+   and wire up `search`. Sanity-check by eye: a handful of queries should return
+   plausible functions. This is your control condition.
+4. **Baseline benchmark.** Run `evaluate` on the held-out queries with the
+   generic model and record Recall@k / MRR. Freeze these numbers.
+5. **Fine-tune.** Implement `train_contrastive` from the milestones. Watch the
+   loss fall; overfitting a tiny repo is fine here — you're adapting, not
+   generalizing to unseen repos.
+6. **Fine-tuned benchmark.** Rebuild the index with the fine-tuned weights (same
+   chunks, same eval queries) and re-run `evaluate`.
+7. **Report the delta.** Emit `artifacts/report.json` comparing both models.
+
+## Benchmark — the checkable artifact
+
+**Claim to demonstrate:** contrastive fine-tuning on the repo's own pairs raises
+Recall@k over a generic embedding model on the same held-out queries.
+
+**Methodology (hold everything constant except the model):**
+
+- Same chunk set, same brute-force cosine search, same $k$ sweep
+  ($k\in\{1,5,10\}$), same held-out `eval_pairs`.
+- The *only* variable is the encoder weights: `generic` vs. `fine-tuned`.
+- Eval queries must come from chunks the model never trained on — enforce the
+  split by `chunk_id`, and assert disjointness in a test.
+- Fix seeds (split, batch order, init) and record them in the report so a rerun
+  reproduces the numbers.
+- Optional ablation: sweep training pair count (e.g. 25%, 50%, 100%) to show the
+  data-efficiency curve, and/or add hard negatives as a second fine-tuned variant.
+
+**Expected shape of the result** (`artifacts/report.json`):
+
+```json
+{
+  "corpus": {"repo": "<name>", "n_chunks": 0, "n_eval_queries": 0},
+  "seed": 0,
+  "runs": {
+    "generic":    {"model": "<base-id>",  "recall_at": {"1": 0.0, "5": 0.0, "10": 0.0}, "mrr": 0.0},
+    "fine_tuned": {"model": "<ckpt>",      "recall_at": {"1": 0.0, "5": 0.0, "10": 0.0}, "mrr": 0.0}
+  },
+  "delta": {"recall_at": {"1": 0.0, "5": 0.0, "10": 0.0}, "mrr": 0.0}
+}
+```
+
+The week is done when the `delta` values are positive and you can point to the
+`fine_tuned` row as strictly better than `generic` on your own numbers. If they
+aren't, the usual culprits are docstring leakage into the code side, a split that
+leaks chunks across train/eval, or a batch too small to give useful negatives —
+diagnose before declaring the mechanism ineffective.
+
+## How to run and test
+
+Expose a small CLI:
+
+```bash
+# build the generic index over a target repo
+python -m coderetr.cli index --repo /path/to/repo --model <base-id> --out data/generic.idx
+
+# ad-hoc search (sanity check)
+python -m coderetr.cli search --index data/generic.idx --model <base-id> \
+  --query "retry with exponential backoff on 429"
+
+# fine-tune on mined pairs
+python -m coderetr.cli train --pairs data/chunks.jsonl --model <base-id> \
+  --epochs 3 --batch-size 64 --temperature 0.07 --out artifacts/ft.ckpt
+
+# benchmark generic vs fine-tuned → artifacts/report.json
+python -m coderetr.cli bench --repo /path/to/repo --base <base-id> \
+  --ft artifacts/ft.ckpt --ks 1 5 10 --out artifacts/report.json
+```
+
+Tests worth writing:
+
+- **Chunking round-trip** — each `CodeChunk.code` slices cleanly from source and
+  re-parses without error; docstrings are excluded from the code side.
+- **Split disjointness** — no `chunk_id` appears in both train and eval.
+- **Metric correctness** — feed `evaluate` a synthetic index with a known
+  ranking and assert Recall@k / MRR match hand-computed values.
+- **Determinism** — two benchmark runs with the same seed produce identical
+  reports.
+
+Security note: this week only reads source and trains locally, so the surface is
+small — but keep any model/registry credentials in `.env` (ship `.env.example`,
+never a real `.env`), and if you later point the chunker at an untrusted repo,
+remember you are only *parsing* code, never executing it. Do not add an `exec`
+path.
+
+## Hardware, cost & subscriptions
+
+- **GPU (only for the fine-tune step).** This is the one week in the course that
+  benefits from a GPU. A single consumer card with **8 GB+ VRAM** is plenty; a
+  **free Colab T4** or a **RunPod spot instance** is the intended path per the
+  course README. Everything else — chunking, indexing, brute-force search, and
+  the benchmark — runs on CPU.
+- **Batch size wants VRAM.** Because in-batch negatives are your training signal,
+  fit the largest batch the card allows (32–128 pairs). If VRAM is tight, use
+  gradient accumulation to simulate a larger effective batch before reaching for
+  a bigger GPU.
+- **No hosted LLM API required.** This week works entirely with a small
+  open-source embedding model, so it sits outside the course's per-week LLM API
+  budget. Cost is limited to a few dollars of spot GPU time — or \$0 on free
+  Colab — keeping it well within the course's *under \$50 total* target.
+- **Subscriptions.** None required. No Docker, no managed vector database (a
+  brute-force cosine scan is correct at repo scale); a paid GPU host is optional
+  convenience over the free tiers.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Repo AST function/docstring extractor, train/eval split builder, and Recall@k comparison table.
+- **Inspect or write yourself:** Contrastive training loop with **InfoNCE / MultipleNegativesRankingLoss** (in-batch negatives + cosine temperature $\tau$) over `(docstring_query, function_code)` pairs.
+- **Break on purpose:** Include near-duplicate functions across train and held-out test splits (leakage check) or drop in-batch negatives / use tiny batch size (`B=2`) and watch contrastive Recall@k degrade sharply.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Sentence-Transformers Docs, [*Training Overview & MultipleNegativesRankingLoss*](https://sbert.net/docs/sentence_transformer/training_overview.html) — practical, code-first guide to contrastive fine-tuning.
+- Lilian Weng (Lil'Log), [*Contrastive Representation Learning*](https://lilianweng.github.io/posts/2021-05-31-contrastive/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Karpukhin et al. (2020), [*Dense Passage Retrieval (DPR)*](https://arxiv.org/abs/2004.04906) — Section 3.2 (in-batch negatives & InfoNCE loss).

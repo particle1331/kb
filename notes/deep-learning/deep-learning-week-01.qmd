@@ -1,0 +1,425 @@
+---
+id: deep-learning-week-01
+title: DL01. Autograd Engine From Scratch
+status: active
+source_path: deep-learning/week01.md
+---
+# DL01. Autograd Engine From Scratch
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 1 — Foundations of Learning
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Backpropagation is graph traversal, not magic, and no training instability can be
+debugged without tracing the graph that produced it. This week builds a tiny
+reverse-mode automatic differentiation engine from scratch — scalar and
+small-tensor — supporting addition, multiplication, matrix multiplication, and a
+couple of nonlinearities. Gradient checks against finite-difference
+approximations confirm correctness to a specified numerical tolerance across a
+suite of hand-built computation graphs. Every later training loop in this course
+is now a fully transparent box: nothing past this week is "the framework does it."
+
+## Prerequisites
+
+- **Multivariate calculus** — the chain rule through composed functions, partial
+  derivatives, and Jacobians. This is the one true prerequisite; the whole engine
+  is the chain rule made mechanical.
+- **PyTorch/training-loop comfort** from [Foundations](../foundations/README.md)
+  (or equivalent). You should have written a manual training loop before, so that
+  when your engine reproduces `loss.backward()` you recognize what it replaced.
+- **NumPy fluency** — broadcasting rules, `@` matmul, and array shapes. The
+  tensor variant of the engine leans on NumPy for the *forward* numbers; you
+  supply every *backward* number yourself.
+- No prior week of this course is required — this is the entry point of Arc 1.
+  Everything downstream (the [MLP + optimizer zoo](week02.md), attention,
+  the full pretraining/post-training pipeline) plugs into the engine you build here.
+
+## What "automatic differentiation" actually means
+
+You have a scalar function built by composing primitive operations — add,
+multiply, matmul, `tanh`, `relu`. You want the gradient of the final output with
+respect to every input and parameter that fed into it. Two facts make this
+tractable:
+
+1. **Every composite function is a directed acyclic graph (DAG) of primitives.**
+   `d = (a * b + c).tanh()` is four nodes with edges recording who produced whom.
+2. **The chain rule composes local derivatives along edges.** If you know
+   $\frac{\partial L}{\partial v}$ for a node $v$ and the local derivative of each
+   operation, you can push the gradient one edge backward.
+
+Reverse-mode AD ("backprop") computes *all* input gradients in a single backward
+pass, at roughly the cost of one forward pass. That efficiency is why it, and not
+forward-mode or symbolic differentiation, powers deep learning.
+
+### Forward vs. reverse mode, briefly
+
+For a function $f : \mathbb{R}^n \to \mathbb{R}^m$, the Jacobian is $m \times n$.
+
+- **Forward mode** propagates a directional derivative (one column of the
+  Jacobian per pass) — cheap when $n$ is small.
+- **Reverse mode** propagates a gradient covector (one row per pass) — cheap when
+  $m$ is small.
+
+Neural nets have one scalar loss ($m = 1$) and millions of parameters
+($n$ huge), so reverse mode wins decisively. You compute the full gradient
+$\nabla_\theta L \in \mathbb{R}^n$ in a single backward traversal.
+
+### The local-derivative table you're implementing
+
+Each primitive contributes a rule for turning an incoming "upstream" gradient
+$\bar{v} = \frac{\partial L}{\partial v}$ (conventionally called the *adjoint*)
+into contributions for its inputs. For output $v$ and inputs $a, b$:
+
+| operation | forward | $a$'s gradient contribution | $b$'s gradient contribution |
+| --- | --- | --- | --- |
+| add | $v = a + b$ | $\bar{v}$ | $\bar{v}$ |
+| multiply | $v = a \cdot b$ | $\bar{v}\, b$ | $\bar{v}\, a$ |
+| matmul | $V = A B$ | $\bar{V} B^\top$ | $A^\top \bar{V}$ |
+| tanh | $v = \tanh(a)$ | $\bar{v}\,(1 - v^2)$ | — |
+| relu | $v = \max(0, a)$ | $\bar{v}\cdot[a > 0]$ | — |
+
+The matmul row is the one people get wrong. Derive it once from
+$V_{ij} = \sum_k A_{ik} B_{kj}$ so the transposes aren't magic:
+
+$$
+\frac{\partial L}{\partial A} = \bar{V}\, B^\top,
+\qquad
+\frac{\partial L}{\partial B} = A^\top \bar{V}.
+$$
+
+Sanity-check the shapes: if $A$ is $p \times q$ and $B$ is $q \times r$, then
+$\bar V$ is $p \times r$, so $\bar V B^\top$ is $p \times q$ (matches $A$) and
+$A^\top \bar V$ is $q \times r$ (matches $B$). Shapes must always match the thing
+you're taking the gradient of.
+
+### Accumulation and topological order
+
+Two rules keep the traversal correct:
+
+- **Accumulate, never overwrite.** A node used in several places receives a
+  gradient contribution from each consumer; sum them. Start every node's grad at
+  $0$ and use `+=`.
+- **Visit in reverse topological order.** A node's adjoint is only final once
+  *all* its consumers have pushed into it, so you must process consumers before
+  producers. Build a topological order of the graph, then walk it backward.
+
+Broadcasting adds one wrinkle: when NumPy broadcasts a $(1, d)$ bias against a
+$(n, d)$ activation in the forward pass, the backward pass must **sum the gradient
+back down** over the broadcasted axes so the gradient's shape matches the original
+operand. Handling this correctly is the subtlest part of the tensor engine.
+
+## What you're building
+
+A small, dependency-light Python package: a `Value` (or `Tensor`) type that wraps
+a number/array, records the operation and parents that produced it, and knows how
+to run a backward pass. On top of it, a minimal neuron/MLP so you can prove the
+engine trains something, plus a finite-difference gradient checker that is the
+week's checkable artifact.
+
+### File structure
+
+```
+autograd-from-scratch/
+├── README.md
+├── pyproject.toml                # or requirements.txt; numpy + pytest only
+├── .gitignore
+├── src/
+│   └── microgradx/
+│       ├── __init__.py
+│       ├── engine.py             # Value: the scalar reverse-mode core
+│       ├── tensor.py             # Tensor: small-array variant (matmul, broadcasting)
+│       ├── ops.py                # tanh, relu, matmul wrappers / functional API
+│       └── nn.py                 # Neuron, Layer, MLP built on Value/Tensor
+├── scripts/
+│   ├── train_demo.py             # fit a toy dataset; prints falling loss
+│   └── viz_graph.py              # optional: dump the DAG to Graphviz/text
+└── tests/
+    ├── test_gradcheck.py         # finite-difference vs. analytic — the artifact
+    ├── test_ops.py               # per-op local-derivative correctness
+    └── test_train.py             # loss decreases monotonically on a toy task
+```
+
+Keep it to NumPy + pytest. No PyTorch, no JAX — the point is that nothing past
+this week is "the framework does it."
+
+### Stub interfaces
+
+The scalar core. Fill the `...`/`# TODO` bodies yourself — these signatures are
+the contract, not the solution.
+
+```python
+# src/microgradx/engine.py
+from __future__ import annotations
+from typing import Callable
+
+class Value:
+    """A single scalar node in the autograd graph.
+
+    Stores its data, its accumulated gradient, the set of parent nodes it was
+    produced from, and a closure that knows how to push this node's gradient
+    into those parents.
+    """
+
+    def __init__(self, data: float, _children: tuple["Value", ...] = (), _op: str = ""):
+        self.data: float = data
+        self.grad: float = 0.0
+        self._prev: set["Value"] = set(_children)
+        self._op: str = _op
+        self._backward: Callable[[], None] = lambda: None  # local grad rule
+
+    def __add__(self, other: "Value | float") -> "Value":
+        # out = self + other; out._backward pushes out.grad into both parents
+        ...
+
+    def __mul__(self, other: "Value | float") -> "Value":
+        # product rule: self.grad += other.data * out.grad, and symmetric
+        ...
+
+    def __pow__(self, exponent: float) -> "Value":
+        # only support numeric exponents; d/dx x**k = k * x**(k-1)
+        ...
+
+    def tanh(self) -> "Value":
+        # forward: t = tanh(data); backward multiplies by (1 - t**2)
+        ...
+
+    def relu(self) -> "Value":
+        # backward passes grad through only where data > 0
+        ...
+
+    def backward(self) -> None:
+        """Topologically order the graph, seed this node's grad = 1.0,
+        then invoke each node's _backward in reverse order."""
+        # TODO: build topo list via DFS over _prev, then walk it reversed
+        ...
+
+    # convenience: __radd__, __rmul__, __neg__, __sub__, __truediv__ in terms of the above
+```
+
+The tensor variant reuses the same idea but stores NumPy arrays and must handle
+matmul and broadcasting:
+
+```python
+# src/microgradx/tensor.py
+import numpy as np
+from typing import Callable
+
+class Tensor:
+    def __init__(self, data: np.ndarray, _children: tuple["Tensor", ...] = (), _op: str = ""):
+        self.data = np.asarray(data, dtype=np.float64)
+        self.grad = np.zeros_like(self.data)
+        self._prev = set(_children)
+        self._backward: Callable[[], None] = lambda: None
+
+    def __matmul__(self, other: "Tensor") -> "Tensor":
+        # forward: self.data @ other.data
+        # backward: self.grad += out.grad @ other.data.T
+        #           other.grad += self.data.T @ out.grad
+        ...
+
+    def __add__(self, other: "Tensor") -> "Tensor":
+        # forward broadcasts; backward must _unbroadcast the grad to each
+        # operand's original shape (sum over broadcasted axes)
+        ...
+
+    def relu(self) -> "Tensor": ...
+    def tanh(self) -> "Tensor": ...
+    def sum(self) -> "Tensor": ...   # reduce to scalar so backward() can seed grad = 1
+    def backward(self) -> None: ...
+
+def _unbroadcast(grad: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Sum `grad` down to `shape`, reversing NumPy broadcasting."""
+    # TODO: sum over leading axes, then over axes where shape == 1
+    ...
+```
+
+And the tiny neural layer that proves the engine can actually learn:
+
+```python
+# src/microgradx/nn.py
+from .engine import Value
+
+class Module:
+    def parameters(self) -> list[Value]: ...
+    def zero_grad(self) -> None:
+        for p in self.parameters():
+            p.grad = 0.0
+
+class Neuron(Module):
+    def __init__(self, n_in: int, nonlin: bool = True): ...
+    def __call__(self, x: list[Value]) -> Value: ...   # w·x + b, then tanh/relu
+
+class Layer(Module):
+    def __init__(self, n_in: int, n_out: int, **kw): ...
+    def __call__(self, x): ...
+
+class MLP(Module):
+    def __init__(self, n_in: int, n_outs: list[int]): ...
+    def __call__(self, x): ...
+```
+
+## How to build it (milestones)
+
+Build in this order; each milestone is independently testable, so you never debug
+two unknowns at once.
+
+1. **Scalar `Value` with `+`, `*`, `**`.** Get `data`, `grad`, `_prev`,
+   `_backward` wired. Verify a two-node graph by hand: for `d = a * b`, after
+   `d.backward()` you should get `a.grad == b.data` and `b.grad == a.data`.
+2. **Topological `backward()`.** DFS from the output collecting a post-order list,
+   seed the output's grad to $1$, then iterate the list in reverse calling each
+   `_backward`. Test a diamond graph (a node reused in two paths) to confirm
+   gradients **accumulate** rather than overwrite.
+3. **Nonlinearities.** Add `tanh` and `relu`. Check `relu` at exactly $0$
+   (subgradient $0$ is the standard convention) and `tanh` saturation.
+4. **The gradient checker.** Implement central finite differences and wire up
+   `tests/test_gradcheck.py` (details below). This is the milestone that makes
+   everything before it trustworthy.
+5. **Tensor variant.** Port the idea to NumPy arrays; add `matmul`, broadcasting
+   `add`, and `_unbroadcast`. Re-run gradient checks on matrix graphs — the
+   transpose rules and broadcast-summing are what you're verifying here.
+6. **MLP + training demo.** Build `Neuron/Layer/MLP`, fit a toy dataset (a couple
+   of `make_moons`-style clusters or a tiny regression), and watch the loss fall.
+   A learning loss curve is the end-to-end proof the engine is correct.
+
+Suggested time split across the ~15–20 hour budget: milestones 1–3 (~5 h),
+milestone 4 (~3 h), milestone 5 (~5 h), milestone 6 (~3 h), polish/tests (~2 h).
+
+## Checkable artifact: the gradient check
+
+The deliverable that demonstrates the abstract's "Results" claim is a
+**finite-difference gradient check** that passes to a stated tolerance across a
+suite of hand-built graphs. This is the objective bar the week must clear.
+
+### Methodology
+
+For a scalar output $L(\theta)$ and each scalar parameter $\theta_i$, compare the
+analytic gradient your engine produces against a **central finite difference**:
+
+$$
+\frac{\partial L}{\partial \theta_i}
+\;\approx\;
+\frac{L(\theta_i + \varepsilon) - L(\theta_i - \varepsilon)}{2\varepsilon}.
+$$
+
+Central differences have error $O(\varepsilon^2)$, versus $O(\varepsilon)$ for the
+one-sided version — worth it for a tighter tolerance. A good default is
+$\varepsilon = 10^{-5}$ with `float64`.
+
+Score agreement with **relative error**, which is scale-invariant:
+
+$$
+\text{relerr} = \frac{\lvert g_\text{analytic} - g_\text{numeric}\rvert}
+{\max(\lvert g_\text{analytic}\rvert,\ \lvert g_\text{numeric}\rvert,\ \delta)},
+$$
+
+with a small $\delta$ (e.g. $10^{-8}$) guarding the divide-by-zero when both
+gradients are near $0$. Pass when $\text{relerr} < 10^{-6}$ per element.
+
+```python
+# tests/test_gradcheck.py  (methodology sketch, not the solution)
+import numpy as np
+
+def numeric_grad(f, x, eps=1e-5):
+    """Central finite-difference gradient of scalar f at array x."""
+    # TODO: perturb each entry +/- eps, evaluate f, form (f_plus - f_minus)/(2*eps)
+    ...
+
+def rel_error(a, b, delta=1e-8):
+    ...
+
+def test_matmul_graph_gradcheck():
+    # build a small random graph: L = sum(relu(X @ W + b)) or similar
+    # run engine backward -> analytic grads
+    # run numeric_grad on the same L -> numeric grads
+    # assert rel_error(analytic, numeric) < 1e-6 for every parameter
+    ...
+```
+
+Run the checker over a **suite** of graphs, not one: pure add/mul chains, a
+diamond (reuse) graph, a matmul + bias + nonlinearity stack, and a two-layer MLP
+forward pass. Coverage across graph shapes is what makes "the engine is correct" a
+defensible claim.
+
+### Expected shape of the result
+
+A table (printed or in the README of your build repo) with one row per test graph:
+
+| graph | params checked | max rel error | tolerance | pass |
+| --- | --- | --- | --- | --- |
+| add/mul chain | 3 | ~1e-11 | 1e-6 | ✅ |
+| diamond (reuse) | 2 | ~1e-10 | 1e-6 | ✅ |
+| matmul + bias + relu | ~20 | ~1e-8 | 1e-6 | ✅ |
+| 2-layer MLP forward | ~50 | ~1e-7 | 1e-6 | ✅ |
+
+Errors should sit comfortably *below* tolerance (often $10^{-9}$–$10^{-11}$ for
+smooth ops), with `relu`/`tanh` graphs a few orders of magnitude looser but still
+passing. Any row near or above tolerance points at a specific bug — a missing
+transpose, a `=` where you needed `+=`, or an unhandled broadcast axis.
+
+## How to run and test it
+
+```bash
+# from the build repo root
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"        # numpy + pytest
+
+pytest -q                      # runs gradcheck, per-op, and training tests
+python scripts/train_demo.py   # should print a loss that falls toward ~0
+```
+
+`test_train.py` should assert the **final loss is well below the initial loss**
+(e.g. final < 10% of initial) rather than a hard threshold, so it stays robust to
+random seeds. Seed NumPy/`random` at the top of each test for reproducibility.
+
+## Common failure modes (debug list)
+
+- **Overwriting instead of accumulating.** A reused node ends up with only its
+  last consumer's gradient. Symptom: diamond-graph gradcheck fails; chains pass.
+  Fix: `+=` in every `_backward`, and `grad = 0` only at the start of a step.
+- **Wrong matmul transpose.** Shapes look plausible but numbers are off. Re-derive
+  from indices; verify $\bar V B^\top$ has $A$'s shape.
+- **Forgotten broadcast reduction.** Bias grad has shape $(n, d)$ instead of
+  $(1, d)$. Fix: `_unbroadcast` sums over the broadcasted axes.
+- **Cycle / stack overflow in topo sort.** Your DFS revisits nodes; track a
+  `visited` set.
+- **`float32` gradcheck noise.** Relative errors stuck around $10^{-3}$ no matter
+  what. Use `float64` for the checker — `float32` can't resolve the tolerance.
+
+## Mental model to keep
+
+Once this works, `loss.backward()` in PyTorch is no longer opaque: it is exactly
+this topological reverse traversal, over a much larger op table, on tensors. Every
+later week — optimizers, attention, the SFT/RLHF/DPO pipeline — is *your* engine's
+idea scaled up. When a training run in Week 10 or Week 15 goes unstable, the
+instinct you build here (trace the graph, check the gradient) is the debugging
+move that actually resolves it.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The graphs are scalar or small-tensor by design; there
+  is nothing here a laptop can't run in milliseconds. No GPU, per the course's
+  Weeks 1–8 guidance.
+- **Cost:** \$0. No hosted LLM API, no cloud compute, no paid services.
+- **Subscriptions / tooling:** none required. Python + NumPy + pytest only. Docker
+  is optional (handy for a reproducible env) but unnecessary this week.
+- **Security:** minimal surface — no secrets, no network calls, no model output
+  executed. Keep any future API keys out of the repo via `.env.example` (never a
+  real `.env`) once later weeks introduce them; nothing to guard here yet.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Toy dataset generator, Graphviz DAG visualizer, and pytest finite-difference test runner.
+- **Inspect or write yourself:** Reverse topological sort + `+=` gradient accumulation in `Value.backward()`, matmul adjoints (`dA = dV @ B.T`, `dB = A.T @ dV`), and **un-broadcasting** summed axes in `Tensor`.
+- **Break on purpose:** Change `+=` to `=` in gradient accumulation on a diamond graph (`y = x * x + x`) and watch `gradcheck` fail immediately by missing half the gradient!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Andrej Karpathy, *The spelled-out intro to neural networks and backpropagation: building micrograd* (YouTube) — 2-hour masterclass; watch at 1.5×.
+- Chris Olah, [*Calculus on Computational Graphs: Backpropagation*](https://colah.github.io/posts/2015-08-Backprop/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Baydin et al. (2018), [*Automatic Differentiation in Machine Learning: a Survey*](https://arxiv.org/abs/1502.05767) — skim Table 1 & Section 3.1 (forward vs. reverse mode).

@@ -1,0 +1,259 @@
+---
+id: optional-electives-week-125
+title: MISC25. Multi-Agent Self-Play
+status: active
+source_path: optional_electives/week125.md
+---
+# MISC25. Multi-Agent Self-Play
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 4 — Beyond Standard Online RL
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Non-stationarity — when the "environment" includes another learning agent — is a
+qualitatively different problem from single-agent RL. This week you build a
+self-play setup for a simple two-player game (tic-tac-toe or a small custom game),
+training a policy against an *opponent pool* of its own past versions. You track
+win rate against that pool over the course of training. Non-stationarity emerges as
+a distinct RL challenge, seen directly in a setting small enough to fully
+instrument by hand.
+
+This is the last week of Arc 4 (Beyond Standard Online RL). The previous three
+weeks each broke one assumption of standard online single-agent RL — a known model,
+online data collection, a stationary environment. Self-play breaks the last one:
+the thing you are optimizing against is *itself* changing because it is you.
+
+## Prerequisites
+
+- **A single-agent policy-learning method, as a concept.** Reuse Week 7's REINFORCE
+  or Week 9's PPO as your base learner. You do not need to re-read that week's code —
+  you only need the interface in your head: a policy network maps a state to action
+  logits, you sample actions, collect returns, and take a gradient step that
+  increases the log-probability of good actions. Anything that can learn CartPole
+  can learn tic-tac-toe against a fixed opponent.
+- **Comfort with an episodic RL loop**: reset → step → collect `(state, action,
+  reward)` → update at episode end. Self-play only changes *who supplies the
+  opponent's moves*, not the shape of the loop.
+- **The idea of a stationary vs. non-stationary target.** In earlier weeks the
+  transition and reward functions were fixed. Here, the effective transition
+  dynamics from your agent's point of view depend on the opponent's policy — which
+  moves over time. Hold onto that framing; it is the whole point of the week.
+- **Basic tabular or small-MLP function approximation** for the policy. The game is
+  tiny; a two- or three-layer MLP (or even a table over canonical board states) is
+  plenty.
+
+## What you are building
+
+A minimal but complete self-play training system for a two-player, zero-sum,
+perfect-information game. Four pieces, deliberately decoupled so you can test each
+in isolation:
+
+1. **A game environment** with a clean two-player interface (tic-tac-toe is the
+   reference; a 3×3 or small connection game works too).
+2. **A learning agent** — a policy over legal moves, plus whatever update rule your
+   base learner uses.
+3. **An opponent pool** — a growing collection of *frozen snapshots* of the agent's
+   past policy versions, with a sampling strategy for picking who to play against.
+4. **A self-play training loop** that plays the current agent against pooled
+   opponents, updates the agent, and periodically snapshots it into the pool.
+
+### Suggested file structure
+
+```
+week14/
+├── README.md              # this guide
+├── game.py                # two-player env: reset, legal_moves, step, winner
+├── agent.py               # policy network + action sampling + update()
+├── opponent_pool.py       # snapshot storage + sampling strategy
+├── selfplay.py            # the training loop that ties it all together
+├── evaluate.py            # win-rate-vs-pool measurement (the artifact)
+└── tests/
+    ├── test_game.py       # rules: wins, draws, illegal-move rejection
+    └── test_pool.py       # snapshot immutability + sampling distribution
+```
+
+Keep `game.py` completely ignorant of RL, and keep `agent.py` completely ignorant
+of self-play. The pool is the only component that knows about "past versions."
+
+### Stub interfaces
+
+Sketch these signatures first, then fill them in. The stubs are the contract; the
+bodies are your job.
+
+```python
+# game.py
+class Game:
+    """Two-player, zero-sum, perfect-information game. Player ids: +1 and -1."""
+
+    def reset(self) -> "State":
+        ...
+
+    def legal_moves(self, state) -> list[int]:
+        ...
+
+    def step(self, state, move) -> tuple["State", float, bool]:
+        """Return (next_state, reward, done). Reward is from the perspective
+        of the player who JUST moved: +1 win, -1 loss, 0 otherwise/draw."""
+        ...
+
+    def current_player(self, state) -> int:
+        ...
+```
+
+```python
+# agent.py
+class Agent:
+    def act(self, state, legal_moves) -> int:
+        """Sample a legal move from the current policy."""
+        ...
+
+    def record(self, state, move, reward) -> None:
+        """Buffer a transition for the current game."""
+        ...
+
+    def update(self) -> dict:
+        """Apply the policy-gradient (or your chosen) update from buffered
+        games. Return a dict of metrics for logging."""
+        ...
+
+    def snapshot(self) -> "FrozenPolicy":
+        """Return an immutable, inference-only copy of the current policy."""
+        ...
+```
+
+```python
+# opponent_pool.py
+class OpponentPool:
+    def add(self, frozen_policy) -> None:
+        ...
+
+    def sample(self) -> "FrozenPolicy":
+        """Pick an opponent. Start uniform; consider recency- or
+        win-rate-weighted sampling as an extension."""
+        ...
+
+    def __len__(self) -> int:
+        ...
+```
+
+```python
+# selfplay.py
+def train(agent, pool, game, *, episodes, snapshot_every) -> None:
+    ...
+```
+
+## How to build it
+
+Work bottom-up so every layer is tested before the next depends on it.
+
+**1. Get the game exactly right first.** Bugs here masquerade as "the agent won't
+learn." Implement `legal_moves`, win/draw detection, and a strict rule that illegal
+moves are impossible to select (mask them at the policy level rather than penalizing
+them after the fact). Decide your reward convention once — reward from the
+perspective of the mover — and never deviate from it. Two-player reward sign errors
+are the single most common self-play bug: a win for me is a loss for you, and the
+buffered transitions for *each* player must be labeled accordingly.
+
+**2. Train against a fixed opponent before you train against yourself.** Wire your
+base learner to play against a trivial fixed opponent (uniform-random legal moves).
+Your agent should climb to a high win rate against random play quickly. If it does
+not beat a random opponent, self-play will not save you — fix the learner here,
+where the target is stationary and the failure is unambiguous.
+
+**3. Add the opponent pool.** Snapshot the agent into the pool at initialization,
+then every `snapshot_every` episodes. Snapshots must be *frozen*: no gradients, no
+shared parameters with the live agent — copy the weights out. A subtle bug is
+letting an opponent snapshot alias the live policy, so your "past self" silently
+keeps improving; your `test_pool.py` should assert that a snapshot's outputs do not
+change after the live agent updates.
+
+**4. Close the self-play loop.** Each episode: sample an opponent from the pool,
+assign the learning agent to one side (alternate or randomize which side it plays so
+it learns both first- and second-player positions), play a full game, record the
+learning agent's transitions with correctly-signed rewards, and update. The pooled
+opponent only supplies moves — it never learns.
+
+**5. Handle the two-sided credit assignment.** When you record transitions, only the
+*learning* agent's `(state, move, reward)` tuples go into its buffer. The terminal
+reward propagates back to every move the learner made in that game, with the correct
+sign for the side it played. Getting this exactly right is most of the week.
+
+**6. Sampling strategy for the pool.** Start with uniform sampling over all
+snapshots. This alone prevents the classic self-play failure where the agent only
+ever faces its *latest* self and the pair cycles (rock–paper–scissors style) without
+either genuinely improving. Playing a *distribution* of past selves is what keeps
+progress monotone-ish and measurable.
+
+## The checkable artifact
+
+**Win rate against the opponent pool, tracked over training.**
+
+This is the deliverable, and it is a *methodology*, not a single number.
+
+- **Metric.** At fixed intervals during training (say every N episodes), freeze the
+  current agent and play a fixed evaluation budget of games — e.g. 200 games — with
+  opponents drawn from the pool. Report the fraction that are wins, and separately
+  the fraction of draws and losses. Split first-player and second-player results,
+  because tic-tac-toe is not symmetric and a healthy agent should be strong on both
+  sides.
+- **Two reference baselines to bracket the result.**
+  - *Vs. a fixed random opponent*: win rate should rise quickly and stay high. This
+    confirms the learner works at all.
+  - *Vs. the pool itself*: this is the interesting curve.
+- **Expected result shape — and why it is the point.** Win rate against the pool
+  does **not** climb smoothly toward 1.0 the way a single-agent return curve does.
+  Because the pool *grows stronger as the agent contributes better snapshots*, the
+  agent is chasing a moving target. The characteristic shape is a curve that hovers
+  around a **plateau — often near 50% against a well-mixed pool of comparably-skilled
+  past selves** — with dips exactly when a strong new snapshot is added, followed by
+  recovery. That plateau is not failure; it is *what non-stationarity looks like on a
+  graph*. A curve that pins to 100% usually means your pool is stale (you stopped
+  snapshotting) or aliased (snapshots are secretly the live agent), not that you have
+  a superhuman agent.
+- **The sanity cross-check.** For tic-tac-toe specifically, a fully-trained agent
+  playing *itself* should converge toward the game-theoretic outcome: **near-100%
+  draws** under optimal or near-optimal play from both sides. Track the draw rate in
+  self-play games as a second signal — rising draws is direct evidence the policy is
+  approaching the optimal strategy, even while win-rate-vs-pool sits near 50%.
+- **A cheap ablation that earns its place.** Run training twice: once with a full
+  opponent pool, once with the opponent pinned to *only the latest snapshot*
+  ("mirror" self-play). Compare the win-rate-vs-a-held-out-fixed-strong-opponent (or
+  the draw rate in self-play) between the two runs. The pool version should be more
+  stable and reach stronger play; the latest-only version is more prone to cycling.
+  This is the direct, visible demonstration that the opponent pool — not self-play
+  alone — is what tames non-stationarity.
+
+Record the win/draw/loss curves (a CSV plus a plot is enough) as the artifact.
+
+## How to run and test it
+
+- **Unit tests first, and keep them.** `test_game.py` should cover: every winning
+  line is detected, a full board with no line is a draw, illegal moves are never
+  offered, and the reward sign matches the mover. `test_pool.py` should assert a
+  snapshot is immutable after subsequent agent updates and that `sample()` covers the
+  whole pool over many draws. These two files catch the two bugs that eat the most
+  time this week.
+- **Smoke run.** A short `selfplay.py` run (a few thousand episodes for tic-tac-toe)
+  should finish in minutes on CPU. Watch three logged numbers: win-rate-vs-random
+  (should be high), win-rate-vs-pool (should hover, not spike), and self-play draw
+  rate (should rise over time).
+- **Determinism knobs.** Seed the RNG for the policy, the pool sampler, and the game;
+  log the seed. Non-stationary curves are noisy, so average the evaluation over
+  multiple seeds before drawing conclusions.
+- **Reading the result.** You are done when: unit tests pass, the agent crushes a
+  random opponent, self-play draw rate approaches ~100% for tic-tac-toe, and your
+  win-rate-vs-pool curve shows the plateau-with-dips shape rather than a clean climb
+  to 1.0. Write one paragraph explaining *why* the pool curve plateaus — that
+  explanation is the real evidence you understood non-stationarity.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** CPU-only. Tic-tac-toe or a small custom game is tiny; the policy is a
+  small MLP or a table. A GPU buys you nothing here.
+- **Time budget:** ~15–20 hours, AI-assisted. Most of it goes into the two-sided
+  reward bookkeeping and the pool-immutability details, not into raw compute.
+- **Cost:** \$0. No hosted API calls, no cloud resources, no Docker required.
+- **Subscriptions:** none.

@@ -1,0 +1,99 @@
+---
+id: systems-security-week-16
+title: SS16. AI Economics, Unit Cost Modeling & Capacity Planning
+status: active
+source_path: systems-security/week16.md
+---
+# SS16. AI Economics, Unit Cost Modeling & Capacity Planning
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Technically impressive AI systems get killed every quarter because nobody did the 10-minute **unit-economics math** before shipping. Token prices look tiny per call ($0.003!), until an agent loop runs 12 turns, re-sends 25K context tokens per turn with a broken prompt cache, adds a reranker and LLM-as-judge, and burns $0.45 per user task against a $0.10 gross-margin budget. Conversely, teams rush to "self-host open models to save money" without realizing that **an idle 8×H100 node at 12% utilization costs 4× *more* per token than a frontier hosted API!** This week unifies your hardware Roofline knowledge ([Foundations Week 38](../foundations/week38.md)), serving goodput ([Week 4](week04.md)), caching ([Week 13](week13.md)), and enterprise chargeback ([Enterprise Week 7](../enterprise-ai/week07.md)) into a rigorous **AI Unit-Economics & Self-Host Break-Even Model** you can apply to any AI product in 15 minutes.
+
+## Prerequisites
+
+- [Foundations Week 38 (GPU Roofline)](../foundations/week38.md), [Week 4 (Production Inference Serving)](week04.md), and [Week 5 (Whole-Application Capacity)](week05.md) conceptually.
+
+## Concepts and theory
+
+### 1. Cost-Per-Task $\neq$ Cost-Per-Token (The Agent Multiplier)
+
+Never quote raw `$/1M tokens` to predict product cost. Always model **expected cost per completed business task**, including retries, multi-turn history growth, tool calls, and failure waste:
+
+$$
+C_{\text{task}} = \sum_{s=1}^{S_{\text{turns}}} \Big(N_{\text{in,uncached}}^{(s)} \cdot p_{\text{in}} + N_{\text{in,cached}}^{(s)} \cdot p_{\text{cache}} + N_{\text{out}}^{(s)} \cdot p_{\text{out}}\Big) \times (1 + r_{\text{retry}}) + C_{\text{non-LLM}},
+$$
+
+where $p_{\text{out}}$ is typically **$3\times\text{–}5\times$ higher than $p_{\text{in}}$** (because decode is memory-bandwidth-bound while prefill is compute-bound — directly from [Foundations Week 38](../foundations/week38.md)!) and $p_{\text{cache}}$ is typically **$0.1\times\text{–}0.25\times$ of $p_{\text{in}}$**.
+
+**The quadratic multi-turn trap:** In an uncached $S$-turn agent loop adding $\Delta$ tokens per turn on top of base context $B_0$, total billed input tokens grow quadratically:
+
+$$
+\sum_{s=0}^{S-1} (B_0 + s\,\Delta) = S\,B_0 + \frac{S(S-1)}{2}\,\Delta.
+$$
+
+With **90% KV prefix-cache hits** ([Foundations Week 41](../foundations/week41.md)), that bill drops by **~70–85%** overnight! Output tokens (including **hidden reasoning tokens** in reasoning models!) are never cached and often dominate total spend even when input is 10× longer.
+
+### 2. Self-Hosting vs. Hosted API Break-Even Math
+
+When does renting/buying GPUs beat paying a hosted API? Compute the **effective self-hosted cost per 1M output-equivalent tokens**:
+
+$$
+C_{\text{self-host / 1M tok}} = \frac{\text{GPU Cluster \$/hr} \times \text{Redundancy Factor}}{3{,}600 \times \text{Goodput}_{\text{tok/s}} \times U_{\text{avg}}} \times 10^6 + C_{\text{eng/ops amortized}}.
+$$
+
+Look closely at the denominator — three variables decide almost every real-world build-vs-buy debate:
+1. **$\text{Goodput}_{\text{tok/s}}$ under your actual SLO** (from [Week 4](week04.md)): *not* the marketing peak throughput at batch 256 with 4-second latency, but the sustainable tokens/sec while keeping TTFT and ITL inside your user SLO!
+2. **Average utilization $U_{\text{avg}}$ (the Peak-to-Average Ratio trap):** Enterprise SaaS traffic is notoriously spiky (business hours M–F, dead at 3 AM and weekends → average utilization often **15–25%** unless you autoscale aggressively or mix offline batch workloads onto the same GPUs!). At $U_{\text{avg}} = 0.20$, your effective token cost is **$5\times$ higher** than the 100%-utilization brochure number!
+3. **Redundancy factor ($1.5\times\text{–}2\times$):** Production HA requires at least 2 replicas/AZs so a single node failure or rolling deploy doesn't cause an outage — adding a steep **fixed floor** at low traffic.
+
+**Result:** Self-hosting almost always *loses* below a clear traffic volume (unless mandated by privacy/network isolation from [Enterprise Week 4](../enterprise-ai/week04.md)), and wins decisively once steady-state volume + batch-filling pushes utilization above the break-even curve.
+
+### 3. The Four Highest-Leverage Cost-Reduction Knobs (Ranked)
+
+Before rewriting kernels or switching clouds, check these four levers in order:
+1. **Prompt caching & prefix stability:** 3×–8× reduction on multi-turn/RAG workloads with zero quality loss.
+2. **Model routing / cascading ([AI Apps Week 8](../ai-apps/week08.md)):** Send 75–85% of easy traffic to a small/fast model (or classical ML tier from [Foundations Week 37](../foundations/week37.md)) and escalate only hard cases to the frontier model → 3×–5× cost drop at matched quality.
+3. **Output-token & reasoning-budget discipline:** Cap verbose boilerplate, use concise structured outputs, and set adaptive test-time compute budgets ([Foundations Week 29](../foundations/week29.md)) based on query difficulty.
+4. **Offline / Batch API discounts & quantization:** Shift non-interactive jobs (extraction, evals, summarization) to asynchronous batch queues (typically 50% cheaper on APIs, or near-100% utilization on self-hosted GPUs) and INT8/FP8/INT4 serving.
+
+## What you will build & measure
+
+A clean, tested Python **AI Unit-Economics & Capacity Modeling Engine** (`ai_econ_lab`) applied to a realistic SaaS scenario (e.g., an enterprise support & document assistant serving 5,000 → 500,000 monthly active tasks with realistic business-hour traffic curves):
+
+1. **Multi-Turn Cost Simulator:** Model a 10-turn RAG+tool agent comparing: (a) naive uncached frontier model, (b) prefix-cached frontier model (85% cache hit), (c) cascaded small→frontier router (80/20 split), and (d) hidden-reasoning-token impact. Emit exact `$ per task`, gross margin impact, and sensitivity tornado chart showing which parameter moves cost most.
+2. **Self-Host vs. API Break-Even Analyzer:** Sweep daily request volume from $10^3$ to $10^7$ tasks/day across three traffic profiles: (a) steady 24/7 batch ($U_{\text{avg}} = 0.85$), (b) spiky enterprise M–F 9–5 ($U_{\text{avg}} = 0.22$, peak-to-avg $4.5\times$), and (c) hybrid online + overnight batch backfill ($U_{\text{avg}} = 0.65$). Plot effective `$/1M tokens` and monthly bill for Hosted API vs. Provisioned Throughput vs. Self-Hosted GPU cluster (with HA redundancy + ops overhead) to locate the exact **crossover volume**.
+3. **Executive Capacity & COGS Memo:** Write a concise 1-page decision memo recommending an architecture at three growth stages (Launch: 10K tasks/mo, Growth: 500K tasks/mo, Scale: 10M tasks/mo) backed by your model's numbers and explicit assumptions.
+
+## Checkable artifacts
+
+- **Unit-cost sensitivity plot (`cost_per_task_levers.png`):** Waterfall showing `$ per task` dropping across prefix caching, model routing, and output-budget caps.
+- **Break-even curve (`self_host_breakeven.png` & `breakeven_table.csv`):** Monthly cost vs. daily volume for API vs. Self-Hosted across spiky vs. steady utilization profiles, clearly marking the crossover point.
+- **1-page COGS & capacity memo (`capacity_decision_memo.md`):** Defensible recommendation with explicit GPU counts, SLO assumptions, redundancy, and risk bounds.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Diurnal traffic-curve generator, scenario sweep runner, waterfall/break-even matplotlib charts, and CLI table output.
+- **Inspect or write yourself (~45 lines):** The core `task_cost()` formula (quadratic multi-turn input + cache discount + output multiplier + retries) and the `self_host_unit_cost()` formula (GPU $/hr, HA redundancy, goodput under SLO, utilization).
+- **Break on purpose:**
+  1. Change peak-to-average traffic ratio from `1.2×` (flat) to `5.0×` (spiky M–F SaaS) and watch the self-hosting break-even volume jump by ~4×!
+  2. Double average output tokens (e.g. turning on unconstrained chain-of-thought) while holding input constant and watch cost-per-task spike far faster than expected.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- SemiAnalysis / Artificial Analysis, [*LLM Inference Pricing & Throughput Benchmarks*](https://artificialanalysis.ai/) — live grounding on real API $/1M token pricing, output/input ratios, and tok/s across models.
+- Anyscale / vLLM Engineering Blogs, [*LLM Serving Economics & Goodput*](https://www.anyscale.com/blog) — clear breakdowns of why utilization, batching, and SLO goodput govern self-hosting cost.
+- Martin Casado / a16z & Chip Huyen, *AI Engineering* (Chapter on Inference Optimization & Cost) — practical framing of AI COGS and gross-margin modeling.
+
+**Canonical paper (optional 10-min check):**
+- Zhong et al. (2024), [*DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving*](https://arxiv.org/abs/2401.09670) — skim Section 2 & Figure 1 (why goodput under TTFT/ITL SLOs — not raw throughput — determines real serving capacity and GPU count).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only (pure analytical modeling + simulation).
+- **Cost:** $0.

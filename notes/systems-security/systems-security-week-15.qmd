@@ -1,0 +1,215 @@
+---
+id: systems-security-week-15
+title: SS15. Operating a Complete Service
+status: active
+source_path: systems-security/week15.md
+---
+# SS15. Operating a Complete Service
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will do
+
+Run a disposable document service, identify one capacity bottleneck, and practise recovery
+from one failure. Make at most two targeted repairs and compare their effects under the
+same workload. Your final artifact explains what improved, what data survived, and which
+claims the experiment does not support.
+
+This is a bounded course capstone. It is independent of every portfolio project and
+does not require collecting earlier lessons' source code. The service below is a small
+lab fixture, not a new product to build and polish.
+
+## Prerequisites and fixture setup
+
+You understand release/recovery work from Guides [1](week01.md) and
+[9](week09.md), durable jobs from [2](week02.md), capacity from
+[5](week05.md), and data recovery, caching, and debugging from
+[12](week12.md), [13](week13.md), and [14](week14.md).
+Permissions come from [Foundations 35](../foundations/week35.md) and
+[Enterprise 3](../enterprise-ai/week03.md). No training or RL implementation
+is a code dependency.
+
+Use Python 3.13, FastAPI, PostgreSQL, Redis, HTTPX, and pytest with locked versions and
+recorded container digests. The fixture contract below replaces a dependency on an
+existing application. Assemble its routine scaffolding in the first three hours, with
+an AI coding assistant if useful, and inspect it before testing. The CLI and interfaces
+are implementation targets, not preinstalled tools. A command-line client is enough.
+
+If setup consumes the allocation, reduce fixture size or report partial progress instead
+of adding a frontend or rebuilding all prior mechanisms. Advanced policy and scheduling
+variants are outside the capstone's scope.
+
+## Deep Mental Models & First Principles
+
+- **Systems Thinking Across Boundaries:** Real production incidents rarely respect tidy module boundaries. A slow retrieval query extends transaction hold time, which exhausts the Postgres connection pool, which causes HTTP timeouts, which triggers client retries, which doubles traffic and saturates model serving! Operating a complete service means tracing **feedback loops** across API, database, cache, worker, and model layers simultaneously.
+- **Error Budgets & Evidence-Backed Tradeoffs:** Every operational repair has a tradeoff (tighter cache TTL raises cost; stricter timeouts raise fast failures; higher concurrency raises tail latency). Senior operators quantify *both* what improved and what got worse — and explicitly state what their test workload did *not* prove.
+- **Security invariants hold during incidents too:** Under degraded operation, failover, or recovery, authorization checks and tenant boundaries must never weaken.
+
+## Minimal service contract
+
+```text
+test client -> API -> PostgreSQL (documents, memberships, jobs)
+                |       ^
+                |       |
+                |     worker -> deterministic fake model
+                |
+                +-> Redis (disposable document-response cache)
+```
+
+| Component | Small required behavior |
+|---|---|
+| Identity | Two organizations with employee and HR users; random per-user test tokens mapped in trusted server configuration |
+| Documents | 40 short synthetic documents with organization, minimum role, and revision; exact keyword retrieval only |
+| API | Submit document ingestion, inspect job state, search/read visible documents, and report readiness |
+| Jobs | PostgreSQL queue; one worker; expiring ownership; unique result per job; at most three attempts |
+| Fake model | Deterministic response using supplied document IDs/text; configurable 50–500 ms delay and temporary failures |
+| Cache | Exact request/revision keys and current authorization checks; bounded direct fallback when Redis is unavailable |
+| Observation | Request/job IDs, outcomes, queue age, dependency wait times, and counters |
+
+The test-token identity shortcut is restricted to this local lab. It is not a deployed
+login implementation. The fake model records its context so tests can inspect forbidden
+documents before generation. It does not send content to a provider.
+
+Keep two selectable baseline problems: a database pool restricted to one connection and
+a worker that may crash after computing a result but before committing it. The fixture
+still needs clear authorization and data constraints before performance comparisons.
+An unsafe access rule is a finding to record, not a performance tradeoff to accept.
+
+## Questions to answer before changing code
+
+Write a one-page experiment note with:
+
+- **Workload:** 80% searches, 20% job submissions, fixed document sizes, and a fixed
+  fake-model delay. Use synthetic identities with a documented distribution.
+- **Response goal:** for example, successful searches within 500 ms and accepted jobs
+  completed within five seconds during a short run. These are lab goals, not promises
+  to customers.
+- **Data rules:** no result from another organization or forbidden role enters model
+  context; accepted jobs remain accounted for; each completed job has at most one
+  published result.
+- **Recovery question:** which jobs finish after worker restart, or which records return
+  after restoring a named backup? Choose one, not both.
+
+A **bottleneck** is the resource currently limiting useful completed work. More API
+processes will not necessarily help if each waits for the same constrained database.
+Use evidence to choose a change rather than assuming that adding replicas is the repair.
+
+## Project shape and interfaces
+
+```text
+week15/
+├── pyproject.toml
+├── compose.yaml
+├── schema.sql
+├── operations_lab/
+│   ├── __init__.py
+│   ├── fixture.py
+│   ├── api.py
+│   ├── worker.py
+│   ├── fake_model.py
+│   ├── load.py
+│   ├── checks.py
+│   └── cli.py
+├── configs/
+│   └── workload.toml
+├── tests/
+└── artifacts/
+```
+
+```python
+def check_data_rules(database_url: str, captured_contexts: list[dict]) -> dict: ...
+async def run_workload(config_path: str, output_path: str) -> dict: ...
+def activate_failure(name: str, target_marker: str) -> None: ...
+def restore_normal_operation(name: str) -> None: ...
+def compare_evidence(baseline_path: str, changed_path: str) -> dict: ...
+```
+
+## Build and investigation sequence — 19 hours
+
+1. **Fixture and access checks, 3 hours.** Assemble the minimal components, seed data,
+   and perform one search/job as each identity. Test restricted direct reads and model
+   context before the load experiment.
+2. **Baseline workload, 3 hours.** Schedule requests at 1, 2, and 4 per second for
+   60 seconds each, independently of response speed. Repeat with the same fixture,
+   timing seed, and fake-model configuration. Drain accepted jobs for a bounded period.
+3. **Diagnosis, 3 hours.** Inspect waits and resource counts. Form a hypothesis, then
+   compare the constrained pool with one chosen larger size. If the original hypothesis
+   is wrong, report why; do not keep changing knobs until a graph improves.
+4. **One recovery experiment, 3 hours.** Use explicit fault timing: by default kill the
+   worker after computation/before commit, restart it, and account for jobs. Alternatively,
+   restore one backup and account for writes after its snapshot. Record the boundary.
+5. **At most two repairs, 4 hours.** Keep the performance change and, if needed, one
+   recovery repair. Repeat identical workload/failure conditions and rerun access checks.
+6. **Explanation and cleanup, 3 hours.** Save the reproducible evidence, describe one
+   alternative considered, record limits, and stop the disposable stack.
+
+Schedule requests independently of responses so a slow service cannot quietly reduce
+the offered load. If the load generator itself falls behind, record scheduling lag;
+that run does not establish the service's capacity. Report unfinished jobs after the
+drain window as unfinished, not successful or silently lost.
+
+## Commands and meaningful checks
+
+From this lesson directory after implementing the CLI:
+
+```bash
+uv sync
+docker compose up -d --wait
+uv run python -m operations_lab.cli seed --fixture two-orgs --documents 40
+uv run pytest tests -q
+uv run python -m operations_lab.cli baseline --config configs/workload.toml --out artifacts/baseline
+uv run python -m operations_lab.cli failure --name worker-before-commit --target local-week15
+uv run python -m operations_lab.cli recover --name worker-before-commit --target local-week15
+uv run python -m operations_lab.cli check-data --out artifacts/recovery.json
+uv run python -m operations_lab.cli compare --baseline artifacts/baseline --changed artifacts/changed
+docker compose down
+```
+
+The `baseline` command also supports `--out artifacts/changed` for the post-repair run;
+it uses the same workload configuration. Failure commands must check a local fixture
+marker and exact container/process identity, and offer a matching undo/recovery command.
+They never target a portfolio deployment or another running project.
+
+Tests cover allowed and denied contexts, guessed resource IDs, duplicate job submission,
+stale worker ownership, revision-aware cache reads, and cleanup. Use a deterministic
+barrier for the worker crash so the same boundary can be tested after a repair. Keep
+the access and data checks the same across performance variants.
+
+## Final evidence
+
+Create `artifacts/report.md` with a small architecture diagram, the frozen workload,
+baseline and changed results, recovery timeline, and limitations. Include offered,
+accepted, rejected, failed, completed, cancelled, and unfinished requests/jobs; record
+latency percentiles and sample counts. Distinguish request outcomes from job outcomes.
+
+Report whether each data rule held and link the test or trace that supports it. A negative
+or inconclusive performance result is valid. A rule violation means the protection needs
+more work; documenting it is more useful than claiming success from a happy-path demo.
+
+The fake model establishes neither real-provider capacity nor model quality or pricing.
+Forty documents and synthetic traffic do not prove capacity for an unspecified number
+of real users. Explain the supported workload instead.
+
+## Hardware, cost, and optional depth
+
+Laptop, CPU, Docker, and about 4 GB of available memory; core target cost $0. Stop all
+lab processes and export evidence before removing volumes. A short hosted run with an
+explicit spending cap, a real-provider comparison, or a second worker is optional.
+There is no required portfolio polish, presentation, external review, or ongoing product
+maintenance attached to this capstone.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Disposable document service stack, load + failure injection scripts, and final evidence report.
+- **Inspect or write yourself:** End-to-end bottleneck identification + failure recovery + **at most two targeted repairs**, verifying *both* capacity/recovery gains and preserved access-control invariants under stress.
+- **Break on purpose:** Re-run access-control checks *during* overload/failover to verify degraded mode never accidentally bypasses authorization or leaks cross-tenant state.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Google SRE Workbook, [*Implementing SLOs & Error Budgets*](https://sre.google/workbook/implementing-slos/).
+- Chip Huyen, *AI Engineering* (Production Operations & Feedback Loops).
+
+**Canonical paper / spec (optional 10-min check):**
+- AWS Well-Architected Framework (*Reliability & Operational Excellence Pillars*) — concise operational readiness checklist.

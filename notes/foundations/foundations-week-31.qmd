@@ -1,0 +1,296 @@
+---
+id: foundations-week-31
+title: 'F31. Capstone: Improve and Evaluate a Small LLM Service'
+status: active
+source_path: foundations/week31.md
+---
+# F31. Capstone: Improve and Evaluate a Small LLM Service
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** I — Capstone
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Complete a small document-question service with an intentionally weak baseline. The fixture
+already defines its API, synthetic documents, deterministic retriever, recorded model
+responses, and 30 evaluation cases. You will implement one evidence-selection and answer
+policy, then compare it with the baseline on answer correctness, supported citations,
+appropriate abstention, latency, and context size.
+
+This capstone does not require code from another week or a portfolio project. Its purpose is
+to practise reading an unfamiliar but bounded application, changing one behavior across
+component boundaries, and making a measured claim about the result. A candidate that
+trades fewer unsupported answers for more abstentions is a valid outcome when the report
+shows both effects.
+
+## Prerequisites and scope
+
+- Comfortable reading a small typed Python application and running tests.
+- Familiarity with retrieval-augmented generation and evaluation is helpful. The fixture
+  defines the terms and data shapes needed for the exercise.
+- Familiarity with traces is helpful. The fixture exposes simple stage timings without
+  requiring an observability service.
+
+No previous lesson repository, hosted model, graphical interface, Docker setup, database,
+or cloud account is required. The core work fits in 18 hours because you improve one
+behavior in a fixed service rather than assembling the whole course again.
+
+## Run the baseline before editing it
+
+The service answers questions over 20 synthetic project notes. `POST /answer` accepts a
+question and returns an answer, selected citations, an abstention flag, a request ID, and
+stage timings. A deterministic keyword retriever and recorded response adapter keep every
+run reproducible.
+
+The baseline takes the first three ranked chunks, sends all three to the response adapter,
+and returns its answer even when none supports the question. Run the supplied cases and
+inspect these three examples:
+
+- a clean lookup whose answer and citation are correct;
+- an answerable question where the relevant chunk ranks fourth;
+- an unanswerable question for which the baseline invents a plausible response.
+
+Record the baseline report and fixture hash before changing code. The baseline is a
+comparison point, not a target you must beat on every measure.
+
+## Improve one behavior
+
+Implement a candidate policy that decides which evidence reaches the response adapter and
+when the service should abstain. The default approach has three parts:
+
+1. take up to eight ranked candidates and pack complete chunks under a fixed context-token
+   budget;
+2. require at least one selected chunk to pass a supplied lexical support threshold;
+3. return an abstention when no chunk passes, and reject citations that do not refer to a
+   selected chunk.
+
+The supplied score is only a feature, not a fact. A threshold that prevents unsupported
+answers may also reject answerable cases. Choose the threshold on a 10-case development
+split, freeze it, then evaluate once on the separate 30-case test set.
+
+Keep the change within the policy and adapter boundaries. Replacing the API framework,
+retriever, response fixture, and report generator would make it impossible to attribute
+the observed difference to the behavior you intended to study.
+
+## Understand the request path
+
+```text
+HTTP request
+    -> validate question
+    -> retrieve ranked candidates
+    -> select evidence under budget       # incomplete
+    -> obtain recorded response
+    -> validate answer and citations       # incomplete
+    -> return response and stage timings
+```
+
+The **selection policy** receives ranked candidates and a token budget. The **answer policy**
+uses only selected evidence and the response adapter's structured output. The API layer
+validates inputs and maps domain errors to HTTP responses; it does not contain retrieval or
+scoring rules.
+
+Read the fixture as someone else's code. Before implementing anything, write a one-page
+map of the request path, the two incomplete interfaces, the data written to the report, and
+one assumption you need to verify with a test.
+
+## Project shape and incomplete interfaces
+
+```text
+week31/
+├── pyproject.toml
+├── capstone_service/
+│   ├── api.py
+│   ├── schema.py
+│   ├── fixtures.py
+│   ├── retrieve.py
+│   ├── responses.py
+│   ├── policy.py
+│   ├── service.py
+│   ├── evaluate.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   ├── documents.jsonl
+│   ├── development_cases.jsonl
+│   ├── test_cases.jsonl
+│   └── recorded_responses.jsonl
+├── tests/
+└── artifacts/
+```
+
+The lesson fixture supplies all modules except the marked bodies in `policy.py`. If you are
+constructing the exercise from this guide alone, implement the other modules as the smallest
+deterministic adapters that satisfy these contracts; do not add product features.
+
+```python
+from dataclasses import dataclass
+from typing import Literal
+
+@dataclass(frozen=True)
+class Candidate:
+    chunk_id: str
+    document_id: str
+    text: str
+    score: float
+    token_count: int
+
+@dataclass(frozen=True)
+class ModelResponse:
+    answer: str
+    cited_chunk_ids: tuple[str, ...]
+
+@dataclass(frozen=True)
+class PolicyResult:
+    answer: str
+    cited_chunk_ids: tuple[str, ...]
+    abstained: bool
+    reason: Literal["answered", "insufficient_evidence", "invalid_citation"]
+
+def select_evidence(
+    candidates: list[Candidate],
+    *,
+    context_budget: int,
+    support_threshold: float,
+) -> list[Candidate]: ...
+
+def decide_answer(
+    selected: list[Candidate],
+    model_response: ModelResponse,
+) -> PolicyResult: ...
+```
+
+Keep chunks whole. Count the exact rendered context, including citation headers and
+separators, before calling the response adapter. An unknown citation fails closed as
+`invalid_citation`; never silently remove it and present the remaining answer as valid.
+
+## Use independent development and test cases
+
+The 10 development cases exist for selecting the support threshold and inspecting the
+interfaces. The 30 test cases remain untouched until the policy and threshold are frozen:
+
+| Test family | Cases | Expected behavior |
+|---|---:|---|
+| Direct answer | 8 | answer with a supporting citation |
+| Relevant chunk below rank three | 6 | use the wider candidate set when it fits |
+| Several supporting chunks | 4 | keep required evidence within the budget |
+| Unanswerable | 6 | abstain without citations |
+| Distracting high-score chunk | 3 | avoid unsupported answers |
+| Invalid recorded citation | 3 | fail closed with an explicit reason |
+
+Gold labels contain answer facts, supporting chunk IDs, and whether abstention is expected.
+They are loaded only by the evaluator. The selection and answer policies must not receive
+gold fields.
+
+The recorded responses include both correct and flawed outputs. They test the service's
+handling of an imperfect model boundary; they are not current measurements of a provider
+model.
+
+## Measure the change without hiding tradeoffs
+
+Report these counts and rates for the baseline and candidate:
+
+- correct answered cases;
+- answers whose every citation belongs to the selected evidence and gold support set;
+- correct abstentions on unanswerable cases;
+- incorrect abstentions on answerable cases;
+- unsupported answers and invalid citations;
+- median and 95th-percentile stage latency from the deterministic delay fixture;
+- median selected context tokens.
+
+Define answer coverage as the fraction of all cases receiving a non-abstaining answer, and
+conditional answer accuracy as
+
+$$
+\operatorname{conditional\ accuracy}=
+\frac{\text{correct non-abstaining answers}}
+{\text{all non-abstaining answers}}.
+$$
+
+When the denominator is zero, report the value as undefined. Show coverage beside
+conditional accuracy because a policy can appear perfectly accurate by refusing every
+question.
+
+Create a paired case table with both policies' outcomes. Count candidate wins, baseline
+wins, and tradeoffs rather than reducing the evaluation to a single pass/fail flag. Inspect
+every changed outcome and connect it to the selected evidence and policy reason.
+
+## Test component boundaries and the whole path
+
+Unit tests cover exact-budget packing, a chunk one token too large, stable ranking ties,
+threshold equality, no supporting candidates, empty responses, citations outside selected
+evidence, duplicate citations, and an answer that abstains while still citing a chunk.
+
+Integration tests use the local API test client and verify:
+
+- one valid request crosses retrieval, selection, response, and validation;
+- an oversized question is rejected before retrieval;
+- an unanswerable case returns the documented abstention shape;
+- an invalid citation cannot reach the successful response shape;
+- request IDs and stage timings appear without raw prompt or document text;
+- baseline and candidate use the same fixture, response rows, and evaluator.
+
+Inject one controlled regression after the candidate report, such as bypassing citation
+validation. Confirm that the invalid-citation metric changes on the expected cases, then
+restore the implementation. This checks that the evaluation can notice the behavior it
+claims to measure.
+
+## Build sequence — 18 hours
+
+1. **Map and run the fixture, 3 hours.** Trace one request, run the baseline, record hashes,
+   and write the one-page code map.
+2. **Evidence selection, 4 hours.** Implement whole-chunk packing and support filtering,
+   then add boundary-focused unit tests.
+3. **Answer policy, 3 hours.** Enforce abstention and citation membership without changing
+   the response adapter.
+4. **Development split, 2 hours.** Compare a small threshold grid on the 10 visible cases,
+   choose one threshold, and freeze the configuration.
+5. **Test evaluation, 3 hours.** Run baseline and candidate once on the 30 held-out cases
+   and inspect every changed result.
+6. **Regression and design note, 3 hours.** Confirm one controlled regression is detected
+   and explain the change, evidence, tradeoffs, and limitations.
+
+## Commands and artifacts
+
+Run the capstone locally:
+
+```bash
+uv sync
+uv run pytest tests -q
+uv run python -m capstone_service.cli baseline --cases data/test_cases.jsonl --out artifacts/baseline.jsonl
+uv run python -m capstone_service.cli tune --cases data/development_cases.jsonl --out artifacts/thresholds.md
+uv run python -m capstone_service.cli evaluate --cases data/test_cases.jsonl --config artifacts/frozen-config.json --out artifacts/candidate.jsonl
+uv run python -m capstone_service.cli compare --baseline artifacts/baseline.jsonl --candidate artifacts/candidate.jsonl --out artifacts/report.md
+```
+
+The deliverables are the one-page code map, frozen candidate configuration, baseline and
+candidate rows, comparison report, regression check, and a design note. The design note
+explains the changed behavior, the interfaces it crossed, one rejected alternative, the
+observed tradeoffs, and one limitation. A result that does not improve the primary measure
+still completes the capstone when the implementation is correct and the report explains
+what happened.
+
+## Hardware, cost, and optional depth
+
+The core capstone runs on a CPU, makes no network calls, needs no Docker, and costs $0. An
+optional extension may replace recorded responses with one hosted model under a $5 cap.
+Keep the test cases, frozen policy, and evaluator unchanged, and record the model version,
+parameters, failures, tokens, latency, and actual cost.
+
+A graphical interface, persistent database, deployed service, alternate retriever, or
+portfolio adaptation may be useful follow-on work. None is required for completing this
+course capstone, and adding one does not replace the measured baseline/candidate comparison.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Fixture runner, 30-case eval harness, and baseline-vs-candidate diff reporter.
+- **Inspect or write yourself:** The single targeted evidence-selection & abstention policy change across component boundaries, plus honest multi-metric interpretation (correctness, citation support, abstention rate, latency).
+- **Break on purpose:** Push abstention threshold too high (watch unsupported answers hit 0% while useful answer rate craters) — proving why every policy change is a multi-metric tradeoff, never a single number.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Eugene Yan, [*Applied LLMs: What We've Learned From a Year of Building With LLMs*](https://applied-llms.org/) — practical distillation of tactical/operational/strategic lessons across a whole LLM service.
+
+**Canonical paper / spec (optional 10-min check):**
+- Sculley et al. (2015), [*Hidden Technical Debt in Machine Learning Systems*](https://proceedings.neurips.cc/paper/2015/hash/86df7dcfd896fcaf2674f757a2463eba-Abstract.html) — skim Figure 1.

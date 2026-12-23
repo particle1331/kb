@@ -1,0 +1,231 @@
+---
+id: reinforcement-learning-overview
+title: Reinforcement Learning — 5 Core Builds (LLM Post-Training Essentials)
+status: active
+source_path: reinforcement-learning/README.md
+---
+# Reinforcement Learning — 5 Core Builds (LLM Post-Training Essentials)
+
+**Course 5 of the [AI Engineering in 100 Weeks](../README.md) series.**
+**Background: Python, probability, and basic model training; individual guides give exact prerequisites.**
+
+## Overview
+
+[Language Models: From Scratch to Post-Training](../deep-learning/README.md) Weeks
+14–16 had you build reward modeling, PPO, and DPO for LLM alignment. This course
+builds the RL foundations *underneath* that, using classic control and game
+environments where the dynamics are simple enough to see exactly what's happening —
+no LLM in the loop to obscure whether an algorithm bug or a modeling bug caused a
+failure. The core stops after the durable algorithm families and reward-hacking
+bridge; specialized improvements, self-play, and a duplicate GRPO implementation
+remain available in [optional_electives](../optional_electives/README.md).
+
+## Prerequisites
+
+- **Programming:** comfort writing tested Python and plotting experimental results.
+  PyTorch is first needed for the neural-network guides, which state that requirement
+  directly.
+- **Math**: expectations and variance, Markov chains at an intuitive level (formal
+  MDP definitions are built in Week 2), basic calculus for policy-gradient derivations.
+- Having completed [Language Models: From Scratch to Post-Training](../deep-learning/README.md)
+  Weeks 14–16 first is *not* required, but makes Weeks 9 and 15 land harder — you'll
+  recognize the exact same KL-penalty failure mode from a much smaller, fully
+  observable environment.
+
+## Hardware requirements
+
+- Guides 1–8 (bandits through actor-critic) run entirely on CPU — these are tabular
+  or small-network problems (CartPole-scale).
+- Guides 9–13 (PPO/GAE, SAC, model-based, and offline RL) benefit from a GPU
+  for faster wall-clock iteration but do not require one; a free Colab T4 is enough
+  if you want one.
+- Guide 15 runs on CPU.
+
+## Cost & subscriptions
+
+- **Target total cost: \$0–\$10** for the whole course. Every environment is a
+  standard open-source RL environment (Gymnasium or equivalent) run locally; no
+  hosted API calls are needed anywhere in this course.
+- No Docker or cloud account required unless you choose to rent a GPU for faster
+  iteration on Guides 9–13.
+
+## Active core guides
+
+Specialized extensions and duplicate treatments remain available through the
+[elective index](../optional_electives/README.md); the table below is the active core.
+
+| Week | Topic | Prerequisites |
+|------|-------|---------------|
+| 1 | [Multi-Armed Bandits](week01.md) | — |
+| 2 | [MDPs and Dynamic Programming](week02.md) | 1 |
+| 7 | [REINFORCE (Policy Gradient) From Scratch](week07.md) | (1), 2 |
+| 9 | [PPO With Generalized Advantage Estimation](week09.md) | (1–2), 7 |
+| 15 | [Reward Hacking, Made Visible](week15.md) | (1–2), 7, 9 |
+
+### Electives (Classic Control & RL Specializations)
+
+- [Guide 3 — Monte Carlo vs. Temporal Difference](../optional_electives/week116.md)
+- [Guide 4 — Tabular Q-Learning and SARSA](../optional_electives/week117.md)
+- [Guide 5 — DQN From Scratch](../optional_electives/week118.md)
+- [Guide 8 — Actor-Critic (A2C)](../optional_electives/week120.md)
+- [Guide 11 — Continuous Control With SAC](../optional_electives/week122.md)
+- [Guide 12 — Model-Based RL](../optional_electives/week123.md)
+- [Guide 13 — Offline RL](../optional_electives/week124.md)
+
+---
+
+### Arc 1 — Foundations (Weeks 1–4)
+
+#### Week 1. Multi-Armed Bandits
+The exploration–exploitation tradeoff appears here in its purest form, with no
+state transitions to obscure it. This week implements epsilon-greedy, Upper
+Confidence Bound, and Thompson Sampling on a stationary multi-armed bandit
+problem. Regret curves for each algorithm, averaged over many random seeds,
+show their distinct exploration strategies converging at different rates. The
+result isolates the exploration–exploitation tradeoff completely from
+everything an MDP would add on top of it.
+
+#### Week 2. MDPs and Dynamic Programming
+The Bellman equation as a fixed-point problem is the object every RL algorithm
+that follows is approximating in some form. This week builds a small
+gridworld MDP with known transition and reward functions and implements value
+iteration and policy iteration by hand. Both algorithms are shown converging
+to the identical optimal policy and value function, with their iteration
+counts to convergence compared directly. The Bellman equation stops being a
+symbol in a textbook and becomes a concrete, iterative fixed-point
+computation.
+
+#### Week 3. Monte Carlo vs. Temporal Difference
+The bias–variance tradeoff between full-episode returns and bootstrapped
+estimates is the design axis every value-based method that follows sits on.
+This week implements Monte Carlo policy evaluation and TD(0) on the same
+gridworld from Week 2, now treating transitions as unknown. Variance and
+convergence-speed are compared directly between the two estimators on
+identical episodes. The bias–variance tradeoff is visible directly in the
+resulting variance numbers, not just asserted.
+
+#### Week 4. Tabular Q-Learning and SARSA
+On-policy versus off-policy control stops being an abstract distinction once
+the two algorithms learn visibly different routes through the same hazard.
+This week implements Q-learning and SARSA on a gridworld with a cliff (Cliff
+Walking or similar). The classic divergence emerges directly: SARSA learns a
+safer route while Q-learning learns the optimal but riskier one, visualized on
+the identical gridworld. On-policy versus off-policy control becomes a
+literally different learned route rather than a definitional distinction.
+
+---
+
+### Arc 2 — Deep RL (Weeks 5–8)
+
+#### Week 5. DQN From Scratch
+Naive Q-learning combined with neural networks diverges without specific
+stabilizers, and this week shows exactly why by removing them one at a time.
+A Deep Q-Network with experience replay and a target network is implemented
+on CartPole (or similar), then ablated by removing the target network and
+separately removing replay. A training-stability comparison across the full
+agent, the no-target-network variant, and the no-replay variant, at identical
+hyperparameters otherwise, isolates each stabilizer's contribution. The result
+pins down precisely which stabilizer fixes which failure mode.
+
+#### Week 7. REINFORCE (Policy Gradient) From Scratch
+Policy gradients optimize expected return directly with no value function
+required, but the variance cost of that is severe without a baseline. This
+week implements vanilla policy gradient (REINFORCE) on a simple control task,
+then adds a value-function baseline and measures the resulting variance drop.
+Gradient variance and learning curves are compared directly with and without
+the baseline. The result is direct evidence for why almost no practical
+policy-gradient method skips a baseline.
+
+#### Week 8. Actor-Critic (A2C)
+Bootstrapping trades some bias for a large variance reduction, a pattern that
+recurs through the rest of the course. This week combines a learned value
+function with policy gradients using bootstrapped n-step or 1-step TD
+advantage estimates. A learning-curve comparison against Week 7's
+REINFORCE-with-baseline on the identical task shows the effect directly.
+Bootstrapping emerges as a tunable bias/variance tradeoff rather than a
+strictly better or worse choice than Monte Carlo returns.
+
+---
+
+### Arc 3 — Modern Policy Optimization (Core Guides 9 and 11)
+
+#### Week 9. PPO With Generalized Advantage Estimation
+Unconstrained policy-gradient steps are unstable, and clipping approximates a
+trust region cheaply — a fact this week makes visible on demand by removing
+the clip. PPO's clipped surrogate objective and Generalized Advantage Estimation
+are implemented together on a continuous-control task. Removing clipping exposes
+policy instability; sweeping $\lambda$ exposes GAE's bias–variance dial between
+TD-style and Monte Carlo advantages. The artifact reports both ablations across
+multiple seeds, connecting stable policy updates to the estimator that supplies
+their advantages.
+
+#### Week 11. Continuous Control With SAC
+Entropy regularization for exploration and off-policy sample efficiency are
+both best understood by direct comparison to an on-policy baseline already
+built. This week implements Soft Actor-Critic on a continuous control task and
+compares its sample efficiency to the Week 9 PPO agent on the identical
+environment. Environment steps needed to reach a fixed performance threshold
+are compared directly between SAC and PPO. The result quantifies both
+entropy-driven exploration and the on-policy/off-policy sample-efficiency gap
+from first-hand numbers.
+
+---
+
+### Arc 4 — Beyond Standard Online RL (Core Guides 12–13)
+
+#### Week 12. Model-Based RL
+Planning with a learned world model is a fundamentally different strategy
+from model-free trial and error, and it's worth experiencing directly rather
+than taking on faith. This week learns a dynamics model from environment
+interaction and plans with it, using random shooting or MPC, instead of
+learning a value function or policy directly. Sample efficiency, measured in
+environment interactions needed, is compared against a model-free baseline
+from an earlier week on the same or a similar task. Planning with a learned
+world model emerges as a distinct strategy with its own sample-efficiency
+profile.
+
+#### Week 13. Offline RL
+Distributional shift between the data-collecting policy and the learned
+policy is the central offline RL problem, and it fails silently without an
+explicit guard against it. This week trains an agent purely from a fixed,
+pre-collected dataset with no environment interaction, implementing a basic
+conservative correction (CQL-style penalty) and comparing it against naive
+off-policy Q-learning on the identical offline data. Performance is compared
+directly between the naive and conservatively-corrected agents on the same
+fixed dataset. Distributional shift becomes a specific, measurable failure
+mode with a specific fix, rather than an abstract warning.
+
+---
+
+### Arc 5 — Bridge to RLHF (Week 15)
+
+#### Week 15. Reward Hacking, Made Visible
+Reward hacking isn't an LLM-specific problem, it's a general RL phenomenon,
+and this is exactly why the post-training course's PPO week needed a KL
+penalty back to the reference policy. This week designs an environment with a
+proxy reward imperfectly aligned with the true objective, trains an agent on
+the proxy reward to show it exploiting the gap, then adds a KL penalty to a
+reference policy (mirroring RLHF) to show the exploit closing. True-objective
+score is compared under proxy-only training against KL-constrained training
+on the identical environment. The result is direct, minimal-environment proof
+of exactly the failure mode that makes the KL term in RLHF load-bearing
+rather than optional, closing the loop back to
+[Language Models: From Scratch to Post-Training](../deep-learning/README.md) Week 15.
+
+---
+
+### Notes on sequencing
+
+- Arc 1 can be skimmed if you're already comfortable with tabular RL — Arcs 2–4 don't
+  depend on its code, only its concepts.
+- Week 9 (PPO) and Week 15 (reward hacking) are the direct conceptual links back to
+  [Language Models: From Scratch to Post-Training](../deep-learning/README.md)'s RLHF
+  week — same algorithm, same failure mode, but visible here without an LLM in the
+  loop, which makes debugging far easier.
+- GRPO remains a full core build in [Language Models: From Scratch to Post-Training](../deep-learning/README.md)
+  Guide 19 rather than being implemented twice.
+- End state: you'll understand the durable RL families beneath post-training in
+  settings small enough to instrument and debug.
+- DQN extensions, standalone GAE, multi-agent self-play, and the duplicate control-task
+  GRPO implementation remain in [optional_electives](../optional_electives/README.md). Active guide IDs
+  are stable, so numeric gaps are intentional.

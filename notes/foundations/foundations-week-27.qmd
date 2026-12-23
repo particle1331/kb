@@ -1,0 +1,291 @@
+---
+id: foundations-week-27
+title: F27. Long-Context Management
+status: active
+source_path: foundations/week27.md
+---
+# F27. Long-Context Management
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** G — Deployment and Long Context
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build two context selectors for an oversized code-change fixture. One keeps items in file
+order until the token budget is full. The other uses a supplied structural manifest to
+prefer the changed function, its direct callers, and its direct callees. Compare what each
+selector preserves at three equal budgets and inspect the cases where either one loses.
+
+The fixture already contains function boundaries and relationships. You will implement
+selection, packing, measurement, and reporting rather than a source-code parser or a
+repository-analysis product. The artifact is a small context-selection report showing
+which required evidence survived, what consumed the budget, and whether either strategy
+cut an item in the middle.
+
+## Prerequisites and scope
+
+- Tokenization concepts from [Guide 3](week03.md), or experience using a model's
+  maintained tokenizer.
+- Basic Python collections, sorting, JSON Lines (JSONL), and tests. The execution and
+  profiling practice from [Guide 32](week32.md) is helpful but not required.
+
+No retrieval index, embedding model, hosted language model, abstract syntax tree parser,
+Git integration, or previous lesson implementation is required. Use a pinned tokenizer
+that works from local package data. The paths and commands below describe files you will
+create around the supplied fixture.
+
+## Start with one oversized change
+
+The first fixture represents a billing change. `apply_credit` changed, `close_invoice`
+calls it, and it calls `write_ledger`. The source-order input also contains imports,
+constants, unrelated helpers, and generated code. Only part of that input fits in a
+512-token context.
+
+The question asks whether the changed function still writes the same ledger fields. The
+required evidence is the complete `apply_credit` and `write_ledger` items. Prefix
+truncation spends much of its budget on earlier text and may never reach them. Structural
+selection gives the two items an explicit reason to appear.
+
+Run both selectors and render their chosen item IDs and token counts before adding any
+aggregate report. This makes the tradeoff visible with ordinary data structures first.
+
+## Define the input contract
+
+Each fixture contains indivisible context items:
+
+```json
+{
+  "case_id": "billing-ledger-fields",
+  "question": "Does apply_credit still write the required ledger fields?",
+  "budget": 512,
+  "changed_ids": ["billing.apply_credit"],
+  "items": [
+    {
+      "item_id": "ledger.write_ledger",
+      "kind": "function",
+      "text": "def write_ledger(...): ...",
+      "source_order": 17,
+      "calls": []
+    }
+  ],
+  "required_evidence_ids": ["billing.apply_credit", "ledger.write_ledger"]
+}
+```
+
+The real fixture stores complete short functions rather than ellipses. Validate unique
+case and item IDs, known relationship targets, nonempty text, stable source order, positive
+budgets, and gold evidence IDs that exist in the case.
+
+Treat every item as data. Do not import or execute fixture code. The supplied manifest is
+a simplified, fallible description of relationships, not proof that a program behaves a
+certain way.
+
+## Count the rendered context
+
+The budget applies to the exact rendered context, including item headers and separators.
+Use the same rendering function for selection and final output, then encode the finished
+text again and assert its token count is within the budget.
+
+An item is indivisible in the core exercise. If the next complete item does not fit, skip
+it and consider later items. Record an `oversized_item` reason when a required item cannot
+fit by itself. Cutting a function halfway may produce more text under the limit, but it
+removes the boundary that makes structural selection understandable.
+
+Define utilization as
+
+$$
+\operatorname{utilization}=\frac{\text{selected context tokens}}{\text{token budget}}.
+$$
+
+High utilization is not automatically good. A full context of unrelated items is worse
+than a smaller context containing the evidence the task needs.
+
+## Implement the two selectors
+
+The **prefix selector** sorts items by `source_order` and admits complete items until it has
+considered all of them. This is the baseline for a context assembled in file order. It may
+skip an item that does not fit and admit a smaller later item, but it does not use the
+question, change set, relationships, or gold labels.
+
+The **structural selector** assigns each item one supplied relationship to the change:
+
+1. changed function;
+2. direct caller of a changed function;
+3. direct callee of a changed function;
+4. enclosing class or module summary;
+5. unrelated item.
+
+Sort by that relationship priority and then by stable source order. Pack complete items
+with the same budget function used by the prefix selector. The selector may use
+`changed_ids` and the manifest's `calls` edges; it must never read
+`required_evidence_ids`, which exist only for evaluation.
+
+This is deliberately shallow. Following relationships repeatedly can expand toward the
+whole input and spend the budget before the nearest evidence is packed.
+
+## Project shape and incomplete interfaces
+
+```text
+week27/
+├── pyproject.toml
+├── context_selection/
+│   ├── schema.py
+│   ├── fixtures.py
+│   ├── tokens.py
+│   ├── render.py
+│   ├── prefix.py
+│   ├── structural.py
+│   ├── metrics.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   └── cases.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass(frozen=True)
+class ContextItem:
+    item_id: str
+    kind: str
+    text: str
+    source_order: int
+    calls: tuple[str, ...]
+
+@dataclass(frozen=True)
+class Selection:
+    strategy: str
+    selected_ids: tuple[str, ...]
+    dropped_ids: tuple[str, ...]
+    rendered_context: str
+    token_count: int
+    budget: int
+
+class Tokenizer(Protocol):
+    def encode(self, text: str) -> list[int]: ...
+
+def select_prefix(items: list[ContextItem], budget: int, tokenizer: Tokenizer) -> Selection: ...
+
+def select_structural(
+    items: list[ContextItem],
+    changed_ids: set[str],
+    budget: int,
+    tokenizer: Tokenizer,
+) -> Selection: ...
+
+def evidence_recall(selection: Selection, required_ids: set[str]) -> float: ...
+```
+
+Keep the common rendering and packing logic shared. A strategy returns its decisions and
+the final text so the report does not need to reconstruct hidden state.
+
+## Build an evaluation fixture
+
+Create 18 deterministic cases modeled on small Python changes:
+
+| Case family | Cases | What it checks |
+|---|---:|---|
+| Changed function and callee | 5 | dependency evidence appears after unrelated text |
+| Changed function and caller | 4 | a caller still depends on the old interface |
+| Several changed functions | 3 | priority ties and budget pressure |
+| Oversized required item | 2 | an item cannot fit whole under the smallest budget |
+| Source-order advantage | 2 | prefix already places all evidence early |
+| Structural distraction | 2 | nearby relationships are not the gold evidence |
+
+For every case, handwrite the required evidence IDs independently of both selectors. The
+last four cases prevent the fixture from declaring structural selection the winner by
+construction. Review the complete 18-case manifest and record its hash in the report.
+
+Run each case at budgets of 256, 512, and 1,024 tokens. If a case's supplied default
+budget differs, use it for the initial walkthrough and the fixed three-budget grid for the
+aggregate comparison.
+
+## Measure preservation rather than presentation
+
+For required evidence set $R$ and selected item IDs $S$, calculate
+
+$$
+\operatorname{evidence\ recall}=\frac{|R\cap S|}{|R|}.
+$$
+
+Also record exact evidence coverage (`true` only when $R$ is a subset of $S$), utilization,
+selected item count, unrelated selected tokens, and oversized required items. Define
+unrelated items from the fixture's gold evidence only in the evaluator; the strategies do
+not receive that field.
+
+Compare strategies within the same case and budget. Report wins, ties, and losses for
+evidence recall, along with the individual cases behind the counts. Do not conclude that a
+strategy improves answer quality because it improves evidence recall. An optional recorded
+answer fixture can test that downstream relationship, but it is not part of the core claim.
+
+## Add failure-focused tests
+
+Test exact-budget fits, header and separator accounting, an item one token too large, a
+large skipped item followed by a small fitting item, duplicate IDs, missing call targets,
+stable tie-breaking, and a changed function that has both callers and callees. Assert that
+neither selector reads gold evidence during selection.
+
+Include an item containing instruction-like text and confirm it is rendered as delimited
+data. The selection program must never execute fixture content. Test the final rendered
+text with the tokenizer again so a mismatch between estimated and actual formatting cannot
+silently exceed the budget.
+
+## Build sequence — 15 hours
+
+1. **Schema and walkthrough, 2 hours.** Load the billing case, validate its manifest, and
+   inspect the exact rendered size of each item.
+2. **Shared packing and prefix baseline, 3 hours.** Implement whole-item packing, reasons
+   for dropped items, and budget assertions.
+3. **Structural selection, 3 hours.** Derive direct caller/callee relationships from the
+   supplied manifest, apply stable priorities, and reuse the packer.
+4. **Fixture and metrics, 4 hours.** Complete the 18 independent cases, run three budgets,
+   and measure evidence preservation and unrelated tokens.
+5. **Report and interpretation, 3 hours.** Inspect all wins and losses, explain oversized
+   cases, and state what the supplied structure cannot establish.
+
+## Commands and artifact
+
+Run the exercise locally:
+
+```bash
+uv sync
+uv run python -m context_selection.cli make-fixtures --out data/cases.jsonl
+uv run pytest tests -q
+uv run python -m context_selection.cli compare --cases data/cases.jsonl --budgets 256,512,1024 --out artifacts/report.md
+```
+
+The report contains the tokenizer identifier, fixture hash, budget compliance checks,
+per-case selected and dropped IDs, evidence recall, exact coverage, utilization, unrelated
+tokens, oversized items, aggregate win/tie/loss counts, and at least one limitation. The
+default commands make no network calls.
+
+## Hardware, cost, and optional depth
+
+The core exercise runs on a CPU, needs no hosted model or Docker, and costs $0. A parser
+that derives function boundaries and call relationships from a real repository is an
+optional extension. Static relationships can be incomplete because aliases, dynamic
+dispatch, generated code, and runtime configuration may hide connections.
+
+Embedding retrieval, summarization, conversation-history selection, position-sensitivity
+experiments, and downstream model-answer comparisons are separate extensions. Add one only
+when it tests a specific question raised by the core report.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Oversized code-change fixture loader, token counter, and multi-budget comparison report.
+- **Inspect or write yourself:** The structural context packer (prioritizing changed function → direct callers/callees → never slicing an item mid-function) vs. naive file-order truncation.
+- **Break on purpose:** Place critical evidence in the *middle* of a long context vs. near the start/end, or cut a function mid-body at the token cap — inspect how structural packing avoids broken syntax and missing definitions.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Chroma Research, [*Context Rot: How Increasing Input Tokens Impacts LLM Performance*](https://research.trychroma.com/context-rot) — concrete empirical evidence that longer context degrades reasoning.
+- Aider / Sourcegraph Engineering Blogs, *Repository Maps & AST Context Packing*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Liu et al. (2023), [*Lost in the Middle: How Language Models Use Long Contexts*](https://arxiv.org/abs/2307.03172) — Figure 1 (the U-shaped recall curve).

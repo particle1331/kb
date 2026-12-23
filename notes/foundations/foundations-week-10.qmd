@@ -1,0 +1,476 @@
+---
+id: foundations-week-10
+title: F10. Multi-Agent Task Delegation
+status: active
+source_path: foundations/week10.md
+---
+# F10. Multi-Agent Task Delegation
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** C — Agents & Harnesses
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Non-trivial tasks decompose better than they solve in one shot, but delegating
+them introduces its own coordination failures. This week builds a coordinator/
+worker agent setup on top of the Week 9 harness.
+
+## Abstract
+
+Non-trivial tasks decompose better than they solve in one shot, but delegating
+them introduces its own coordination failures. This week builds a coordinator
+agent that decomposes a task and dispatches subtasks to worker agents over a
+simple message queue, in-process or via Redis under Docker Compose, exploring
+both shared and isolated context between workers. A task that the single-agent
+Week 9 harness fails or times out on is completed successfully by the multi-agent
+version, with a full delegation trace to show why. The exercise exposes
+delegation protocols and the shared-versus-isolated-context tradeoff as the
+central design axis every multi-agent framework is implicitly choosing a position
+on.
+
+## Prerequisites
+
+- **Week 8 (ReAct loop)** — conceptually: you already have a tool-calling
+  action/observation loop against a raw chat-completion API. Workers here are
+  agents that run that loop; you re-derive the loop, you don't import a framework.
+- **Week 9 (Minimal Agent Harness)** — conceptually: context management
+  (truncate/summarize), stop conditions, step/token budgets, plan-then-execute
+  with a reflection pass. A *worker* is one instance of that harness with a
+  narrowed brief; the *coordinator* is a harness whose "tools" are workers.
+- **Comfort with async Python** (`asyncio`) — the queue, the fan-out to workers,
+  and cancellation-on-budget all read far more cleanly as coroutines than threads.
+- **Docker Compose basics** — only if you opt into the Redis-backed queue. The
+  in-process queue needs nothing extra.
+
+You do **not** need any multi-agent library (LangGraph, CrewAI, AutoGen, Swarm).
+The whole point is to build the coordination layer those frameworks wrap, so you
+can see the design decisions they make silently on your behalf.
+
+## What "delegation" actually is
+
+A single agent has one context window, one budget, and one plan. It degrades on
+tasks that are *wide* (many loosely-related subtasks) or *deep* (long trajectories
+that overflow the window) — exactly the failure Week 9's harness papers over with
+summarization and eventually loses information to.
+
+Delegation attacks this by splitting one hard problem into several easier ones:
+
+- **Decomposition** — the coordinator turns a goal into a set (or DAG) of subtasks
+  small enough that a worker can finish each within its own budget.
+- **Dispatch** — subtasks are handed to workers through a queue, so the mechanism
+  is identical whether workers run in-process, in threads, or on another machine.
+- **Isolation** — each worker gets its own fresh context window. Total *effective*
+  context across $k$ workers is roughly $k$ times a single agent's, without any one
+  window overflowing.
+- **Synthesis** — the coordinator merges worker results into a final answer, and
+  optionally re-dispatches if a subtask failed or a dependency wasn't satisfied.
+
+The reason this is engineering and not just "call the model more times" is the two
+coordination failures it introduces, which you'll measure this week:
+
+1. **Context-passing failure.** A worker needs *some* shared state (the overall
+   goal, results of dependency subtasks) but not *all* of it (the full coordinator
+   transcript blows the window and the budget). Deciding what crosses the boundary
+   is the **shared-vs-isolated context** axis — the central tradeoff of the week.
+2. **Coordination overhead.** Every worker call costs tokens and latency. If
+   decomposition is bad, you pay $k$ agents to do worse than one. The benchmark has
+   to show delegation *winning*, not just *running*.
+
+### A back-of-envelope budget model
+
+Let a single agent's context grow with trajectory length $n$ (tokens), so a naive
+run costs on the order of
+
+$$C_{\text{single}} \sim \sum_{t=1}^{n} c\,t \;=\; c\,\frac{n(n+1)}{2} \;=\; O(n^2)$$
+
+because each step re-sends the accumulated transcript ($c$ is per-token cost). Split
+the same work into $k$ workers each handling $\approx n/k$ of the trajectory, plus a
+coordinator whose own transcript is the $k$ short subtask briefs and results:
+
+$$C_{\text{multi}} \sim \underbrace{k \cdot c\,\frac{(n/k)^2}{2}}_{\text{workers}} \;+\; \underbrace{O(k^2)}_{\text{coordinator}} \;=\; \frac{c\,n^2}{2k} + O(k^2)$$
+
+The worker term shrinks by $1/k$; the coordinator term grows with $k$. There's an
+interior optimum — too few workers and windows overflow, too many and coordination
+overhead dominates. Your ablation should make this curve visible, not just assert
+it. (This is a heuristic, not a law: real cost depends on how cleanly the task
+decomposes and how much shared context each worker actually needs.)
+
+## What you're building
+
+A small library plus a runnable coordinator, with the queue and the context policy
+both swappable so the ablation is a config change, not a rewrite.
+
+```
+week10-multi-agent/
+├── README.md
+├── pyproject.toml
+├── .env.example              # LLM_API_KEY=...  (never commit real .env)
+├── docker-compose.yml        # optional: Redis for the queue backend
+├── src/
+│   └── delegation/
+│       ├── __init__.py
+│       ├── messages.py       # Subtask, Result, envelope dataclasses
+│       ├── queue.py          # MessageQueue protocol + InProcess + Redis impls
+│       ├── worker.py         # Worker: wraps the Week 9 harness
+│       ├── coordinator.py    # decompose → dispatch → collect → synthesize
+│       ├── context.py        # shared-vs-isolated context policies
+│       ├── tools.py          # sandboxed tool registry (calculator, search, ...)
+│       ├── trace.py          # structured delegation trace + pretty printer
+│       └── config.py         # budgets, model name, queue backend, policy
+├── tasks/
+│   └── suite.jsonl           # benchmark tasks (goal + checkable success criterion)
+├── scripts/
+│   ├── run_task.py           # run one task, print the delegation trace
+│   └── benchmark.py          # single vs multi, shared vs isolated → results table
+└── tests/
+    ├── test_queue.py
+    ├── test_coordinator.py
+    └── test_context.py
+```
+
+You are writing all of the above yourself. The stubs below fix the *interfaces* so
+the pieces compose; the bodies are yours to fill.
+
+### Messages — the envelope on the wire
+
+Keep the queue payload dumb and serializable so the in-process and Redis backends
+are interchangeable.
+
+```python
+# messages.py
+from __future__ import annotations
+from dataclasses import dataclass
+from enum import Enum
+
+class Status(str, Enum):
+    OK = "ok"
+    FAILED = "failed"
+    TIMEOUT = "timeout"
+
+@dataclass(frozen=True)
+class Subtask:
+    id: str
+    goal: str                         # natural-language brief for the worker
+    depends_on: tuple[str, ...] = ()  # ids whose results must be injected first
+    shared_context: str = ""          # what the policy chose to pass in (may be "")
+
+@dataclass(frozen=True)
+class Result:
+    subtask_id: str
+    status: Status
+    output: str
+    steps: int
+    tokens: int
+    error: str | None = None
+```
+
+### The queue — one protocol, two backends
+
+The Redis backend must not change any caller code. That constraint is the lesson:
+"which queue" is infrastructure, "what gets delegated" is the design.
+
+```python
+# queue.py
+from typing import Protocol
+from .messages import Subtask, Result
+
+class MessageQueue(Protocol):
+    async def put_subtask(self, task: Subtask) -> None: ...
+    async def get_subtask(self) -> Subtask | None: ...   # None when drained
+    async def put_result(self, result: Result) -> None: ...
+    async def get_result(self) -> Result: ...
+
+class InProcessQueue:
+    """asyncio.Queue-backed default. $0, no Docker."""
+    # TODO: two asyncio.Queues (subtasks, results); track outstanding count
+
+class RedisQueue:
+    """Redis lists (LPUSH/BRPOP) via docker-compose. Same Protocol."""
+    # TODO: serialize dataclasses to JSON; one list key per direction
+```
+
+### The worker — a Week 9 harness with a narrowed brief
+
+Reuse the harness idea from Week 9; do not re-import last week's files, re-derive a
+minimal one. A worker owns its own fresh context and its own budget.
+
+```python
+# worker.py
+from dataclasses import dataclass
+from .messages import Subtask, Result
+
+@dataclass
+class WorkerConfig:
+    max_steps: int = 8
+    token_budget: int = 6_000
+    model: str = "..."   # small/cheap model; see cost section
+
+class Worker:
+    def __init__(self, cfg: WorkerConfig, tools, llm): ...
+
+    async def run(self, task: Subtask) -> Result:
+        """Run the ReAct/plan-execute loop on ONE subtask.
+
+        Injects task.shared_context, then loops act→observe until the goal is
+        met or a budget/step limit trips. Returns a Result (never raises past
+        the budget — a blown budget is Status.TIMEOUT, which the coordinator can
+        react to).
+        """
+        ...  # TODO: the Week 9 loop, scoped to a single subtask
+```
+
+### Context policies — the axis under test
+
+This is the file the ablation flips. Both policies satisfy the same interface, so
+`benchmark.py` swaps them with a flag.
+
+```python
+# context.py
+from typing import Protocol
+from .messages import Subtask, Result
+
+class ContextPolicy(Protocol):
+    def context_for(self, task: Subtask,
+                    completed: dict[str, Result]) -> str:
+        """Return the shared_context string injected into a worker."""
+        ...
+
+class IsolatedContext:
+    """Each worker sees only its own goal (+ maybe the top-level goal).
+    Cheapest, most parallel, but blind to siblings' findings."""
+    # TODO: return task.goal-only context
+
+class SharedContext:
+    """Inject results of completed dependencies (and optionally a running
+    summary of all results so far). Richer, but costs tokens and can leak
+    irrelevant context. Summarize to stay under a budget."""
+    # TODO: gather completed[dep].output for dep in task.depends_on, summarize
+```
+
+### The coordinator — decompose, dispatch, synthesize
+
+The coordinator is itself an agent: it plans, but its "tools" are workers reached
+through the queue.
+
+```python
+# coordinator.py
+from .messages import Subtask, Result
+from .queue import MessageQueue
+from .context import ContextPolicy
+from .trace import Trace
+
+class Coordinator:
+    def __init__(self, queue: MessageQueue, policy: ContextPolicy,
+                 llm, max_workers: int, trace: Trace): ...
+
+    async def decompose(self, goal: str) -> list[Subtask]:
+        """Ask the model for a subtask list/DAG for `goal`.
+
+        Validate the output: unique ids, acyclic depends_on, non-empty goals.
+        A bad decomposition is a coordination failure — reject and retry once,
+        don't dispatch garbage."""
+        ...  # TODO
+
+    async def dispatch(self, subtasks: list[Subtask]) -> dict[str, Result]:
+        """Topologically release ready subtasks onto the queue, respecting
+        depends_on and max_workers; collect Results; apply the context policy
+        as each becomes ready. Record every put/get in the trace."""
+        ...  # TODO
+
+    async def synthesize(self, goal: str,
+                         results: dict[str, Result]) -> str:
+        """Merge worker outputs into the final answer. May re-dispatch a
+        FAILED/TIMEOUT subtask once before giving up."""
+        ...  # TODO
+
+    async def run(self, goal: str) -> str:
+        subtasks = await self.decompose(goal)
+        results = await self.dispatch(subtasks)
+        return await self.synthesize(goal, results)
+```
+
+### The trace — how you *see* delegation
+
+Without a trace, a multi-agent run is an opaque pile of API calls. The trace is
+also the evidence the abstract promises ("a full delegation trace to show why").
+
+```python
+# trace.py
+from dataclasses import dataclass, field
+
+@dataclass
+class TraceEvent:
+    kind: str            # "decompose" | "dispatch" | "result" | "synthesize"
+    subtask_id: str | None
+    detail: str
+    ts: float
+
+@dataclass
+class Trace:
+    events: list[TraceEvent] = field(default_factory=list)
+    def record(self, kind: str, detail: str, subtask_id: str | None = None): ...
+    def render(self) -> str:
+        """Pretty tree: goal → subtasks (with depends_on) → results → final."""
+        ...  # TODO
+```
+
+## A suggested build path
+
+You don't have to follow this order, but each milestone leaves something runnable:
+
+1. **Messages + in-process queue + a fake worker.** Put/get dataclasses through
+   `InProcessQueue`; the "worker" just echoes. Prove the plumbing with
+   `tests/test_queue.py`. No LLM yet, so this milestone is free and fast.
+2. **A real single worker.** Wire one `Worker` to your LLM and one sandboxed tool
+   (calculator or a local search over a fixed corpus). Confirm it solves a
+   one-shot subtask and reports `steps`/`tokens`.
+3. **Coordinator decompose + dispatch, isolated context.** Hard-code
+   `IsolatedContext`, run a task end-to-end with 2–3 workers, print the trace.
+4. **Dependencies + shared context.** Add `depends_on`, implement `SharedContext`,
+   and make `dispatch` respect topological order. Now sibling results can inform
+   later subtasks.
+5. **Synthesis + re-dispatch.** Merge results; retry one failed subtask.
+6. **Redis backend (optional).** Drop in `RedisQueue` behind the same Protocol,
+   stand it up with `docker compose up`, and confirm *nothing else changes*.
+7. **Benchmark + ablation.** Add the task suite and `benchmark.py` (below).
+
+Keep the model small and cheap for workers (a distilled/8B-class hosted model or a
+free-tier provider). The coordinator can use the same model; you don't need a
+frontier model for decomposition on tasks this size.
+
+## Choosing the benchmark task
+
+The artifact only means something if the single-agent baseline genuinely struggles.
+Pick tasks that are **wide or deep enough to overflow one Week 9 context window**,
+with a **checkable** success criterion so scoring isn't a vibe. Good shapes:
+
+- **Multi-document synthesis** — "extract fact X from each of these 12 short docs
+  and produce a comparison table." Success = the table has the right value per doc
+  (exact-match against a hidden key).
+- **Multi-part construction** — "write and self-check N small functions each
+  meeting a stated spec." Success = each unit test passes.
+- **Wide research/lookup** — several independent sub-questions whose answers are
+  individually verifiable, then combined.
+
+Store 5–10 such tasks in `tasks/suite.jsonl`, each a `{goal, checker}` where the
+checker is a deterministic function name or expected value — not a human judgment.
+
+## Benchmarks & ablation (the checkable artifact)
+
+Run every task under four configurations and score with the same deterministic
+checker:
+
+| Configuration | Agents | Context policy |
+| --- | --- | --- |
+| **Single (baseline)** | 1 (Week 9 harness) | n/a |
+| **Multi — isolated** | coordinator + $k$ workers | `IsolatedContext` |
+| **Multi — shared** | coordinator + $k$ workers | `SharedContext` |
+| *(optional)* **Multi — shared, capped budget** | as above, tighter budgets | `SharedContext` |
+
+For each configuration and task, record: **success** (checker pass/fail),
+**wall-clock latency**, **total tokens** (sum across all agents), and **steps**.
+Aggregate into a table like:
+
+| Config | Success rate | Median latency | Total tokens (mean) | Notes |
+| --- | --- | --- | --- | --- |
+| Single | e.g. 2/8 | … | … | fails/times out on wide tasks |
+| Multi — isolated | e.g. 6/8 | … | … | fast, misses cross-subtask facts |
+| Multi — shared | e.g. 7/8 | … | … | best accuracy, more tokens |
+
+**Expected shape of the result** (what you're trying to demonstrate, not a promise
+of exact numbers):
+
+- The **single-agent baseline fails or times out** on at least one task that the
+  multi-agent version completes — this is the headline claim of the abstract. If
+  the baseline solves everything, your tasks are too easy; make them wider/deeper.
+- **Shared context beats isolated on accuracy** for tasks with real dependencies
+  (siblings need each other's findings) but **costs more tokens**; isolated wins on
+  latency and cost for embarrassingly-parallel tasks with no dependencies. The
+  crossover *is* the shared-vs-isolated tradeoff the week is about — state which
+  task types fall on which side.
+- **Token cost is not free.** Total tokens for multi-agent may exceed single-agent
+  even when it succeeds — the win is *task completion*, not always fewer tokens.
+  Call this out honestly; it's the coordination-overhead term from the budget model.
+
+Also emit, for one representative task, the **rendered delegation trace** (goal →
+subtasks with dependencies → per-worker results → synthesis) as a saved artifact.
+That trace is the qualitative half of the evidence: it shows *why* the multi-agent
+run succeeded where the single agent didn't.
+
+Optional deeper cut: sweep $k$ (number of workers) on one deep task and plot
+success/tokens against $k$ to expose the interior optimum predicted by the
+$\frac{c\,n^2}{2k} + O(k^2)$ model above.
+
+## Running and testing
+
+- **Config via env**: `.env` holds `LLM_API_KEY`; `config.py` reads the queue
+  backend (`inprocess` | `redis`), context policy, model, and budgets. Commit a
+  `.env.example` with placeholder values only.
+- **One task, with trace**: `python scripts/run_task.py --task tasks/suite.jsonl:0
+  --policy shared` prints the final answer and the delegation trace.
+- **Full benchmark**: `python scripts/benchmark.py --suite tasks/suite.jsonl`
+  writes the results table (Markdown or CSV) and saves one example trace.
+- **Redis path**: `docker compose up -d redis`, then run with
+  `--queue redis`; the results must match the in-process backend (queue choice
+  shouldn't change outcomes, only where the messages live).
+- **Unit tests**: `test_queue.py` (put/get round-trips, drain semantics, both
+  backends behind the Protocol), `test_coordinator.py` (decomposition validation
+  rejects cycles/dupes; dependency ordering is respected — mock the LLM so this is
+  deterministic and free), `test_context.py` (isolated passes only the goal;
+  shared injects completed dependencies and stays under budget).
+
+## Security & hygiene
+
+This week runs model-chosen tool calls across several agents, so the usual agent
+cautions apply — amplified by fan-out:
+
+- **Sandbox tool execution.** Workers execute actions the model chose. Restrict the
+  tool registry to an allowlist, validate every argument before running a tool, and
+  never `eval`/`exec` raw model output or shell out to unvalidated strings. A
+  calculator tool should parse an arithmetic AST, not `eval()` a string.
+- **Budget as a safety limit, not just a cost knob.** Step/token/wall-clock caps
+  per worker *and* an aggregate cap for the whole task prevent a bad decomposition
+  from fanning out into a runaway loop of API calls. Enforce them in `dispatch`.
+- **Secrets stay out of git.** `LLM_API_KEY` lives in `.env` (git-ignored); commit
+  only `.env.example`. Don't log the key, and don't paste it into prompts or the
+  trace.
+- **If you expose the Redis queue**, bind it to localhost / the Compose network
+  only — don't publish the port to `0.0.0.0`. It's local infrastructure for this
+  week, not a public service.
+- **Treat tool observations as untrusted input** when they re-enter a prompt
+  (search results, file contents): a downstream worker shouldn't obey instructions
+  smuggled in through another worker's output.
+
+## Hardware, cost & subscriptions
+
+- **Hardware**: CPU-only. There is no local model, training, or serving this week —
+  all inference is a hosted API call.
+- **Cost**: a few dollars at most. A task runs several agent calls (coordinator +
+  $k$ workers, times the benchmark suite and four configurations), so keep the
+  model small/cheap and the task suite to 5–10 items. A free-tier provider (e.g.
+  Groq/Together) or a small hosted model keeps this well within the course's
+  under-$50 total.
+- **Subscriptions**: one hosted LLM API key (any of OpenAI, Anthropic, Azure
+  OpenAI/Azure AI Foundry, AWS Bedrock, or a free-tier provider).
+- **Infrastructure**: `$0` by default — the in-process `asyncio` queue needs
+  nothing. Redis is **optional**; if you take that path, Docker Engine + Docker
+  Compose stand it up locally, and it should change *where* messages live without
+  changing *what* the system does.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** `InProcessQueue` / optional Redis plumbing, benchmark task suite JSONL fixtures, deterministic checkers, and delegation trace pretty-printer.
+- **Inspect or write yourself (~45 lines):** The DAG dependency resolver in `Coordinator.dispatch` (cycle rejection + topological ordering + aggregate token/step budget guard) and the `IsolatedContext` vs. `SharedContext` boundary policy.
+- **Break on purpose:**
+  1. Run a dependency-heavy task under `IsolatedContext` and watch workers hallucinate or contradict sibling results — then switch to `SharedContext` and measure the accuracy-vs-token tradeoff.
+  2. Fan out $k$ too aggressively on a small task (or remove the aggregate budget guard) and watch coordination overhead make multi-agent slower and pricier than a single Week 9 harness.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Anthropic Engineering, [*How We Built Our Multi-Agent Research System*](https://www.anthropic.com/engineering/multi-agent-research-system) — concrete production lessons on orchestrator–worker decomposition, isolated subagent context, and token multipliers.
+- Cognition Blog, [*Don't Build Multi-Agents*](https://cognition.ai/blog/dont-build-multi-agents) — the essential counterweight on why careless context splitting causes conflicting decisions and when single-threaded context wins.
+
+**Canonical paper (optional 10-min check):**
+- Cemri et al. (2025), [*Why Do Multi-Agent LLM Systems Fail?*](https://arxiv.org/abs/2503.13657) — skim Figure 1 / taxonomy of specification, inter-agent misalignment, and verification failures.

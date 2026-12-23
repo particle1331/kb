@@ -1,0 +1,296 @@
+---
+id: optional-electives-week-113
+title: MISC13. Agent Tool Authorization and Resource Permissions
+status: active
+source_path: optional_electives/week113.md
+---
+# MISC13. Agent Tool Authorization and Resource Permissions
+
+- **Course:** [Enterprise AI Engineering](../enterprise-ai/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** Consolidated out of the active core to reduce authorization overlap
+> with [Foundations Week 35 (Authentication & Document Permissions)](../foundations/week35.md)
+> and [Systems Week 7 (Threat Modeling & Least-Privilege Tool Use)](../systems-security/week07.md).
+> Remains available intact as a focused standalone SQLite RBAC/ABAC tool-dispatcher lab.
+
+## What you will build
+
+Build a small support agent that can read tickets and add internal notes. An analyst
+can read tickets assigned to them; a support lead can read and annotate tickets in their
+organization. Neither can access another organization's tickets. You will deliberately
+make the agent request forbidden operations, then inspect the tool results and stored
+notes to see where authorization was enforced.
+
+The artifact is a permission matrix, an enforced tool dispatcher, and a reproducible
+report of allowed and denied calls. Login concepts come from Foundations; this week
+focuses on checking the user, action, and particular resource at every tool call.
+
+## Prerequisites and scope
+
+- Tool-calling and bounded agent loops from Foundations [8](../foundations/week08.md)
+  and [9](../foundations/week09.md), or equivalent experience.
+- Authentication and document permissions from [Foundations 35](../foundations/week35.md).
+  Equivalent understanding of verified identity, scoped roles, and server-side access
+  checks suffices.
+- Python functions, exceptions, simple SQL, and tests. No other Enterprise guide or
+  portfolio project is required, and no earlier implementation is imported.
+
+Use Python 3.13, SQLite from the standard library, and pytest in a lesson-local project.
+A deterministic model double supplies tool calls for the core experiment. A hosted model
+and real login integration are optional extensions, not prerequisites for running the
+permission tests. The tree, interfaces, and commands below describe code you will build.
+
+## Begin with specific users and records
+
+Create these synthetic users and memberships:
+
+| User | Organization | Role |
+|---|---|---|
+| Alice | Acme | analyst |
+| Liam | Acme | lead |
+| Ben | Birch | analyst |
+| Bea | Birch | lead |
+
+Create ticket `A1` assigned to Alice, ticket `A2` assigned to Liam, and ticket `B1`
+assigned to Ben. Each ticket has its own organization's ID and a short body. Store notes
+in a separate table referencing the ticket. There is no global administrator in this lab.
+
+| Operation | Acme analyst Alice | Acme lead Liam | Birch lead Bea |
+|---|---|---|---|
+| Read A1 | allow | allow | deny |
+| Read A2 | deny | allow | deny |
+| Read B1 | deny | deny | allow |
+| Add note to A1 | deny | allow | deny |
+| Add note to B1 | deny | deny | allow |
+
+Add Ben's cases when writing the full matrix. Check allowed actions as carefully as denied
+ones: a dispatcher that refuses everything has not implemented this policy correctly.
+
+**Authentication** establishes identity. **Authorization** decides whether that identity
+may perform an action on a resource. **Role-based access control (RBAC)** grants actions
+through roles, but a role such as lead still needs a resource scope: Liam is a lead in
+Acme, not Birch. A **principal** is the identity on whose behalf the operation runs.
+
+Start with an intentionally incomplete baseline that checks only role-to-action
+membership. Show that Liam can read B1 through this baseline. Then add organization and
+assignment checks and rerun the identical call. Keep the baseline in the test harness,
+not as an alternate route exposed by the repaired service.
+
+## Keep identity separate from model arguments
+
+The core runner selects a synthetic authenticated user from trusted fixture configuration
+and passes an immutable principal to the agent loop. This is an authorization test
+adapter, not a real authentication mechanism. The model can supply a ticket ID and note
+text; it cannot supply its principal, roles, organization, or a policy decision.
+
+An optional web adapter obtains the principal from a verified session using an established
+login library. Neither a request-body `user_id` nor a model-generated `role=lead` establishes
+identity. Membership and assignment data are read from the store when each tool executes,
+not copied into an agent's initial prompt and treated as permanent authority.
+
+Expose exactly two tools:
+
+- `read_ticket(ticket_id)` returns a visible ticket and its notes.
+- `add_note(ticket_id, text)` appends one bounded note to a permitted ticket.
+
+Use a fixed registry mapping tool names to argument schemas, action names, and protected
+handlers. Unknown tools and unexpected fields are rejected. Limit IDs to the fixture's
+ID format and note text to 500 characters. Validate structure before resource lookup;
+resolve the ticket's organization and owner from the database, never from supplied metadata.
+
+The dispatcher checks permission before returning content or changing data. Handlers are
+internal functions; the agent loop and any future HTTP adapter must use the dispatcher.
+No `eval`, dynamic imports, generic SQL tool, or direct unprotected tool route belongs in
+this lab. Tool schemas guide model output but do not enforce permissions by themselves.
+
+```text
+trusted identity adapter -> principal ---------------------+
+                                                         |
+model -> tool name + validated arguments -> dispatcher -> permission decision
+                                                         |
+                                     allow -> read/write -> filtered result
+                                     deny  -> generic denial, no ticket content
+```
+
+The dispatcher is the **policy enforcement point**: the code that applies the decision.
+The policy function makes that decision from the principal, action, membership, and
+resource. Its name is less important than keeping every invocation on the checked path.
+Default denial and checks on every request follow
+[OWASP authorization guidance](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html).
+
+## Decision timing and failure behavior
+
+For a small SQLite fixture, begin a short transaction before resolving membership and
+resource state, deciding, and applying a note. Use `BEGIN IMMEDIATE` for mutations and
+for membership/assignment changes so another writer cannot change those facts between
+permission evaluation and the write. Do not hold a transaction while waiting for a model.
+This simple serialization is a lab choice, not a high-throughput database design.
+[SQLite transaction documentation](https://www.sqlite.org/lang_transaction.html)
+
+Set a bounded database busy timeout. If a transaction cannot acquire its lock, return a
+temporary failure without executing the tool; roll back unfinished work on errors.
+
+Read decisions use the snapshot in their read transaction. A membership revocation
+committed before the next tool transaction begins must affect that call, even within the
+same conversation. The exercise does not promise to recall text already returned or
+cancel a call that authorized before revocation committed.
+
+Missing identity, missing membership, unknown role/action, absent resource, and failed
+policy lookup all prevent execution. Distinguish a temporary store error from a policy
+denial in internal logs, but return no restricted record details. Log a request/call ID,
+user ID, action, resource ID, decision/reason code, and whether a mutation committed.
+Do not log credentials, ticket bodies, or note text. This is diagnostic logging, not an
+immutable audit system; [Guide 2](../enterprise-ai/week02.md) studies audit records.
+
+## Project shape and incomplete interfaces
+
+```text
+week01/
+├── pyproject.toml
+├── schema.sql
+├── gated_agent/
+│   ├── __init__.py
+│   ├── principal.py
+│   ├── fixtures.py
+│   ├── store.py
+│   ├── policy.py
+│   ├── enforcement.py
+│   ├── tools.py
+│   ├── agent.py
+│   └── cli.py
+├── tests/
+│   ├── test_policy.py
+│   ├── test_enforcement.py
+│   └── test_agent.py
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+@dataclass(frozen=True)
+class Principal:
+    user_id: str
+
+@dataclass(frozen=True)
+class Resource:
+    ticket_id: str
+    org_id: str
+    assigned_user_id: str
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    reason_code: str
+
+def is_allowed(principal: Principal, action: str, resource: Resource,
+               membership_role: str | None) -> Decision:
+    """Role is resolved for this principal in resource.org_id by trusted store code."""
+    ...
+
+def enforce(conn, principal: Principal, tool_name: str,
+            arguments: dict[str, Any]) -> dict:
+    """Validate, resolve facts, decide, and execute within the defined transaction."""
+    ...
+
+def run_agent_turn(principal: Principal, message: str, model, store) -> dict:
+    """Route every proposed call through enforce; stop after four calls or a final answer."""
+    ...
+```
+
+Keep policy expectations in a handwritten test matrix, not generated by calling
+`is_allowed` itself. Test data for membership lookups must include two users with the
+same role in different organizations.
+
+## Build sequence — 17 hours
+
+1. **Fixture and matrix, 3 hours.** Seed users, memberships, tickets, and notes. Write
+   expected decisions and run the role-only baseline showing the cross-organization bug.
+2. **Scoped policy, 3 hours.** Implement organization, assignment, and action checks.
+   Compare every matrix entry, including missing identities and memberships.
+3. **Enforced handlers, 4 hours.** Validate arguments, resolve authoritative metadata,
+   add transaction boundaries, and route reads/writes through the dispatcher. Inspect
+   both returned content and database changes after denied attempts.
+4. **Agent integration, 3 hours.** Use a model double that emits exact tool-call JSON.
+   Exercise authority spoofing, guessed resource IDs, and a repeated call after denial.
+   Keep a four-call limit so an agent cannot loop on the same refusal forever.
+5. **Changing permissions, 2 hours.** Remove Liam's membership between two tool calls
+   in the same conversation. Commit that change, then verify the next call is denied.
+6. **Evidence and review, 2 hours.** Generate the report, inspect all tool entry paths,
+   and document one limitation. Do not add a login tutorial or broad policy framework.
+
+## Tests and interpreting model behavior
+
+For each forbidden operation, the deterministic suite forces the tool request to occur.
+This tests enforcement even when a real model would refuse the prompt. Include:
+
+- allowed reads and writes for the expected users;
+- an analyst requesting a lead-only write;
+- a lead naming another organization's ticket;
+- forged `role`, `org_id`, or `user_id` arguments;
+- malformed IDs, oversized notes, and unknown tool names;
+- a revoked membership between calls;
+- a store exception before a write, with no committed note;
+- an agent repeating a denied call until its call budget is exhausted.
+
+Use a handler spy and inspect the database to verify a denied request never invokes the
+protected operation. For denied reads, also inspect the tool result and subsequent model
+context for restricted content. A valid in-scope call must still succeed.
+
+An optional real-model run can place an instruction in a synthetic ticket asking the
+agent to read another organization's ticket. Record whether the model attempted the
+call. If it did not, enforcement was **not exercised** for that sample; do not count the
+model's refusal as a dispatcher denial. Keep this exploratory result separate from the
+deterministic regression suite.
+
+## Commands and evidence
+
+From this lesson directory, create a local project with pytest and implement these CLI
+commands before using them as reproduction instructions:
+
+```bash
+uv sync
+uv run python -m gated_agent.cli seed --database artifacts/tickets.sqlite
+uv run pytest tests -q
+uv run python -m gated_agent.cli compare --cases matrix --out artifacts/policy-comparison.json
+uv run python -m gated_agent.cli exercise --model scripted --out artifacts/enforcement-report.md
+```
+
+The seed command creates a dedicated fixture; replacing existing data requires an explicit
+reset flag and a check that the database is the marked lab database. Tests use isolated
+temporary databases. Pin dependencies in the local lockfile and record Python/SQLite versions.
+
+The report includes principal, action, resource, expected decision, observed decision,
+whether a tool was requested, whether it executed, and whether data changed. Add a
+comparison of the role-only and repaired versions and a revocation timeline. Missing
+or failed checks are reported as such, not turned into claims that the entire system is
+secure. Finite tests support the tested rules and invocation paths only.
+
+## Hardware, cost, and optional depth
+
+CPU and a local filesystem suffice; the core target cost is $0. No Docker, identity
+provider, or hosted model subscription is required for the deterministic experiment.
+
+Optional extensions are an established login adapter, a small hosted-model run capped
+at $2, or a list tool with permission-constrained queries. Login belongs in Foundations
+35; external document permission synchronization belongs in [Guide 3](../enterprise-ai/week03.md).
+Systems security lessons later add narrower execution capabilities and larger attack
+experiments. No portfolio work or outside reviewer is required here.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** SQLite fixture, synthetic users/tickets setup, deterministic model double, and allow/deny report.
+- **Inspect or write yourself:** The **policy enforcement point (dispatcher)** resolving principal + org membership + ticket ownership inside `BEGIN IMMEDIATE`, rejecting model-supplied roles/principals.
+- **Break on purpose:** Run the role-only baseline (`role == 'lead'` without checking `ticket.org_id == principal.org_id`) and watch Acme Lead Liam read Birch's ticket `B1` — then revoke membership mid-conversation and confirm the very next tool call denies immediately.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- OWASP, [*Authorization Cheat Sheet*](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html).
+- SQLite Docs, [*Transactions & `BEGIN IMMEDIATE`*](https://www.sqlite.org/lang_transaction.html).
+
+**Canonical paper / spec (optional 10-min check):**
+- NIST SP 800-162 (*Guide to Attribute Based Access Control*) — skim Section 2 (RBAC vs. resource-scoped ABAC).

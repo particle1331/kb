@@ -1,0 +1,170 @@
+---
+id: systems-security-week-03
+title: SS03. Distributed Training and Recovery
+status: active
+source_path: systems-security/week03.md
+---
+# SS03. Distributed Training and Recovery
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Train the same small model in three ways: with one process, with two cooperating
+processes, and with two processes that are interrupted and restarted from a saved
+checkpoint. Check that the processes use different training examples, apply the same
+parameter update, and resume at the right step. Compare training speed, memory use, and
+loss curves. Two GPUs are useful for measuring speed, but CPU processes are enough to
+learn and test the coordination.
+
+## Prerequisites
+
+- Language Models Guide 10 or equivalent training-loop fluency.
+- `torchrun`, ranks, gradient accumulation, mixed precision, and checkpoint basics.
+- Two GPUs are preferred for scaling evidence. CPU/Gloo is a valid semantics path.
+
+## Deep Mental Models & First Principles
+
+- **Data Parallelism (DDP) equivalence invariant:** Training with $P$ processes on disjoint mini-batches of size $b$ is mathematically identical to single-process training on batch size $P \cdot b$ **if and only if** (1) every rank starts with identical weights $	heta_0$, (2) every rank sees disjoint examples via a sharded sampler, and (3) gradients are **averaged** via `All-Reduce` before `optimizer.step()`.
+- **Why communication hides behind backward compute:** Naive DDP waits for the whole backward pass to finish before syncing gradients. PyTorch's `DistributedDataParallel` groups parameters into buckets and fires `All-Reduce` on late layers *while* early layers are still computing gradients — overlapping network latency with GPU compute.
+- **Deterministic checkpoint recovery:** Restarting a crashed run requires saving *not just* model weights, but also **optimizer moments ($m, v$ in AdamW)**, **LR scheduler step**, **RNG seeds**, and **dataloader position/epoch** — otherwise the restarted run suffers a sharp loss spike and loses statistical equivalence.
+- **Bridge to multi-node scale:** For the exact $16\Psi$ memory math and when DDP must graduate to ZeRO/FSDP, Tensor, or Pipeline Parallelism, see [Deep Learning Week 24](../deep-learning/week24.md).
+
+## What changes when two processes train one model
+
+PyTorch calls each training process a **rank**. With DistributedDataParallel (DDP),
+each rank keeps a full model copy, reads a different slice of the batch, and averages
+gradients with the other ranks before the optimizer step.
+
+The comparison is fair only when the total batch across all ranks stays the same. A
+checkpoint must also save enough information for the next update to match what would
+have happened without interruption. Saving half the files from one rank is not enough.
+
+The core is DDP, non-overlapping data, a complete checkpoint, and interrupted resume.
+Fully Sharded Data Parallel (FSDP), which splits model state across devices, is an
+optional extension after the DDP report exists.
+
+For $p$ workers, report
+
+$$
+\text{speedup}(p)=\frac{T_1}{T_p}, \qquad
+\text{efficiency}(p)=\frac{\text{speedup}(p)}{p}.
+$$
+
+Match global batch size when comparing loss curves:
+
+$$B_{global}=B_{device}\times p\times \text{accumulation steps}.$$
+
+Use a distributed sampler that gives each rank different examples and changes the
+shuffle predictably each epoch. Verify that both ranks have identical parameters after
+one tiny optimizer step before measuring a longer run.
+
+## What to build
+
+```text
+distributed_training/
+├── config.py              # serializable experiment configuration
+├── launch.py              # process-group setup and teardown
+├── data.py                # deterministic distributed sampler
+├── train.py               # DDP loop and global-batch accounting
+├── checkpoint.py          # staged shards and manifest-last publication
+├── compare.py             # curves, throughput, memory, discontinuity
+├── fault_injector.py      # interrupt after a named optimizer step
+└── tests/
+```
+
+```python
+@dataclass(frozen=True)
+class RunConfig:
+    seed: int
+    global_batch_size: int
+    accumulation_steps: int
+    max_steps: int
+    precision: str
+
+def save_checkpoint(state: TrainState, directory: Path,
+                    rank: int, world_size: int) -> Path:
+    """Stage complete rank shards and publish the manifest last."""
+    ...
+
+def resume_checkpoint(directory: Path, expected: RunConfig) -> TrainState:
+    """Reject incomplete or incompatible checkpoints before resuming."""
+    ...
+```
+
+Record model, optimizer, scaler, scheduler, step, RNG states, sampler state, world
+size, and configuration. Each rank writes a temporary shard, all ranks synchronize,
+and rank zero publishes the manifest last.
+
+## Build path — about 15–18 hours
+
+1. **One-process control, 2 hours.** Train a tiny model to a fixed token budget.
+2. **DDP semantics, 3–4 hours.** Launch two ranks, prove data coverage without overlap,
+   match global batch, and assert parameters agree after a synthetic step.
+3. **Checkpoint protocol, 3 hours.** Save every state needed for continuation and
+   reject incomplete manifests.
+4. **Interrupt and resume, 3 hours.** Stop after a fixed optimizer step and resume to
+   the original token budget.
+5. **Short GPU comparison, 2–3 hours.** Compare one and two processes on the same node.
+   Without two GPUs, preserve CPU evidence and record missing scaling as a limitation.
+6. **Report, 2 hours.** Plot loss by tokens and tabulate throughput and memory.
+
+Only attempt FSDP after the DDP report exists.
+
+## How to run and test
+
+```bash
+uv sync
+uv run pytest courses/systems-security/week03/tests -q
+uv run torchrun --standalone --nproc-per-node 1 -m distributed_training.train \
+  --config configs/control.toml
+uv run torchrun --standalone --nproc-per-node 2 -m distributed_training.train \
+  --config configs/ddp.toml
+uv run torchrun --standalone --nproc-per-node 2 -m distributed_training.train \
+  --config configs/resume.toml --interrupt-step 200
+uv run python -m distributed_training.compare runs/ --out artifacts/ddp-report.md
+```
+
+Tests cover sampler disjointness and coverage, matched optimizer updates, rank
+parameter equality, incomplete-manifest rejection, RNG restoration, and resuming at
+the next—not repeated—optimizer step.
+
+## Checkable artifact
+
+Run one process, two matched DDP processes, and an interrupted/resumed two-process arm.
+Optionally compare DDP with sharding. Report tokens/second, speedup, efficiency, peak
+memory per rank, final validation loss, and resume discontinuity. Record topology, GPU
+model, software versions, precision, backend, configuration, and token budget.
+
+The expected shape is near-equivalent loss by tokens, a resumed curve that joins the
+control within measured variation, and sub-linear speedup. Poor scaling is a valid
+result when the topology and communication explain it; do not tune for a pretty number.
+
+## Security and operational boundaries
+
+- Load only trusted checkpoints and prefer tensor-only serialization.
+- Keep rental credentials outside configs and checkpoints.
+- Never overwrite the only checkpoint copy; use a disposable run directory.
+- Put a hard step and cost limit on rented runs.
+
+## Hardware, cost & subscriptions
+
+- Preferred: one rented node with two modest GPUs for a short run.
+- Cost target: under $15. Validate on CPU before renting.
+- Time budget: 15–18 hours; FSDP is outside the core budget.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Training loop boilerplate, checkpoint I/O, and speed/memory/loss comparison script.
+- **Inspect or write yourself:** Sharded `DistributedSampler` (disjoint batches across ranks), `All-Reduce` gradient averaging, and complete checkpoint restore (model + optimizer + scheduler + RNG + step).
+- **Break on purpose:** Drop `DistributedSampler` so both ranks train on the *exact same* examples (watch effective batch diversity collapse) or restore weights *without* optimizer state after interruption and observe the loss spike.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- PyTorch Docs, [*Getting Started with Distributed Data Parallel (DDP)*](https://pytorch.org/tutorials/intermediate/ddp_tutorial.html).
+- Hugging Face, [*The Ultra-Scale Playbook (DP section)*](https://huggingface.co/spaces/nanotron/ultrascale-playbook).
+
+**Canonical paper / spec (optional 10-min check):**
+- Li et al. (2020), [*PyTorch Distributed (DDP)*](https://arxiv.org/abs/2006.15704) — skim Section 3 (gradient bucketing & backward overlap).

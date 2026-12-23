@@ -1,0 +1,48 @@
+id: phase-07
+title: Phase 7 — Pretraining, Scaling Laws & Distributed Training (Weeks 56–61)
+description: Know exactly how frontier models are trained, scaled, and sharded across GPU clusters.
+status: active
+lessons:
+- id: week-056
+  title: A Real Pretraining Data Pipeline
+  objective: Sequence packing with document boundaries, streaming shuffle & MinHash deduplication
+  abstract: Sequence packing with document boundaries, streaming shuffle & MinHash deduplication
+  resources: '`Agent-Lab + Audit`'
+- id: week-057
+  title: Training Loop Engineering
+  objective: Gradient accumulation equivalence, BF16/FP16 AMP + `GradScaler` & gradient clipping
+  abstract: Gradient accumulation equivalence, BF16/FP16 AMP + `GradScaler` & gradient clipping
+  resources: '`Deep Core`'
+- id: week-058
+  title: Scaling Laws, Empirically
+  objective: $C \approx 6ND$, power-law fitting & compute-optimal Chinchilla IsoFLOP tradeoffs
+  abstract: $C \approx 6ND$, power-law fitting & compute-optimal Chinchilla IsoFLOP tradeoffs
+  resources: '`Deep Core`'
+- id: week-059
+  title: A Pretraining Eval Harness
+  objective: Held-out perplexity & length-normalized few-shot log-likelihood checkpoint tracking
+  abstract: Held-out perplexity & length-normalized few-shot log-likelihood checkpoint tracking
+  resources: '`Agent-Lab + Audit`'
+- id: week-060
+  title: Distributed Training & Checkpoint Recovery
+  objective: DDP `All-Reduce` equivalence, sharded samplers & full optimizer/RNG resume
+  abstract: DDP `All-Reduce` equivalence, sharded samplers & full optimizer/RNG resume
+  resources: '`Agent-Lab + Audit`'
+- id: week-061
+  title: 'Parallelism at Scale: Memory Math & 5D Distributed Training'
+  objective: '**$16\Psi$ AdamW memory math**, ZeRO/FSDP, Megatron Column/Row TP, PP bubbles & CP/EP'
+  abstract: '**$16\Psi$ AdamW memory math**, ZeRO/FSDP, Megatron Column/Row TP, PP bubbles & CP/EP'
+  resources: '`Deep Core`'
+items:
+- ref: note:deep-learning-week-09
+  lesson: week-056
+- ref: note:deep-learning-week-10
+  lesson: week-057
+- ref: note:deep-learning-week-11
+  lesson: week-058
+- ref: note:deep-learning-week-12
+  lesson: week-059
+- ref: note:systems-security-week-03
+  lesson: week-060
+- ref: note:deep-learning-week-24
+  lesson: week-061

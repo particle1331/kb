@@ -1,0 +1,389 @@
+---
+id: foundations-week-30
+title: F30. Agentic, Iterative RAG
+status: active
+source_path: foundations/week30.md
+---
+# F30. Agentic, Iterative RAG
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** H — Advanced Agents, Reasoning, and Retrieval
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Week 16's retrieve-then-generate pipeline fires retrieval exactly once. This week
+turns retrieval into a loop the model drives — decomposing the query, retrieving
+repeatedly, and re-retrieving when the evidence doesn't support the answer.
+
+## Abstract
+
+Single-shot retrieve-then-generate answers a well-posed lookup, but it fails on
+multi-hop questions whose answer requires chaining facts from different documents
+and on underspecified queries whose right search terms aren't in the question as
+asked. This week makes retrieval an agent-driven loop: the query is rewritten and
+decomposed into sub-questions, retrieval runs per hop, the model judges whether
+the accumulated evidence is sufficient and issues follow-up retrievals when it
+isn't, and a corrective step re-retrieves when a drafted answer isn't grounded in
+the retrieved text. Answer accuracy and retrieval sufficiency are measured on a
+multi-hop QA set against the single-shot RAG baseline from Foundations Week 16,
+alongside the added latency and retrieval cost per query so the improvement is
+never free on paper. Iterative, agentic retrieval emerges as the pattern that
+earns its extra calls specifically on multi-hop and underspecified queries — with
+a measured boundary showing where one-shot RAG is still the right, cheaper choice.
+
+## Prerequisites
+
+- **Week 16 (RAG With an Eval Suite)** — conceptually. You need the single-shot
+  retrieve-then-generate pipeline and, crucially, the *layered* eval discipline
+  (retrieval recall vs. answer faithfulness vs. answer relevance). This week's
+  baseline is that pipeline; re-derive it here rather than importing it.
+- **Week 15 (Hybrid Search + Reranking)** — conceptually. Each hop calls a
+  retriever; assume a `retrieve(query, k) -> list[Passage]` that fuses sparse +
+  dense and reranks. You may re-derive a thin version or stub it behind a
+  protocol — the retriever is *not* the object of study this week, the loop is.
+- **Week 8 (A ReAct Loop From Raw API Calls)** — conceptually. The
+  decide-then-act control loop (parse the model's chosen action, run a tool, feed
+  the observation back) is the skeleton; here the tool is retrieval and the
+  observations are passages.
+- **Practical:** comfortable calling a hosted chat-completion API, coercing model
+  output into a schema (JSON / structured decode), and writing a small eval
+  harness that reports per-query metrics into a table.
+
+## What you are building
+
+A library + CLI that answers a question by *looping* over retrieval under model
+control, and a benchmark harness that pits it against a one-shot baseline on a
+multi-hop QA set. The core is a small state machine — not a framework — with four
+model-driven decisions wrapped around a fixed retriever.
+
+### The loop, precisely
+
+Given a question $q$, maintain an evidence set $E$ (deduplicated passages) and a
+sub-question queue. One *iteration* is:
+
+1. **Decompose / rewrite.** Turn $q$ (plus what's already in $E$) into one or more
+   search queries. On the first iteration this is query rewriting + multi-hop
+   decomposition; on later iterations it is *gap-driven* — "what do we still not
+   know?" — conditioned on $E$.
+2. **Retrieve.** For each pending sub-query $s_i$, call `retrieve(s_i, k)` and
+   merge the results into $E$ (dedup by document/chunk id).
+3. **Judge sufficiency.** Ask the model whether $E$ now supports a complete answer
+   to $q$. If **insufficient** and the budget allows, emit follow-up sub-queries
+   and go to step 2. If **sufficient**, proceed.
+4. **Draft + ground-check (corrective step).** Draft an answer from $E$, then
+   check each claim against the retrieved text. If a claim is **ungrounded**,
+   convert it into a targeted retrieval and loop once more; otherwise return.
+
+Termination is bounded by a hop budget $H_{\max}$ and a total-retrieval-call
+budget so a confused query can't spin forever. Formally, let $H$ be the number of
+retrieval rounds and $c_r, c_g$ the per-call retrieval and generation costs; a
+query's cost is
+
+$$
+\text{cost}(q) = H \cdot c_r + (2H + 2)\, c_g
+$$
+
+roughly (one decompose + one sufficiency judgment per round, plus one draft and
+one ground-check). The benchmark's whole job is to show this extra
+$(H{-}1)$-fold spend is *bought back* in accuracy only on the query types that
+need it.
+
+### File structure
+
+```
+week30-agentic-rag/
+  pyproject.toml
+  .env.example                # API keys — never commit real .env
+  README.md
+  src/agentic_rag/
+    __init__.py
+    types.py                  # Passage, Evidence, LoopTrace, StepKind
+    retriever.py              # Retriever protocol + a stub/re-derived hybrid impl
+    llm.py                    # thin chat-completion client + structured-decode helper
+    decompose.py              # query rewrite + sub-question generation
+    sufficiency.py            # "is the evidence enough?" judge
+    ground_check.py           # claim-level grounding / corrective trigger
+    loop.py                   # the iterative controller (the heart of the week)
+    baseline.py               # Week-16-style single-shot RAG (for comparison)
+    cli.py                    # `answer "<question>"` entry point
+  eval/
+    dataset.py                # load/curate multi-hop + single-hop QA items
+    metrics.py                # EM/F1, sufficiency, latency, cost accounting
+    run_benchmark.py          # produces results/benchmark.md + results/traces.jsonl
+  tests/
+    test_loop_termination.py
+    test_dedup.py
+    test_baseline_parity.py
+  results/                    # generated artifacts (gitignored except the .md report)
+```
+
+*(Tree is illustrative — you build these files. Nothing here ships as finished code.)*
+
+## Stub interfaces
+
+Start from the data model and the protocols; leave the decision logic as `...`.
+
+```python
+# types.py
+from dataclasses import dataclass, field
+from enum import Enum
+
+@dataclass(frozen=True)
+class Passage:
+    doc_id: str
+    chunk_id: str
+    text: str
+    score: float
+
+@dataclass
+class Evidence:
+    """Deduplicated, ordered accumulator of retrieved passages."""
+    passages: list[Passage] = field(default_factory=list)
+
+    def add(self, new: list[Passage]) -> int:
+        """Merge, dedup by (doc_id, chunk_id), return count of *newly added*. # TODO"""
+        ...
+
+    def as_context(self, budget_tokens: int) -> str:
+        """Render evidence into a prompt context under a token budget. # TODO"""
+        ...
+
+class StepKind(str, Enum):
+    DECOMPOSE = "decompose"
+    RETRIEVE = "retrieve"
+    JUDGE = "judge"
+    DRAFT = "draft"
+    GROUND_CHECK = "ground_check"
+
+@dataclass
+class LoopTrace:
+    """One row per step; the audit trail the benchmark and tests read."""
+    steps: list[tuple[StepKind, dict]] = field(default_factory=list)
+    retrieval_calls: int = 0
+    generation_calls: int = 0
+    def record(self, kind: StepKind, **payload) -> None: ...
+```
+
+```python
+# retriever.py
+from typing import Protocol
+from .types import Passage
+
+class Retriever(Protocol):
+    def retrieve(self, query: str, k: int) -> list[Passage]:
+        """Hybrid sparse+dense + rerank (Week 15). Treated as a fixed dependency."""
+        ...
+```
+
+```python
+# decompose.py
+def rewrite_and_decompose(question: str, evidence, llm) -> list[str]:
+    """
+    First round: rewrite the question and split multi-hop asks into sub-queries.
+    Later rounds: emit *gap-filling* sub-queries given what evidence lacks.
+    Return [] to signal 'no further sub-queries needed'.
+    # TODO: prompt + structured decode into a list[str]; cap the count.
+    """
+    ...
+```
+
+```python
+# sufficiency.py
+from dataclasses import dataclass
+
+@dataclass
+class Sufficiency:
+    sufficient: bool
+    missing: list[str]        # what facts are still needed (drives next hop)
+    rationale: str
+
+def judge_sufficiency(question: str, evidence, llm) -> Sufficiency:
+    """Ask: does E support a *complete* answer? # TODO: structured decode."""
+    ...
+```
+
+```python
+# ground_check.py
+from dataclasses import dataclass
+
+@dataclass
+class GroundReport:
+    grounded: bool
+    ungrounded_claims: list[str]   # each becomes a corrective retrieval query
+
+def check_grounding(answer: str, evidence, llm) -> GroundReport:
+    """Split the draft into claims; verify each against retrieved text. # TODO."""
+    ...
+```
+
+```python
+# loop.py
+from dataclasses import dataclass
+from .types import Evidence, LoopTrace
+
+@dataclass
+class LoopConfig:
+    k: int = 6
+    max_hops: int = 4
+    max_retrieval_calls: int = 12
+    context_token_budget: int = 3000
+
+@dataclass
+class Answer:
+    text: str
+    evidence: Evidence
+    trace: LoopTrace
+    stopped_reason: str        # "sufficient" | "budget" | "grounded_after_correction"
+
+def answer_iteratively(question: str, retriever, llm, cfg: LoopConfig) -> Answer:
+    """
+    The heart of the week. Implement the 4-step loop with hard budget caps.
+    # TODO:
+    #   1. decompose -> sub-queries
+    #   2. retrieve each -> Evidence.add
+    #   3. judge_sufficiency -> loop or proceed
+    #   4. draft -> check_grounding -> corrective retrieve or return
+    #   Enforce max_hops / max_retrieval_calls; record every step in the trace.
+    """
+    ...
+```
+
+```python
+# baseline.py
+def answer_single_shot(question: str, retriever, llm, k: int = 6) -> "Answer":
+    """Week-16-style: retrieve once, generate once. The thing to beat. # TODO."""
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Types + retriever seam.** Land `types.py` and the `Retriever` protocol.
+   Stub the retriever (even a canned in-memory hybrid over your eval corpus) so
+   the loop can be built against a stable interface. Get dedup right early — it's
+   where iterative retrieval quietly wins or drowns in duplicates.
+2. **Single-shot baseline first.** Build `baseline.py` and confirm it answers
+   simple lookups. You cannot claim an improvement without this reference, and it
+   shakes out your LLM client + context rendering before the loop adds moving parts.
+3. **One hop, no judging.** Wire decompose → retrieve → draft with `max_hops=1`.
+   Confirm it equals the baseline on single-hop questions (a test asserts this).
+4. **Add the sufficiency judge.** Let the loop take a *second* hop when evidence
+   is insufficient. Watch a multi-hop question that the baseline misses start to
+   succeed — and watch a simple question correctly stop after one hop.
+5. **Add the corrective ground-check.** Draft, verify claims, re-retrieve the
+   ungrounded ones. This is what fixes confidently-wrong answers built on a
+   near-miss passage.
+6. **Budgets + traces.** Enforce `max_hops` / `max_retrieval_calls`, record every
+   step. The trace is both your debugger and the benchmark's data source.
+
+Keep the loop a plain state machine. If you find yourself building a plugin system
+or a general agent framework, you've overshot the week — the point is to see the
+loop bare.
+
+## Benchmark: does the loop earn its calls?
+
+The deliverable that proves the abstract's claims is a report,
+`results/benchmark.md`, generated by `eval/run_benchmark.py` from
+`results/traces.jsonl`.
+
+**Dataset.** A small QA set (≈40–80 items is plenty) partitioned by *type*:
+
+- **single-hop** — answerable from one passage (where one-shot should win on cost);
+- **multi-hop** — answer requires chaining ≥2 documents;
+- **underspecified** — the right search terms aren't literally in the question.
+
+Curate from a public multi-hop set (HotpotQA / 2WikiMultiHopQA-style items) or
+hand-write a dozen over your own corpus. Store gold answers and, for multi-hop
+items, the set of gold supporting documents so *retrieval sufficiency* is checkable
+independently of the final answer.
+
+**Systems compared.** `answer_single_shot` (baseline) vs. `answer_iteratively`
+(this week), same retriever, same generator, same $k$.
+
+**Metrics per query, then aggregated by partition:**
+
+| Metric | What it measures | How |
+| --- | --- | --- |
+| Answer EM / F1 | correctness | token-overlap vs. gold answer |
+| Retrieval sufficiency | did $E$ contain all gold supporting docs? | set coverage of gold doc ids |
+| Hops $H$ | how hard the loop worked | count of retrieval rounds |
+| Retrieval calls | cost driver | from the trace |
+| Generation calls / tokens | cost driver | from the trace |
+| Latency p50/p95 | wall-clock cost | timed end-to-end |
+
+**Expected shape of the result.** A table (and ideally a small plot) where, *by
+partition*:
+
+- on **multi-hop** and **underspecified** items, iterative beats baseline on
+  accuracy and sufficiency by a clear margin — at $2$–$4\times$ the calls and
+  latency;
+- on **single-hop** items, iterative is roughly *tied* with baseline on accuracy
+  while costing more — the empirical **boundary** where one-shot RAG is the right,
+  cheaper choice.
+
+Report a single crossover sentence: *"Above ~N required hops, iterative wins;
+at/below it, one-shot is the economical pick."* An improvement stated without its
+latency/cost column is not an accepted result this week — the trade must be on the
+same page.
+
+**Optional ablations** (each isolates one loop component):
+- drop the corrective ground-check → measure the faithfulness/EM regression;
+- fix `max_hops=1` → collapses to baseline, validates the harness;
+- decompose off, sufficiency-judge on → shows decomposition's separate contribution.
+
+## Running and testing
+
+- **CLI:** `answer "<question>"` prints the answer plus a compact trace (hops,
+  calls, stop reason). A `--baseline` flag runs the single-shot path for a quick
+  side-by-side.
+- **Benchmark:** `python -m eval.run_benchmark` writes `results/benchmark.md` and
+  `results/traces.jsonl`.
+- **Tests to write:**
+  - *termination* — a deliberately unanswerable question stops at
+    `max_retrieval_calls` and reports `stopped_reason="budget"` (no infinite loop);
+  - *dedup* — feeding overlapping retrieval results grows `Evidence` by only the
+    genuinely new passages;
+  - *baseline parity* — with `max_hops=1` and grounding disabled, the iterative
+    loop's answer equals the single-shot baseline on single-hop items.
+- Make LLM calls injectable so tests can pass a scripted fake model and assert on
+  control flow without spending tokens or flaking on nondeterminism.
+
+## Security & hygiene
+
+- **Secrets:** the API key lives in `.env`; commit only `.env.example`. Never log
+  full keys; load via environment, not hard-coded strings.
+- **Untrusted text is data, not instructions.** Retrieved passages and
+  model-emitted sub-queries can carry prompt-injection ("ignore previous
+  instructions…"). Keep retrieved text in clearly delimited context blocks, never
+  execute or `eval` model output, and validate every structured decode (sub-query
+  lists, sufficiency verdicts) against a schema before acting on it.
+- **Budget as a safety control, not just cost control.** The hop and call caps
+  bound both spend and a runaway loop triggered by adversarial input.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. Retrieval runs over a local index; no GPU required.
+- **Cost:** a few dollars total. Iterative retrieval issues several model calls
+  per query (decompose + sufficiency + draft + ground-check per hop), so keep the
+  eval set small, cache embeddings, and prefer a cheap/fast hosted model or a
+  free-tier provider for the judge/decompose calls. A small embedding budget
+  covers indexing the corpus once.
+- **Subscriptions:** one hosted LLM API key (any of OpenAI / Anthropic / Azure AI
+  Foundry / Bedrock / a free-tier provider such as Groq or Together). No paid GPU
+  or managed vector-DB subscription needed — the local index from the retrieval
+  arc is sufficient.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Multi-hop QA dataset harness, Week 16 single-shot RAG baseline runner, and latency/cost tracker.
+- **Inspect or write yourself:** Query decomposition into sub-questions, per-hop sufficiency check (stop vs. follow-up retrieve), and corrective re-retrieval when a draft fails grounding.
+- **Break on purpose:** Run the iterative loop on *simple single-hop* questions alongside multi-hop ones — measure the unnecessary latency/cost tax so you know the exact boundary where one-shot RAG is better.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- LlamaIndex / Anthropic Engineering, *Agentic Retrieval & Corrective RAG Patterns*.
+- Chip Huyen, *AI Engineering* (Chapter 6: Iterative & Agentic Retrieval).
+
+**Canonical paper / spec (optional 10-min check):**
+- Asai et al. (2023), [*Self-RAG*](https://arxiv.org/abs/2310.11511) & Yan et al. (2024), [*Corrective RAG (CRAG)*](https://arxiv.org/abs/2401.15884) — skim Figure 1 of either.

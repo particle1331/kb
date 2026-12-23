@@ -69,7 +69,7 @@ def test_home_clean_start_and_independent_school_routes():
 
     assert [a["href"] for a in _Tags(result).of("a")] == [
         "curriculum/board.html",
-        "collections/transformers/index.html#lesson-scaling",
+        "curriculum/transformers/lesson-scaling.html",
         "curriculum/index.html#school-systems",
     ]
     assert "Why divide by the square root" in result
@@ -115,7 +115,7 @@ def test_activity_frames_52_weeks_and_current_week_across_new_year():
 def test_board_preserves_single_course_order_and_only_up_next_is_sortable():
     result = render_learning_board(
         _state(
-            _row("zebra"),
+            _row("zebra", question="What if A < B?"),
             _row("beta"),
             _row("alpha"),
             _row("delta"),
@@ -141,13 +141,13 @@ def test_board_preserves_single_course_order_and_only_up_next_is_sortable():
     ]
     assert [a["href"] for a in tags.of("a")] == [
         "./index.html",
-        "../collections/transformers/index.html#lesson-zebra",
-        "../collections/transformers/index.html#lesson-beta",
-        "../collections/transformers/index.html#lesson-alpha",
-        "../collections/transformers/index.html#lesson-delta",
-        "../collections/transformers/index.html#lesson-current",
-        "../collections/transformers/index.html#lesson-concept",
-        "../collections/performance/index.html#lesson-timing",
+        "transformers/lesson-zebra.html",
+        "transformers/lesson-beta.html",
+        "transformers/lesson-alpha.html",
+        "transformers/lesson-delta.html",
+        "transformers/lesson-current.html",
+        "transformers/lesson-concept.html",
+        "performance/lesson-timing.html",
     ]
     assert sum(attrs.get("draggable") == "true" for attrs in tags.of("span")) == 4
     controls = [attrs for attrs in tags.of("span") if "data-order-controls" in attrs]
@@ -161,7 +161,8 @@ def test_board_preserves_single_course_order_and_only_up_next_is_sortable():
     assert "Use ↑ and ↓" not in result
     assert all(attrs["class"] == "kb-learning-card" for attrs in tags.of("li"))
     assert tags.of("details") == [{"data-more": None}]
-    assert result.index("#lesson-alpha") < result.index("More upcoming lessons") < result.index("#lesson-delta")
+    assert result.index("lesson-alpha.html") < result.index("More upcoming lessons") < result.index("lesson-delta.html")
+    assert '>Zebra</span><span class="kb-learning-meta">What if A &lt; B?</span>' in result
 
 
 def test_board_interleaves_courses_before_tucking_lessons_into_overflow():
@@ -199,7 +200,7 @@ def test_course_coverage_and_lesson_review_do_not_conflate_completion_and_master
         _row("causality", phase="review"),
         _row("intro", course_id="performance", phase="done"),
     )
-    assert "Coverage: <strong>1 of 4</strong> lessons done" in render_course_learning(state, "transformers")
+    assert '<progress aria-label="Coverage" max="4" value="1"></progress>' in render_course_learning(state, "transformers")
     assert not render_course_learning(state, "missing")
     assert not render_lesson_learning(state, "performance", "scaling")
     assert not render_lesson_learning(state, "transformers", "multi-head")

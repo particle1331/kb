@@ -1,0 +1,441 @@
+---
+id: optional-electives-week-105
+title: MISC5. Agentic Zoom for Visual Grounding
+status: active
+source_path: optional_electives/week105.md
+---
+# MISC5. Agentic Zoom for Visual Grounding
+
+- **Course:** [AI Engineering Applications](../ai-apps/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** This visual-grounding interaction is outside the 99-build core and remains
+> available as a multimodal specialization.
+
+## Abstract
+
+Vision-language models lose fine detail at full-image resolution, and giving a
+model an action to fix that beats hoping it never needs to. This week builds a
+visual assistant that can request zoomed crops of specific image regions instead
+of reasoning over an entire image in one pass. Accuracy on fine-detail visual
+questions — small text, chart details — is measured with and without the zoom
+capability. The result demonstrates a general pattern: giving a model an action
+to correct its own perception limitation, rather than accepting that limitation
+as fixed.
+
+## Why this mechanism matters
+
+A vision-language model (VLM) does not see your image at its native resolution.
+Before the pixels ever reach the transformer, the image is resized to the
+encoder's fixed input grid — commonly on the order of $336\times336$ or
+$448\times448$ for a single tile, or a bounded set of tiles for
+"high-resolution" modes. Everything the model reasons about is derived from that
+downscaled grid.
+
+That resize is where fine detail dies. Consider a 12-megapixel receipt photo,
+roughly $4000\times3000$. Squashed to a $448\times448$ encoder input, the
+horizontal scale factor is
+
+$$
+s = \frac{448}{4000} \approx 0.11,
+$$
+
+so a line of body text that was 24 px tall in the original becomes under 3 px
+tall at the encoder — well below the stroke width the encoder can resolve. The
+model isn't being lazy or hallucinating out of nowhere; the digits genuinely are
+not present in its input. A chart axis label, a gauge reading, a serial number,
+the fine print on a form: all of it is information-theoretically gone by the time
+attention runs.
+
+There are two families of fixes:
+
+- **Feed more pixels up front.** Tile the image and encode every tile at full
+  resolution. This works but is quadratic-ish in the worst case: token count (and
+  therefore cost and latency) scales with the number of tiles, and you pay that
+  cost on *every* image whether or not the answer needs detail. Most of an image
+  is irrelevant to any given question.
+- **Let the model ask for detail on demand.** Encode the whole image once at low
+  resolution so the model can *locate* what it needs, then give it an action —
+  "zoom into this box" — that returns a fresh, high-resolution crop of just that
+  region. The model pays the detail cost only where and when it decides the
+  question requires it.
+
+This week builds the second one. It is the same idea as foveated vision in
+humans: wide low-acuity field to decide *where* to look, high-acuity fovea
+pointed only at what matters. The engineering claim is that a cheap, targeted
+zoom action recovers accuracy on detail questions that a single full-image pass
+simply cannot answer — and you will prove it against your own baseline rather
+than take it on faith.
+
+The pattern generalizes past vision. Whenever a model has a fixed perceptual
+bottleneck — a truncated document, a summarized log, a sampled table — giving it
+an *action* to pull the specific missing detail beats widening the bottleneck for
+every request. Vision is just the clearest place to see it, because you can
+literally look at the crop it asked for.
+
+## Prerequisites
+
+- Comfort calling a hosted, vision-capable chat API with image inputs (base64 or
+  URL image parts) and reading structured tool/function-call responses — the
+  agent-loop and tool-calling muscle from Foundations Arc C.
+- The multi-step tool-use loop shape from Foundations' agent weeks: send messages
+  → receive a tool call → execute locally → append the result → repeat until the
+  model emits a final answer. You are reusing that control flow, not re-learning
+  it.
+- Basic image manipulation with Pillow (open, crop by pixel box, resize) — no CV
+  background required.
+- No prior week in this course is required; weeks here are independent.
+
+## What you're building
+
+A command-line (and optionally thin HTTP) **visual QA assistant** that answers a
+question about a single image. Internally it runs an agent loop exposing exactly
+one tool to the model — `zoom(region)` — which crops the requested region from
+the *original full-resolution* image, upscales it to the encoder's comfortable
+input size, and hands it back as a new image turn. The model may zoom several
+times (bounded) before committing to an answer. A parallel "no-zoom" path answers
+the same question from a single full-image pass, so the two are directly
+comparable.
+
+The zoom must always crop from the pristine original on disk, never from an
+already-downscaled copy — cropping a low-res image just gives you a bigger blurry
+box, which defeats the entire mechanism.
+
+### File structure
+
+```
+week09-agentic-zoom/
+├── README.md
+├── pyproject.toml
+├── .env.example              # LLM_API_KEY=... (never commit the real .env)
+├── src/
+│   └── agentic_zoom/
+│       ├── __init__.py
+│       ├── config.py         # model name, max zoom steps, encoder tile size
+│       ├── image_ops.py      # crop/upscale/encode helpers (pure, local, CPU)
+│       ├── coordinates.py    # normalized <-> pixel box conversion + clamping
+│       ├── tools.py          # zoom tool schema + dispatch to image_ops
+│       ├── vlm_client.py     # thin wrapper over the hosted vision chat API
+│       ├── agent.py          # the zoom-enabled agent loop
+│       ├── baseline.py       # single-pass, no-tool answerer
+│       └── prompts.py        # system prompt(s) for both paths
+├── data/
+│   ├── images/               # the fine-detail image set (git-ignored if large)
+│   └── questions.jsonl       # {id, image, question, answer, kind}
+├── eval/
+│   ├── run_eval.py           # runs both paths over questions.jsonl
+│   ├── grade.py              # answer-matching / judge logic
+│   └── report.py             # aggregates + prints the comparison table
+└── tests/
+    ├── test_coordinates.py
+    └── test_image_ops.py
+```
+
+### Coordinate system — get this right first
+
+The single most common bug in this week is coordinate confusion: the model
+speaks in one frame, Pillow crops in another, and you silently zoom into the
+wrong corner. Pin the contract down before anything else.
+
+Have the model emit **normalized** coordinates in $[0, 1]$ relative to the
+*original* image, with the origin at the top-left, $x$ increasing rightward and
+$y$ downward. A region is $(x_0, y_0, x_1, y_1)$ with $x_0 < x_1$ and
+$y_0 < y_1$. Convert to pixel coordinates against the original width $W$ and
+height $H$:
+
+$$
+\big(\lfloor x_0 W \rfloor,\ \lfloor y_0 H \rfloor,\ \lceil x_1 W \rceil,\ \lceil y_1 H \rceil\big).
+$$
+
+Normalized coordinates are robust to the fact that the model saw a resized image
+but you crop the full-resolution one — the ratios are scale-invariant, the raw
+pixel offsets are not. Clamp every box to the image bounds and reject degenerate
+(zero-area or inverted) boxes rather than letting Pillow raise deep in the stack.
+
+```python
+# src/agentic_zoom/coordinates.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class NormBox:
+    """A region in [0, 1], origin top-left, relative to the ORIGINAL image."""
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    def __post_init__(self) -> None:
+        # TODO: validate 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1; raise on bad input
+        ...
+
+def to_pixels(box: NormBox, width: int, height: int) -> tuple[int, int, int, int]:
+    """Map a normalized box onto original-image pixel coordinates, clamped."""
+    ...  # floor the mins, ceil the maxes, clamp to [0, W]/[0, H]
+
+def pad_box(box: NormBox, frac: float) -> NormBox:
+    """Expand a box by `frac` on each side (context margin), re-clamped to [0,1]."""
+    ...  # a little padding stops the model cropping the target's edge off
+```
+
+### Image operations — pure and local
+
+All cropping and resizing runs locally on CPU with Pillow. Keep these functions
+pure (image in, image out) so they are trivially testable without any API calls.
+
+```python
+# src/agentic_zoom/image_ops.py
+from PIL import Image
+
+def load_original(path: str) -> Image.Image:
+    """Open the pristine full-resolution source image (never a downscaled copy)."""
+    ...
+
+def crop_region(img: Image.Image, box_px: tuple[int, int, int, int]) -> Image.Image:
+    """Crop the pixel box out of the ORIGINAL image."""
+    ...
+
+def upscale_to_encoder(img: Image.Image, target: int) -> Image.Image:
+    """Resize the crop so its long side ~= the encoder's comfortable input size.
+
+    A small crop of the original is now the *whole* frame the encoder sees, so the
+    detail that was 3 px tall in the full image is now tens of px tall. That is the
+    entire point of the mechanism.
+    """
+    ...  # TODO: preserve aspect ratio; use a high-quality resample filter
+
+def encode_image_part(img: Image.Image) -> dict:
+    """Serialize a PIL image into the API's image message part (e.g. base64 data URL)."""
+    ...
+```
+
+### The zoom tool
+
+Expose exactly one tool to the model. Keeping the surface minimal keeps the
+ablation clean: the *only* difference between the two paths is the presence of
+this tool.
+
+```python
+# src/agentic_zoom/tools.py
+ZOOM_TOOL_SCHEMA = {
+    "name": "zoom",
+    "description": (
+        "Request a high-resolution crop of a rectangular region of the ORIGINAL "
+        "image. Coordinates are normalized floats in [0,1], origin top-left. Use "
+        "this whenever the answer depends on small text or fine detail you cannot "
+        "read clearly at full-image resolution."
+    ),
+    "parameters": {
+        # TODO: JSON schema for {x0, y0, x1, y1} floats in [0,1]
+        ...
+    },
+}
+
+def run_zoom(original, args: dict, cfg) -> dict:
+    """Validate args -> NormBox -> pixels -> crop -> upscale -> image message part.
+
+    Returns the tool result as a message part list the loop can append. Raises a
+    caught, model-visible error string on invalid coordinates so the model can
+    retry rather than the whole run crashing.
+    """
+    ...
+```
+
+### The agent loop
+
+```python
+# src/agentic_zoom/agent.py
+from dataclasses import dataclass, field
+
+@dataclass
+class ZoomTrace:
+    """Everything you need to audit and score a single run."""
+    answer: str = ""
+    zoom_boxes: list = field(default_factory=list)   # each NormBox the model asked for
+    n_steps: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+def answer_with_zoom(image_path: str, question: str, client, cfg) -> ZoomTrace:
+    """Agentic loop: full image + question, then zoom-on-demand up to max steps.
+
+    Sketch (do NOT ship this as finished logic — fill the body yourself):
+      1. Build messages: system prompt + full (downscaled) image + question.
+      2. Call the VLM with the zoom tool available.
+      3. If it returns a zoom call: run_zoom against the ORIGINAL, append the
+         crop as a new image turn, increment step count, loop.
+      4. If it returns text: that's the final answer — record and stop.
+      5. Enforce cfg.max_zoom_steps; when hit, force a final answer with the
+         crops gathered so far (do not loop forever).
+    """
+    ...
+```
+
+```python
+# src/agentic_zoom/baseline.py
+def answer_single_pass(image_path: str, question: str, client, cfg) -> "ZoomTrace":
+    """No tool. One full-image pass. Same model, same question, same grader.
+
+    This is the honest baseline the whole week is measured against: whatever a
+    careful engineer would ship WITHOUT the zoom action.
+    """
+    ...
+```
+
+Two prompt design notes worth getting right, because they decide whether the
+ablation is fair:
+
+- The zoom system prompt should *instruct the model to zoom when detail is
+  needed* but must not leak answers or hard-code where to look — the model has to
+  choose regions itself, or you are grading your own hints.
+- The baseline prompt should be the strongest reasonable single-pass prompt, not
+  a strawman. If you nerf the baseline, the win is fake. The mechanism has to beat
+  a baseline you would actually deploy.
+
+## Build path
+
+Work in this order; each milestone is independently checkable.
+
+1. **Coordinates + image ops (no API).** Implement `coordinates.py` and
+   `image_ops.py`, and get `tests/` green. Manually eyeball a few crops: pick a
+   box over known small text, save the upscaled crop to disk, confirm it is
+   sharp and correctly placed. If the crop is wrong here, nothing downstream can
+   work.
+2. **VLM client + single-pass baseline.** Wire `vlm_client.py` and
+   `baseline.py`. Answer a handful of questions with the full image only. Expect
+   it to *fail* the fine-detail ones — that failure is the thing you are about to
+   fix, and confirms your image set actually contains detail beyond the encoder's
+   reach.
+3. **Zoom tool + agent loop.** Add `tools.py` and `agent.py`. Watch the traces:
+   the model should request a plausible region, receive the crop, and then read
+   the detail it previously missed. Log every `zoom_boxes` entry so you can render
+   what it looked at.
+4. **Guardrails.** Enforce `max_zoom_steps`, handle invalid-coordinate tool
+   errors as model-visible strings (so it retries), and clamp/pad boxes. Confirm
+   a pathological model that keeps zooming can't run unbounded cost.
+5. **Eval harness + report.** Build `eval/` and produce the comparison table
+   below over the whole question set.
+
+Budget the week at roughly 15–20 hours. The interesting time sinks are the
+coordinate contract and building a small but genuinely detail-hard question set —
+not the loop plumbing, which you already know.
+
+## Building the question set
+
+The eval is only as honest as the data. You need images whose answers live below
+the encoder's resolution floor. Aim for ~40–80 questions across a few `kind`s:
+
+- **`text`** — small printed text: receipts, forms, nutrition labels, screenshots
+  of fine print, serial/part numbers.
+- **`chart`** — specific values or labels on dense charts/dashboards/gauges.
+- **`detail`** — small objects, counts, or attributes in a busy scene.
+- **`control`** (important) — questions answerable from the *whole* image with no
+  zoom needed ("what color is the car?", "is it day or night?").
+
+The control set is what stops you fooling yourself. If zoom "helps" on questions
+that never needed detail, or *hurts* on them (over-cropping loses global
+context), your numbers will show it. A good mechanism wins on detail questions
+and does no harm on control questions.
+
+Store as JSONL:
+
+```jsonl
+{"id": "r001", "image": "images/receipt_01.jpg", "question": "What is the total?", "answer": "42.17", "kind": "text"}
+{"id": "c014", "image": "images/dashboard_3.png", "question": "What is the Q3 revenue bar's value?", "answer": "1.8M", "kind": "chart"}
+{"id": "k002", "image": "images/street.jpg", "question": "What color is the taxi?", "answer": "yellow", "kind": "control"}
+```
+
+Keep ground-truth answers short and canonical so grading is robust.
+
+## Evaluation — the checkable artifact
+
+Title it plainly: this is the **zoom vs. no-zoom accuracy ablation**. Hold the
+model, prompt scaffold, question set, and grader constant; the *only* independent
+variable is whether the `zoom` tool is available. That single-variable discipline
+is the entire course in miniature.
+
+**Metrics per condition (`zoom`, `no_zoom`), broken down by `kind`:**
+
+- **Accuracy** — fraction of questions graded correct.
+- **Mean zoom steps** (zoom condition only) — how often, and how many times, the
+  model actually chose to zoom.
+- **Mean input/output tokens per question** — the cost the zoom action buys the
+  accuracy with.
+- **Mean latency per question** — extra round-trips cost wall-clock time.
+
+**Grading.** Prefer deterministic normalized matching where you can (lowercase,
+strip currency symbols/whitespace, numeric tolerance for money/quantities). For
+free-form answers, fall back to an LLM judge that sees only the question, the
+gold answer, and the model's answer — never the image — and returns
+correct/incorrect. Keep the judge identical across both conditions so it cannot
+favor one.
+
+**Expected shape of the result** — an ASCII table plus a per-`kind` breakdown,
+e.g.:
+
+```
+kind      n    no_zoom_acc   zoom_acc   Δacc    mean_zooms   zoom_tok/no_zoom_tok
+------    --   -----------   --------   -----   ----------   --------------------
+text      28       0.32        0.79     +0.47      1.4              2.6x
+chart     22       0.41        0.73     +0.32      1.2              2.3x
+detail    18       0.50        0.67     +0.17      1.1              2.1x
+control   16       0.94        0.94      0.00      0.2              1.2x
+------    --   -----------   --------   -----   ----------   --------------------
+overall   84       0.48        0.75     +0.27      1.0              2.2x
+```
+
+The claim is proven if, in *your own* numbers: (1) accuracy rises substantially
+on `text`/`chart`/`detail`, (2) `control` accuracy is essentially unchanged
+(no-harm check), and (3) the token/latency multiplier is modest and concentrated
+on questions that actually triggered a zoom. If control accuracy *drops*, your
+zoom prompt is over-eager and cropping away needed global context — a real,
+reportable failure mode worth writing up. The exact numbers above are
+illustrative shape, not targets; report whatever your set produces.
+
+Optional deepening if you have time: sweep `max_zoom_steps` $\in \{0,1,2,3\}$ and
+plot accuracy vs. steps (0 collapses to the baseline), or ablate the upscale
+target size to show that under-upscaling the crop erases the gain.
+
+## How to run and test
+
+```bash
+# one-time setup
+cp .env.example .env            # then put your key in .env — never commit it
+uv sync                          # or: pip install -e .
+
+# unit tests (no API calls, no cost)
+pytest tests/
+
+# the ablation over the full question set
+python -m eval.run_eval --data data/questions.jsonl --conditions zoom no_zoom
+python -m eval.report  --runs runs/latest        # prints the comparison table
+```
+
+`tests/test_coordinates.py` should cover normalized↔pixel conversion, clamping at
+the borders, rejection of inverted/zero-area boxes, and padding math.
+`tests/test_image_ops.py` should crop a synthetic image with a known marker (e.g.
+a white square at a known location) and assert the crop contains it and the
+upscale hits the target size — all offline, so the test suite costs nothing and
+runs on CPU.
+
+**Security & hygiene.** The model output here selects a *crop region*, not code
+or a shell command, so the blast radius is small — but still validate every tool
+argument (coordinates in range, well-formed box) before touching Pillow, and
+treat an out-of-range or malformed request as a caught, model-visible error, not
+a crash. Keep the API key in `.env` (ship only `.env.example`), never log the key,
+and if you expose the thin HTTP endpoint, cap image size/count and don't echo
+user images back to other sessions.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** All cropping, upscaling, and encoding is local Pillow work; no
+  GPU is involved at any point. This matches the course's default —
+  CPU + hosted API — with no exception for this week.
+- **One hosted, vision-capable LLM API key** (OpenAI / Anthropic / Azure OpenAI /
+  Bedrock, or any small open multimodal model behind an API). The zoom condition
+  makes a few extra calls per question, so expect it to cost a small multiple of
+  the baseline — still a few dollars total for an ~80-question set, well within
+  the course's under-\$50 target.
+- **No Docker, no database, no paid GPU** for this week. Keep your image set
+  modest (git-ignore large binaries; commit only `questions.jsonl` and small
+  samples) so the repo stays light.

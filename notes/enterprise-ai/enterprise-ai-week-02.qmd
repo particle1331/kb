@@ -1,0 +1,451 @@
+---
+id: enterprise-ai-week-02
+title: EAI02. PII Redaction + Immutable Audit Log
+status: active
+source_path: enterprise-ai/week02.md
+---
+# EAI02. PII Redaction + Immutable Audit Log
+
+- **Course:** [Enterprise AI Engineering](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Compliance isn't "did we do the right thing," it's "can we prove we did," after
+the fact, without re-running anything. This week builds a pipeline that redacts
+PII before it reaches the LLM and reversibly reconstructs it in the response,
+alongside an append-only audit log recording every request, redaction, and
+decision. What happened and why for a past request is reconstructed from the
+audit log alone, with no access to the original live request. Compliance
+becomes a provable, after-the-fact-checkable property rather than a policy
+statement.
+
+The shift in mindset this week is from *doing* to *proving*. A pipeline that
+redacts PII correctly but keeps no durable, tamper-evident record is worthless
+to an auditor six months later: they can't re-run last quarter's traffic, and
+your word that "it worked" is not evidence. So you build two things that must
+hold each other honest — a redaction layer that never lets raw PII reach the
+model or the logs, and an append-only ledger that lets a third party
+reconstruct any past request's handling and *detect* if anyone edited the
+record. The deliverable is the reconstruction itself: given only the log, prove
+what happened.
+
+## Prerequisites
+
+- **Service basics:** you can build a small HTTP service, wire up a hosted LLM API
+  key, and run a container.
+- **No prior week required.** Week 1's RBAC-gated agent is the natural host to
+  drop this pipeline into (redact at the same boundary you authorize at), but
+  this week stands alone.
+- **Conceptual comfort with:** cryptographic hashes as one-way, collision-
+  resistant fingerprints (SHA-256 level — you *use* a hash, you don't implement
+  one); symmetric encryption at the "I can call `encrypt`/`decrypt` with a key
+  from an env var" level; and regular expressions for the deterministic slice of
+  detection.
+- **Tooling:** Python 3.11+, `git`, a package manager (`uv` recommended), and
+  Docker. One hosted LLM API key (OpenAI/Anthropic/Azure OpenAI/Bedrock — any).
+
+## What you'll be able to do by the end
+
+- Detect PII in free text with a **layered detector** (deterministic patterns +
+  an optional NER model) and reason about its precision/recall tradeoffs.
+- **Reversibly pseudonymize** PII: replace each entity with a stable token,
+  store the mapping in an encrypted vault, and reconstruct the original in the
+  model's response — without the original ever touching the LLM or the log.
+- Distinguish **reversible** from **irreversible** redaction and pick correctly
+  per field.
+- Build an **append-only, hash-chained audit log** and *prove* tamper-evidence:
+  any edit, reorder, or deletion of a past record is detectable.
+- Reconstruct "**what happened and why**" for an arbitrary past request from the
+  log alone — the week's headline check.
+
+## Mental model: two ledgers that distrust each other
+
+Hold two objects in mind. The **vault** is the only place raw PII lives; it is
+encrypted at rest and never leaves your trust boundary. The **audit log** is a
+record auditors can read; it must contain *enough to explain every decision*
+while containing *no raw PII at all*. The tension between them is the whole week:
+the log must be rich enough to reconstruct what happened, yet it can only ever
+reference PII by token, never by value. If you ever find yourself about to write
+a real email address into the log, you've made a mistake the audit is
+specifically designed to catch.
+
+A useful test for every field you're about to log: *"If this file leaked
+tomorrow, is anyone's personal data exposed?"* If yes, it belongs in the
+encrypted vault as ciphertext or a token — never in the log as plaintext.
+
+## Key concepts & definitions
+
+- **PII (personally identifiable information).** Data that identifies a person:
+  names, emails, phone numbers, national IDs, addresses, account numbers. Some
+  is structured (matches a pattern), some is contextual (a name only
+  identifiable as a name from surrounding words).
+- **Redaction vs. pseudonymization.** *Redaction* removes information
+  (`[REDACTED]`) — irreversible. *Pseudonymization* replaces it with a token
+  (`<PERSON_1>`) whose mapping is stored separately — reversible if and only if
+  you hold the mapping.
+- **Reversible pseudonymization.** Each detected entity → a stable token; the
+  `token → ciphertext(original)` mapping lives in the vault. The LLM sees only
+  tokens; on the way back, tokens in the response are swapped for decrypted
+  originals. This lets the model do useful work ("email the customer") without
+  ever seeing the customer's real address.
+- **Irreversible redaction.** For fields you must *never* be able to recover
+  (e.g. a raw password accidentally pasted in), replace with a fixed sentinel
+  and store *nothing* recoverable — not even a token.
+- **Token vault.** An encrypted store mapping tokens to originals. Protected by a
+  symmetric key held outside the code (env var / secrets manager). Losing the key
+  means the mapping is unrecoverable — which is the point for deleted data.
+- **Audit log / append-only.** A sequence of records where the only permitted
+  operation is *append*. No update, no delete. Enforced structurally (see hash
+  chaining), not just by policy.
+- **Tamper-evidence.** You cannot make edits *impossible* on a normal disk, but
+  you can make any edit *detectable*. A verifier that walks the log will fail at
+  the exact record where history was altered.
+- **Hash chaining.** Each record embeds the hash of the previous record, so the
+  records form a linked chain (a minimal blockchain-without-consensus). Change
+  one record and every hash after it no longer matches.
+- **Provable-after-the-fact compliance.** The property that a disinterested third
+  party, given only the log, can both *reconstruct* handling and *verify* the
+  log wasn't altered — with no access to the original live request or your code.
+
+## The integrity math you'll implement
+
+The audit log is a chain of records $r_0, r_1, \dots, r_n$. Let $H$ be a
+cryptographic hash (SHA-256). Each record carries the hash of its predecessor:
+
+$$
+h_i = H\big(\,\text{payload}_i \,\Vert\, h_{i-1}\,\big), \qquad h_{-1} = h_{\text{genesis}}
+$$
+
+where $\Vert$ is a canonical, unambiguous concatenation (serialize the payload
+deterministically — sorted keys, fixed encoding — so the same record always
+hashes identically) and $h_{\text{genesis}}$ is a fixed public constant that
+anchors the chain.
+
+**Why this gives tamper-evidence.** Suppose an adversary edits record $r_k$ into
+$r_k'$ with $r_k' \neq r_k$. By collision resistance of $H$,
+$H(\text{payload}_k' \Vert h_{k-1}) \neq h_k$ with overwhelming probability. To
+keep the stored chain internally consistent they must recompute $h_k'$, which
+changes the input to $h_{k+1}$, and so on — they must rewrite *every* record from
+$k$ to $n$. A **verifier** recomputes each $h_i$ from scratch and compares:
+
+$$
+\textsf{verify}(r_0,\dots,r_n) = \bigwedge_{i=0}^{n} \Big[\, h_i \stackrel{?}{=} H(\text{payload}_i \Vert h_{i-1}) \,\Big]
+$$
+
+The first index where this fails localizes the tampering. This does not stop an
+attacker who controls the whole file from rebuilding a fresh consistent chain —
+for that you'd anchor $h_n$ externally (periodically publish the latest hash to a
+place you don't control, or sign each head with a key the writer doesn't hold).
+Note that dependency as a stretch goal; the in-repo chain gives you *detection of
+edits*, which is the week's claim.
+
+**Determinism is load-bearing.** If serialization isn't canonical, an honest
+re-verification can fail (two encodings of the "same" record hash differently).
+Pin a canonical form and test that `serialize` is stable across runs.
+
+## What you're building & how it's organized
+
+A small service: text goes in, redacted text goes to the LLM, the response is
+reconstructed, and every step is logged to an append-only chain. Everything below
+is yours to build from the stubs — nothing here is a finished implementation.
+
+```
+week02/
+├── README.md
+├── pyproject.toml
+├── docker-compose.yml          # the redaction service + a persistent log volume
+├── Dockerfile
+├── .env.example                # LLM_API_KEY=, VAULT_KEY=  (never commit .env)
+├── src/
+│   └── pii_week02/
+│       ├── __init__.py
+│       ├── detect.py           # PiiDetector: regex layer + optional NER layer
+│       ├── redact.py           # tokenize/detokenize against the vault
+│       ├── vault.py            # encrypted token <-> original store
+│       ├── audit.py            # append-only hash-chained log + verifier
+│       ├── pipeline.py         # orchestration: detect -> redact -> LLM -> reconstruct -> log
+│       ├── llm.py              # thin hosted-API client (sees redacted text only)
+│       └── service.py          # HTTP endpoint wrapping the pipeline
+├── tools/
+│   ├── reconstruct.py          # rebuild "what happened & why" from the log ALONE
+│   └── verify_chain.py         # walk the chain, report first broken link (if any)
+├── data/                       # log file + vault (git-ignored)
+└── tests/
+    ├── test_detect.py
+    ├── test_redact_roundtrip.py
+    ├── test_audit_chain.py
+    └── test_no_pii_in_log.py
+```
+
+### Stub interfaces
+
+Signatures and docstrings only — bodies are `...`/`# TODO`. Fill them in.
+
+```python
+from dataclasses import dataclass
+from enum import Enum
+
+class PiiType(str, Enum):
+    EMAIL = "EMAIL"
+    PHONE = "PHONE"
+    PERSON = "PERSON"
+    NATIONAL_ID = "NATIONAL_ID"
+    # TODO: extend as your detector grows
+
+@dataclass(frozen=True)
+class PiiSpan:
+    """One detected entity: its type and its [start, end) char offsets."""
+    type: PiiType
+    start: int
+    end: int
+    reversible: bool  # True -> vault + token; False -> irreversible sentinel
+
+class PiiDetector:
+    def detect(self, text: str) -> list[PiiSpan]:
+        """Return non-overlapping spans. Layer detectors: deterministic regex
+        for structured PII (email/phone/ID), then an optional NER pass for
+        contextual PII (PERSON). Resolve overlaps deterministically."""
+        ...  # TODO: regex layer -> NER layer -> merge/dedupe spans
+```
+
+```python
+@dataclass(frozen=True)
+class RedactionResult:
+    redacted_text: str            # tokens in place of PII; safe to send to the LLM
+    token_map_id: str             # handle into the vault for this request
+    spans: list[PiiSpan]          # what was found (types + offsets, NOT values)
+
+class Redactor:
+    def __init__(self, detector: PiiDetector, vault: "Vault") -> None: ...
+
+    def redact(self, text: str) -> RedactionResult:
+        """Detect PII; for each reversible span mint a stable token (e.g.
+        <EMAIL_1>) and store token->ciphertext(original) in the vault; for each
+        irreversible span substitute a fixed sentinel and store nothing
+        recoverable. Return text safe to log/send."""
+        ...  # TODO
+
+    def reconstruct(self, text_with_tokens: str, token_map_id: str) -> str:
+        """Swap every reversible token in an LLM response back to its original
+        by decrypting the vault entry. Unknown tokens are left as-is."""
+        ...  # TODO
+```
+
+```python
+class Vault:
+    """Encrypted token <-> original store. Symmetric key comes from VAULT_KEY;
+    it is never written to disk in plaintext and never enters the audit log."""
+
+    def put(self, token_map_id: str, token: str, original: str) -> None:
+        """Encrypt `original` and store under (token_map_id, token)."""
+        ...  # TODO: encrypt-then-store
+
+    def get(self, token_map_id: str, token: str) -> str | None:
+        """Decrypt and return the original, or None if absent (e.g. deleted)."""
+        ...  # TODO
+```
+
+```python
+@dataclass(frozen=True)
+class AuditRecord:
+    seq: int
+    ts: str                       # ISO-8601 UTC
+    event: str                    # "request" | "redaction" | "llm_call" | "decision"
+    payload: dict                 # PII-FREE: token ids, span types/offsets, model id...
+    prev_hash: str
+    hash: str
+
+class AuditLog:
+    """Append-only, hash-chained. The only mutating method is `append`."""
+
+    GENESIS = "0" * 64
+
+    def append(self, event: str, payload: dict) -> AuditRecord:
+        """Serialize (payload, prev_hash) canonically; hash to get this record's
+        hash; append. MUST reject any payload that fails the no-PII check."""
+        ...  # TODO: canonical serialize -> H(payload || prev_hash) -> append
+
+    def verify(self) -> tuple[bool, int | None]:
+        """Recompute the whole chain. Return (ok, first_bad_seq). first_bad_seq
+        is None when ok is True."""
+        ...  # TODO
+```
+
+Note what the `AuditRecord.payload` may and may not contain: token ids, span
+*types* and *offsets*, model name, latency, a decision label — never a raw email,
+name, or the pre-redaction text.
+
+## How to build it — milestones
+
+1. **Detector.** Start with regex for email/phone/national-ID (high precision).
+   Add an optional NER pass (a small local model such as a spaCy pipeline, or a
+   hosted call) for `PERSON`. Merge layers; resolve overlaps deterministically.
+   Do **not** send raw text to a hosted detector if that would itself leak PII —
+   prefer local NER, or accept that hosted detection is a trust decision to note.
+2. **Vault.** Wrap symmetric encryption with a key from `VAULT_KEY`. `put`
+   encrypts, `get` decrypts. Never log the key or plaintext. Missing key → hard
+   fail at startup, not a silent fallback.
+3. **Redactor.** Tokenize reversible spans (`<EMAIL_1>`, stable within a
+   request), sentinel the irreversible ones, and stash mappings in the vault.
+   Implement `reconstruct` as the inverse over LLM output.
+4. **Audit log.** Canonical serialization first (sorted keys, fixed encoding),
+   then the hash chain, then `append` (append-only — no update/delete method
+   exists), then `verify`. Add a **no-PII guard** in `append` that rejects
+   payloads containing anything that looks like raw PII.
+5. **Pipeline.** Orchestrate: log `request` (redacted) → `redaction` (spans, token
+   ids) → `llm_call` (model id, redacted-prompt hash) → reconstruct → `decision`.
+   The LLM client only ever receives redacted text.
+6. **Service + Docker.** Expose one endpoint; `docker compose up` runs the
+   service with a persistent volume for `data/` (log + vault). Confirm the log
+   survives a container restart.
+7. **Tools.** `tools/reconstruct.py` and `tools/verify_chain.py` — the artifact.
+
+## Checkable artifact — Compliance reconstruction & tamper-evidence
+
+Three checks together demonstrate the abstract's claim. Each runs from the
+command line against a log/vault produced by real traffic through the pipeline.
+
+**A. Reconstruct "what happened and why" from the log alone**
+(`tools/reconstruct.py`). Given a request id or sequence range, and *only* the
+audit log file (the script must not touch `service.py`, replay the request, or
+read live state), emit a human-readable narrative: request received → these PII
+types were detected at these offsets → redacted to these tokens → this model was
+called → this decision was returned. It may resolve tokens to originals *only* if
+explicitly given vault access, and must clearly mark when it does.
+
+- *Methodology:* parse records by `seq`; join `redaction`/`llm_call`/`decision`
+  events for the same request; render as ordered prose.
+- *Expected shape of result:* a short report per request, e.g.
+
+  ```text
+  req 42 @ 2026-08-31T10:04:11Z
+    detected: EMAIL @[18,37], PERSON @[0,11]   (values not in log)
+    redacted -> "<PERSON_1> ... <EMAIL_1>"; tokens minted: 2
+    llm: gpt-x; redacted-prompt-hash 9f3c...; latency 812ms
+    decision: answered; response reconstructed (2 tokens re-expanded)
+  ```
+
+  Crucially: this reads coherently with **no raw PII present** in the log, and a
+  reviewer who never saw the original request understands exactly what happened.
+
+**B. Reversible round-trip** (`test_redact_roundtrip.py` + a CLI demo). For a
+batch of inputs containing known PII: `redact` then `reconstruct` must return the
+original text exactly, while the intermediate `redacted_text` contains **zero**
+original PII substrings.
+
+- *Expected shape of result:* 100% exact round-trip on reversible spans; a report
+  line per case confirming `original_pii not in redacted_text`. Irreversible
+  spans must **not** round-trip (recovery returns the sentinel, proving the vault
+  holds nothing for them).
+
+**C. Tamper-evidence** (`tools/verify_chain.py` + `test_audit_chain.py`).
+`verify` on an untouched log returns `(True, None)`. Then mutate one historical
+record's payload on disk and re-run: it must return `(False, k)` pointing at the
+first broken link.
+
+| log state | `verify()` result |
+| --- | --- |
+| untouched | `(True, None)` |
+| record $k$ edited | `(False, k)` |
+| record deleted / reordered | `(False, ·)` at the first inconsistency |
+
+- *Expected shape of result:* a table like the above in your run output, plus the
+  `test_no_pii_in_log.py` assertion that scanning the entire log for known PII
+  patterns finds nothing. That "no PII anywhere in the log, yet full
+  reconstruction is possible" pairing is the week's headline result.
+
+## How to run & test
+
+CPU-only. One hosted LLM key; Docker for the service + persistent log.
+
+```bash
+# from within courses/enterprise-ai/week02/
+cp .env.example .env                 # fill LLM_API_KEY and VAULT_KEY; never commit .env
+uv sync                              # or: pip install -e .
+
+docker compose up --build            # runs the redaction service + persistent data/ volume
+
+# drive some traffic through the endpoint (curl / a small client), then:
+uv run python tools/verify_chain.py           # -> (True, None) on an honest log
+uv run python tools/reconstruct.py --req 42   # narrative from the LOG ALONE
+uv run pytest
+```
+
+What the tests assert (mechanism, not just "it ran"):
+
+- `test_detect.py`: known emails/phones/IDs are found at the right offsets;
+  non-PII is left alone; overlap resolution is deterministic.
+- `test_redact_roundtrip.py`: reversible spans round-trip exactly; original PII
+  never appears in `redacted_text`; irreversible spans do not recover.
+- `test_audit_chain.py`: `append` is the only mutator; `verify` passes on an
+  honest chain and localizes a single-record edit; deletion/reorder is caught.
+- `test_no_pii_in_log.py`: scanning the full serialized log with the detector's
+  own patterns yields zero matches.
+
+## Security practice (non-negotiable this week)
+
+- **PII never in the clear anywhere durable.** Only the vault holds originals, as
+  ciphertext. The log holds tokens, types, and offsets — never values.
+- **Key hygiene.** `VAULT_KEY` and `LLM_API_KEY` come from the environment, never
+  hard-coded, never logged, never committed. Ship `.env.example` with empty
+  placeholders; keep real `.env` git-ignored. Missing key = startup failure.
+- **Redact before the boundary.** The LLM client must be structurally incapable
+  of seeing pre-redaction text — pass it `RedactionResult.redacted_text` only.
+- **Append-only in the type system, not just in spirit.** `AuditLog` exposes no
+  update/delete method; deletion of user data (a later week) happens by dropping
+  the *vault* entry, which leaves the log's tokens dangling but intact — the
+  record that something happened survives, the PII does not.
+- **Detector trust boundary.** If you use a *hosted* NER model, note that you're
+  sending raw text to a third party to find PII — a real tradeoff to document, or
+  avoid by keeping detection local.
+
+## Exercises (optional)
+
+- **External anchoring.** Periodically write the chain head $h_n$ to somewhere the
+  service can't rewrite (append to a separate signed file, or print it to an
+  operator log) and have `verify` cross-check it — closing the "attacker rewrote
+  the whole file" gap.
+- **Signed records.** Sign each record's hash with a key the writer process
+  doesn't hold, so even a full-file rewrite is detectable.
+- **Consistent tokens across requests.** Make `<EMAIL_1>` for the same address
+  stable across requests (deterministic keyed hash → token) so analytics can join
+  on identity without ever seeing it.
+- **Right-to-delete dry run.** Given a subject, delete their vault entries and
+  show reconstruction now yields tokens with `value unavailable (deleted)` while
+  the chain still verifies — previewing Week 8.
+
+## References
+
+- NIST SP 800-122 — guidance on protecting the confidentiality of PII (read for
+  the definitions and the redaction/de-identification framing).
+- Any SHA-256 / hash-chain explainer — for the chaining intuition; you only need
+  `hashlib`, not a from-scratch hash.
+- Your chosen crypto library's docs (e.g. `cryptography`'s Fernet) — for
+  authenticated symmetric encryption in the vault.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. Regex detection is free; a small local NER model (e.g.
+  a spaCy pipeline) runs comfortably on a laptop CPU. No GPU helps here.
+- **Cost:** a few dollars — one hosted LLM API key for the pipeline's model call,
+  well within the course's under-\$50 budget. Detection can be \$0 if kept local.
+- **Subscriptions / secrets:** one hosted LLM key (OpenAI/Anthropic/Azure
+  OpenAI/Bedrock — any). Docker required for the service and its persistent log
+  volume. Keep secrets in `.env` (git-ignored) with a committed `.env.example`;
+  never commit a real key or the vault key.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic PII request stream, append-only SQLite/JSONL audit store, and post-hoc reconstruction script.
+- **Inspect or write yourself:** Reversible token-vault PII redaction (`[PERSON_1]` → encrypted mapping outside LLM context) and hash-chained / append-only audit log entries proving tamper-evidence.
+- **Break on purpose:** Modify 1 byte of a historical audit log row and run your verifier (confirm hash-chain breaks immediately), and test reconstruction of a past decision *using only the audit log* with the live service turned off.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Microsoft Presidio Docs, [*PII Detection & Anonymization Architecture*](https://microsoft.github.io/presidio/).
+- NIST SP 800-92, *Guide to Computer Security Log Management* (summary).
+
+**Canonical paper / spec (optional 10-min check):**
+- Certificate Transparency / Merkle-hash append-only log pattern — core tamper-evident audit primitive.

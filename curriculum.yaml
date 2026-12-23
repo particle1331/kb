@@ -1,172 +1,43 @@
-# Each school's start is independent. Entries without a title resolve to
-# collections/<id>.yaml; entries with a title and question are outlines.
 schools:
-  - id: systems
-    title: Computer Systems
-    purpose: Diagnose, scale and secure data-intensive services.
-    start: performance-engineering
+- id: ai-engineering
+  title: AI Engineering in 100 Weeks — Agent-Era Mastery Edition
+  purpose: A 100-week, mechanism-first curriculum designed to build **deep, durable foundational intuition** across the entire
+    modern AI engineering stack — from information theory, autograd, transformers, GPU rooflines, and post-training (SFT/PPO/DPO/GRPO)
+    to retrieval, agents, evaluation, interpretability, multimodal/diffusion models, distributed systems, security, and AI
+    unit economics.
+  start: phase-01
+  paths:
+  - title: Sequential 100-Week Roadmap
+    outcome: A 100-week, mechanism-first curriculum designed to build **deep, durable foundational intuition** across the
+      entire modern AI engineering stack — from information theory, autograd, transformers, GPU rooflines, and post-training
+      (SFT/PPO/DPO/GRPO) to retrieval, agents, evaluation, interpretability, multimodal/diffusion models, distributed systems,
+      security, and AI unit economics.
     courses:
-      - id: performance-engineering
-        code: SYS101
-      - id: computer-architecture
-        code: SYS102
-        title: Computer Architecture
-        question: How do cache locality, SIMD and memory bandwidth constrain a loop?
-      - id: operating-systems
-        code: SYS103
-        title: Operating Systems
-        question: What do processes, virtual memory and the scheduler do during a request?
-      - id: python-runtime-and-concurrency
-        code: SYS104
-        title: Python Runtime and Concurrency
-        question: When should a workload use async I/O, threads or processes?
-      - id: networking
-        code: SYS105
-        title: Networking
-        question: Where is time spent across DNS, TCP, TLS and HTTP?
-      - id: database-internals
-        code: SYS201
-        title: Database Internals
-        question: How do indexes, query plans, WAL and MVCC affect a read/write workload?
-      - id: distributed-systems
-        code: SYS202
-        title: Distributed Systems
-        question: Which invariants survive retries, replica lag and leader failure?
-      - id: streaming-data-pipelines
-        code: SYS203
-        title: Streaming and Data Pipelines
-        question: How do replay, late events and duplicates affect a materialized feature?
-      - id: applied-security
-        code: SYS204
-        title: Applied Security and Tenant Isolation
-        question: How do we preserve tenant isolation across APIs, caches, jobs and storage?
-      - id: reliability-and-capacity
-        code: SYS205
-        title: Reliability and Capacity Planning
-        question: What workload, SLO and failure assumptions justify a capacity budget?
-
-  - id: machine-intelligence
-    title: Machine Intelligence
-    purpose: Understand, adapt and serve language models.
-    start: neural-computation
+    - id: phase-01
+      code: AI01
+    - id: phase-02
+      code: AI02
+    - id: phase-03
+      code: AI03
+    - id: phase-04
+      code: AI04
+    - id: phase-05
+      code: AI05
+    - id: phase-06
+      code: AI06
+    - id: phase-07
+      code: AI07
+    - id: phase-08
+      code: AI08
+    - id: phase-09
+      code: AI09
+    - id: phase-10
+      code: AI10
+    - id: sabbatical-retrospective
+      code: AI11
+  - title: Optional Electives (Weeks 101–133)
+    outcome: Optional specializations, deeper implementation labs, and deduplicated security/classic-RL guides stored in [optional_electives/](optional_electives/README.md).
+      Pick any week on demand.
     courses:
-      - id: neural-computation
-        code: ML101
-      - id: transformer-architecture
-        code: ML102
-      - id: training-dynamics
-        code: ML105
-      - id: modern-llm-architectures
-        code: ML104
-      - id: small-scale-pretraining
-        code: ML201
-      - id: autoregressive-inference
-        code: ML103
-        title: Autoregressive Inference
-        question: How do prefill, decode and KV caching change time and memory costs?
-      - id: supervised-fine-tuning
-        code: ML202
-        title: SFT, LoRA and QLoRA
-        question: When does tuning a small model beat a strong prompting baseline on held-out tasks?
-      - id: distillation
-        code: ML203
-        title: Distillation
-        question: What does a student gain from teacher outputs, logits or its own sampled trajectories?
-      - id: preference-learning
-        code: ML204
-        title: Preference Learning and RL
-        question: How do preference pairs and verifiable rewards change a policy differently?
-      - id: gpu-computing
-        code: ML205
-        title: GPU Computing
-        question: Can a roofline estimate explain the measured limit of an attention or matmul kernel?
-      - id: inference-engines
-        code: ML206
-        title: Inference Engines
-        question: Under real concurrency, which of batching, paging, quantization and speculation pays off?
-      - id: distributed-ml
-        code: ML207
-        title: Distributed ML
-        question: Which parallelism strategy fits a model's memory and communication budget?
-      - id: model-research
-        code: ML301
-        title: Model Research
-        question: What controlled experiment would distinguish competing explanations of a model behavior?
-
-  - id: agentic-systems
-    title: Agentic Systems
-    purpose: Isolate the contribution of tools, harnesses, memory and model weights.
-    start: agent-execution-and-evaluation
-    courses:
-      - id: agent-execution-and-evaluation
-        code: AG101
-      - id: context-engineering
-        code: AG102
-        title: Context Engineering
-        question: Which observations should be kept, summarized or retrieved under a fixed budget?
-      - id: agent-tools-and-environments
-        code: AG103
-        title: Tools and Environments
-        question: Which typed tools and permissions make a task easier to solve and verify safely?
-      - id: agent-memory-and-skills
-        code: AG104
-        title: Memory and Skills
-        question: When does reusing a previous procedure help, and when does it import a stale assumption?
-      - id: specialized-agent-harnesses
-        code: AG201
-        title: Specialized Agent Harnesses
-        question: Can typed dataset tools, bounded execution and statistical checks beat a generic analysis loop on unseen datasets with the same model and budget?
-      - id: planning-and-test-time-compute
-        code: AG202
-        title: Planning and Test-Time Compute
-        question: When does verifier-guided search outperform one longer attempt at equal cost?
-      - id: multi-agent-coordination
-        code: AG203
-        title: Multi-Agent Coordination
-        question: Does delegation help when workers share model failure modes and a common budget?
-      - id: durable-agent-execution
-        code: AG204
-        title: Durable Execution
-        question: Can a long-running analysis resume after interruption without repeating side effects?
-      - id: agent-evaluation-science
-        code: AG301
-        title: Evaluation Science
-        question: How do verifier quality, sampling variability and task drift affect an apparent improvement?
-      - id: harness-optimization
-        code: AG302
-        title: Automated Harness Optimization
-        question: Can search over bounded harness settings outperform manual selection without overfitting the development tasks?
-      - id: self-improving-agents
-        code: AG303
-        title: Self-Improving Agents
-        question: Can a data-analysis agent learn a reusable procedure from development failures that improves held-out success at a fixed budget?
-      - id: learning-from-trajectories
-        code: AG304
-        title: Trajectory Learning
-        question: How do prompt, memory, tool or harness changes compare with updating weights from checked trajectories?
-
-  - id: game-ai
-    title: Game AI & Reinforcement Learning
-    purpose: Explore how simple rules and learning produce playable behavior.
-    start: classical-game-ai
-    courses:
-      - id: classical-game-ai
-        code: AI101
-      - id: game-search-and-planning
-        code: AI102
-        title: Search and Planning
-        question: When do A*, minimax or Monte Carlo tree search find better moves under a time budget?
-      - id: sequential-decisions
-        code: AI103
-      - id: tabular-rl
-        code: AI201
-      - id: deep-rl
-        code: AI202
-      - id: multi-agent-learning
-        code: AI203
-        title: Multi-Agent Learning
-        question: Which coordination behaviors emerge from self-play and shared rewards?
-      - id: artificial-life
-        code: AI204
-        title: Artificial Life
-        question: What patterns persist when creatures reproduce, mutate and compete for resources?
+    - id: optional-electives
+      code: AI12

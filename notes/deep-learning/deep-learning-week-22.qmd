@@ -1,0 +1,107 @@
+---
+id: deep-learning-week-22
+title: DL22. Vision-Language Models & Multimodal Architecture Foundations
+status: active
+source_path: deep-learning/week22.md
+---
+# DL22. Vision-Language Models & Multimodal Architecture Foundations
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 7 — Understanding & Frontier Modalities
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Once you deeply understand the text-only transformer residual stream, modern **Vision-Language Models (VLMs)** are shockingly simple at their core: **turn an image into a sequence of patch embeddings, project them into the LLM's exact token-embedding dimension $d_{\text{model}}$, and concatenate them right alongside text tokens**. Every failure mode you see in production multimodal apps — misreading tiny chart labels, hallucinating object counts, blowing up token bills on high-res PDFs, and struggling with spatial geometry — traces directly back to three architectural choices: **patch size**, **vision-to-language connector**, and **resolution tiling**. This week unpacks ViT, CLIP/SigLIP alignment, LLaVA-style projection, dynamic high-res tiling (AnyRes), and native multimodal tokenization, then runs an empirical probe showing how resolution and patch count control both accuracy and token cost.
+
+## Prerequisites
+
+- [Foundations Week 1–2 (Attention & Transformer Block)](../foundations/week01.md) and [AI Apps Week 16 (Cross-Modal Retrieval)](../ai-apps/week16.md) conceptually.
+
+## Concepts and theory
+
+### 1. Vision Transformers (ViT): Images Are Just Patch Sequences
+
+A Vision Transformer converts an image $\mathbf{I} \in \mathbb{R}^{H \times W \times 3}$ into a sequence of tokens by slicing it into non-overlapping $P \times P$ patches (typically $P = 14$ or $P = 16$):
+
+$$
+N_{\text{patches}} = \frac{H}{P} \times \frac{W}{P}.
+$$
+
+Each flattened patch ($\mathbb{R}^{3P^2}$) passes through a single linear projection (equivalently a `Conv2d(3, d_v, kernel_size=P, stride=P)`) to become a patch embedding, gets a 2D positional embedding added, and runs through a standard **bidirectional** transformer encoder!
+- For a $336 \times 336$ image with $P=14$: $N_{\text{patches}} = 24 \times 24 = \mathbf{576\text{ visual tokens}}$.
+- **Immediately visible consequence:** A tiny 8-pixel font character inside a $14 \times 14$ patch (especially after downsampling a $2000\text{px}$ screenshot down to $336\text{px}$!) gets blurred into unreadable mush before the LLM ever sees it.
+
+### 2. Why VLMs Start From Contrastive Vision Encoders (CLIP / SigLIP)
+
+Why don't most VLMs plug raw patches directly into a text LLM? Because a pretrained **CLIP** or **SigLIP** vision encoder has already been trained on billions of `(image, caption)` pairs with a contrastive objective so its patch features are **already semantically aligned with language**:
+
+- **CLIP loss (InfoNCE):** Softmax cross-entropy over an $N \times N$ batch similarity matrix (requires huge batch sizes for hard negatives).
+- **SigLIP loss (Sigmoid):** Treats every `(image_i, text_j)` pair as an independent binary logistic problem ($+1$ on diagonal, $-1$ off-diagonal) — decoupling quality from massive batch sizes and producing stronger dense visual features (used by PaliGemma, Qwen2-VL, LLaVA-OneVision, etc.).
+
+### 3. The Three VLM Architecture Families
+
+| Family | How Visual Features Enter the LLM | Tradeoff |
+|---|---|---|
+| **1. Projection Connector (LLaVA / Qwen-VL / InternVL)** | Pretrained ViT → 2-layer MLP (or pixel-shuffle downsampler) → concatenated into LLM input sequence | Simple, strong OCR/detail, dominates open & frontier models; visual token count grows with resolution |
+| **2. Cross-Attention / Resampler (Flamingo / Q-Former / Llama 3.2 Vision)** | Fixed $K$ learned query tokens cross-attend to ViT features (or cross-attention layers inside the LLM) | Bounded token count in LLM context, but compresses fine spatial/OCR details |
+| **3. Native Early-Fusion / Discrete Visual Tokens (Chameleon / Unified Models)** | Image quantized via VQ-VAE/tokenizer directly into discrete tokens in the same vocabulary | Clean unified generation + understanding, harder to train to match dedicated ViT perception |
+
+**Two-stage VLM training recipe (LLaVA pattern):**
+1. *Alignment pretraining:* Freeze both ViT and LLM; train *only* the tiny MLP projector on image-caption pairs so visual vectors speak the LLM's residual-stream language.
+2. *Visual instruction tuning:* Unfreeze the LLM (and often the ViT) and fine-tune on multimodal QA, OCR, chart, and reasoning data.
+
+### 4. Dynamic Resolution & Tiling (Why High-Res Screenshots Cost 1,500+ Tokens)
+
+Fixed $336 \times 336$ ViTs fail on tall receipts, dense PDFs, and wide dashboards. Modern VLMs solve this in two ways:
+- **AnyRes / Dynamic Tiling (LLaVA-NeXT, InternVL):** Slice a high-res image into a grid of $336\times 336$ tiles *plus* one downsampled global thumbnail, encode each tile with the ViT, and concatenate all visual tokens.
+- **Native Dynamic Resolution with 2D RoPE (Qwen2-VL / NaViT):** Drop fixed square resizing completely; pack variable aspect-ratio patch grids directly using **2D-RoPE** and merge $2\times 2$ adjacent patches into 1 token before the LLM.
+
+**The cost/accuracy equation:** Doubling image width and height multiplies visual tokens by **$4\times$** — directly inflating prefill FLOPs, KV-cache VRAM, and API token bills! That is why [AI Apps Week 5 (DOM vs. Pixels)](../ai-apps/week05.md) and [Elective Guide 9 (Agentic Zoom)](../optional_electives/week105.md) matter so much in practice.
+
+### 5. Why VLMs Still Fail Predictably
+
+- **Language prior override:** When visual evidence is slightly ambiguous (e.g., a 6-finger hand, an edited familiar logo, or a tricky chart), the LLM's strong text prior overrides the visual tokens ("hallucination by prior").
+- **Patch-boundary blur & counting:** Object counting and fine spatial geometry ("is A left of B?") degrade when objects span awkward patch boundaries or get downsampled.
+- **Cross-modal prompt injection:** Text rendered *inside* an image (e.g. white text on a screenshot) enters the exact same residual stream as text instructions — making images an indirect prompt-injection vector!
+
+## What you will build & measure
+
+Two compact, runnable experiments that make multimodal mechanics concrete (no massive GPU required):
+
+1. **Patch-Grid & Token-Budget Simulator + ViT Linear Probe (CPU/Colab):**
+   - Implement a tiny PyTorch `PatchEmbed` + `MLPProjector` + `AnyResTiler` that takes real images of different aspect ratios (a square photo, a tall receipt/PDF page, a wide UI screenshot) and computes exact visual token counts, prefill FLOP share, and pixel-per-patch resolution under fixed-336 vs. AnyRes tiling vs. 2×2 pixel-shuffle merging.
+   - Verify shape parity of concatenating projected visual tokens `(B, N_vis, d_model)` with text embeddings `(B, N_text, d_model)` and applying a **hybrid attention mask** (often bidirectional over image tokens, causal over generated text tokens!).
+2. **Resolution & Language-Prior Ablation (Hosted VLM API or Small Local VLM like Qwen2-VL-2B / Moondream):**
+   - Build a 24-item probe set across 3 buckets: (a) small-text OCR / chart values, (b) object counting, and (c) counter-intuitive images that contradict common text priors (e.g., a clock showing an unusual time, or an edited familiar sign).
+   - Run the exact same questions at **low resolution (256px)** vs. **high resolution (1024px / tiled)** and measure accuracy, visual token count, and latency per bucket.
+
+## Checkable artifacts
+
+- **Visual-token economics table (`vlm_token_budget.csv`):** Token counts and effective pixels-per-patch for fixed-res vs. AnyRes tiling vs. 2×2 patch merging across 3 aspect ratios.
+- **Resolution ablation report (`vlm_resolution_ablation.csv`):** Accuracy vs. token cost across OCR, counting, and prior-conflict buckets at low vs. high resolution — proving *which* tasks actually benefit from high-res tokens and which fail from language priors regardless of resolution.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Image resizing/tiling helper, synthetic chart/OCR/counting probe generator, VLM API/local runner, and accuracy-vs-token plotting.
+- **Inspect or write yourself (~45 lines):** `PatchEmbed` (`Conv2d` stride=$P$), the `2x2` spatial token-merger reshaping `(H_p, W_p, d) -> (H_p/2, W_p/2, 4d)`, the multimodal sequence concatenation `[text_pre, vis_tokens, text_post]`, and the exact visual-token count formula.
+- **Break on purpose:**
+  1. Downsample a dense chart image to `224×224` and watch OCR accuracy collapse while high-level scene description stays nearly unchanged.
+  2. Feed a counter-intuitive edited image (e.g., a standard object with an unexpected number/label) and document where the model's language prior overrides pixels.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face Blog, [*Vision Language Models Explained*](https://huggingface.co/blog/vlms) & [*Vision Language Models (Better, Faster, Stronger)*](https://huggingface.co/blog/vlms-2025) — clear visual walkthrough of ViT, CLIP/SigLIP, LLaVA projection, and dynamic resolution.
+- Jay Alammar / Maarten Grootendorst, *Visual Guides to Multimodal LLMs* — quick visual intuition for how image patches join text tokens.
+
+**Canonical papers (optional 10-min check):**
+- Dosovitskiy et al. (2020), [*An Image is Worth 16x16 Words (ViT)*](https://arxiv.org/abs/2010.11929) — skim Figure 1.
+- Liu et al. (2023), [*Visual Instruction Tuning (LLaVA)*](https://arxiv.org/abs/2304.08485) — skim Figure 1 and Section 3 (the 2-stage freeze/unfreeze recipe).
+- Zhai et al. (2023), [*Sigmoid Loss for Language Image Pre-Training (SigLIP)*](https://arxiv.org/abs/2303.15343) — skim Algorithm 1 (6 lines comparing softmax CLIP vs. sigmoid SigLIP).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU for patch/tiling simulator + hosted VLM API (or single GPU for local 2B VLM).
+- **Cost:** $0–$2.

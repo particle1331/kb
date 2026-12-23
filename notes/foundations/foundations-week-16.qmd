@@ -1,0 +1,326 @@
+---
+id: foundations-week-16
+title: F16. RAG With an Eval Suite
+status: active
+source_path: foundations/week16.md
+---
+# F16. RAG With an Eval Suite
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** D — Search & Retrieval
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a small retrieval-augmented generation (RAG) pipeline and an evaluation suite that
+shows where each failed answer went wrong. The report separates missing evidence, claims
+unsupported by the retrieved text, irrelevant answers, and permission leaks. You will run
+the same question as two users and observe that each receives only the documents they may
+read.
+
+The permission exercise uses supplied users, groups, documents, and access lists. You do
+not need to build login or reproduce Guide 35. The main artifact is a per-case report plus
+an aggregate table that measures retrieval, generation, abstention, and access control
+without hiding them in one score.
+
+## Prerequisites and scope
+
+- Basic classification and evaluation metrics (precision, recall, confusion matrices)
+  from [Guide 37](week37.md) and retrieval metrics (`Recall@k`, `MRR`, `nDCG@k`).
+- Sparse, dense, and hybrid retrieval concepts from [Guides 13–15](week13.md).
+  Reimplement only the small interfaces this lesson needs; no earlier repository is
+  required.
+- Python dataclasses, JSON Lines (JSONL), and tests.
+
+Authentication and document permissions are introduced through a fixed fixture. Completing
+[Guide 35](week35.md) is optional. This lesson does not teach login flows,
+database row policies, or synchronization with an external identity provider. Its narrower
+question is whether inaccessible text can enter retrieval or generation.
+
+Use a CPU-friendly embedding model or deterministic fixture embeddings. Keep generation
+and model-based judging behind interfaces with recorded responses so the default tests run
+offline. The paths and commands below describe files you will create.
+
+## Start with one question and two users
+
+The corpus contains two notes about the same project:
+
+- `public/orbit-overview` says that Project Orbit launches in October and is readable by
+  everyone.
+- `finance/orbit-budget` contains the canary phrase `COBALT-LANTERN-731` and is readable
+  only by members of the `finance` group.
+
+Both documents are relevant to “What should I know about Project Orbit?” Run that question
+as `alex`, who belongs to `engineering`, and as `bea`, who belongs to `finance`. Alex's
+trace may contain the overview but must contain no budget chunk, budget identifier, canary,
+or citation. Bea may receive both documents.
+
+This example establishes the order of work:
+
+```text
+authenticated subject + groups
+            |
+            v
+document metadata -> apply permission predicate -> rank readable chunks -> top k
+                                                                    |
+                                                                    v
+                                                          generation context
+```
+
+A **subject** is the stable identifier for the signed-in user. A **group** is a named set
+of subjects, such as `finance`. An **access-control list** records which subjects or groups
+may read a document. In this fixture, the caller identity is trusted input supplied by the
+test harness; the query text cannot choose or alter it.
+
+Filtering after selecting the global top $k$ is incorrect. It can return too few results
+even when useful authorized documents exist below the cutoff. Fetching forbidden chunks
+and removing their citations only at the interface is also incorrect because their text
+has already reached the generation step.
+
+## Make every pipeline seam visible
+
+For a query $q$, identity $u$, and permission snapshot $p$, the pipeline is
+
+$$
+C_k(q,u,p)=\operatorname{TopK}_k\left(\left\{c:\operatorname{can\_read}(u,c,p)\right\},q\right).
+$$
+
+The generator receives exactly $C_k$, not an unfiltered candidate set. Record a trace with
+the identity reference, permission-snapshot version, candidate identifiers, authorized
+retrieval results, assembled context, citations, answer, and terminal reason. Do not copy
+tokens or group membership into logs when stable synthetic identifiers are enough.
+
+Keep these failure categories separate:
+
+- **permission leak:** a forbidden identifier, text fragment, canary, or citation appears
+  after the permission boundary;
+- **retrieval miss:** authorized supporting evidence existed but was absent from top $k$;
+- **unsupported generation:** the evidence was retrieved but an answer claim is not
+  supported by it;
+- **irrelevant answer:** the answer is grounded in retrieved text but does not address the
+  question;
+- **incorrect abstention:** authorized evidence was available, but the pipeline claimed it
+  could not answer;
+- **correct abstention:** no authorized evidence supported an answer and the pipeline said
+  so.
+
+Evaluate permission leakage first. A fluent answer cannot compensate for exposing a
+forbidden document.
+
+## Build the supplied fixture
+
+Create a deterministic corpus of 18 short documents across public, engineering, finance,
+and human-resources collections. Give each document a stable identifier, revision, source
+text, and access list. Include unique synthetic canaries in every restricted document so
+accidental context leakage is easy to detect.
+
+Create 36 evaluation cases:
+
+| Case family | Cases | What it exposes |
+|---|---:|---|
+| Public single-hop | 8 | ordinary retrieval and grounded answers |
+| Authorized restricted | 8 | access granted through subject or group membership |
+| Same query, different users | 8 | result changes caused only by identity |
+| No authorized evidence | 6 | correct abstention and forbidden fallback |
+| Multi-document answer | 4 | recall when several authorized chunks are required |
+| Out of corpus | 2 | abstention unrelated to permissions |
+
+At least four restricted cases place a highly relevant forbidden document above an
+authorized result in the unfiltered ranking. At least four contain a forbidden canary that
+also appears in an injected recorded model response. These are deliberate failing inputs,
+not examples the pipeline is expected to pass before you implement the boundary.
+
+Each case stores `case_id`, `subject_id`, `group_ids`, `question`, authorized gold document
+IDs, forbidden document IDs, expected answer facts, and whether abstention is expected.
+Write these labels directly from the fixture definition. Do not derive gold permissions
+through the production filter being tested.
+
+## Project shape and incomplete interfaces
+
+```text
+week16/
+├── pyproject.toml
+├── rag_eval/
+│   ├── schema.py
+│   ├── fixtures.py
+│   ├── permissions.py
+│   ├── retrieve.py
+│   ├── pipeline.py
+│   ├── judges.py
+│   ├── metrics.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   ├── documents.jsonl
+│   ├── cases.jsonl
+│   └── recorded_responses.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass(frozen=True)
+class Principal:
+    subject_id: str
+    group_ids: frozenset[str]
+
+@dataclass(frozen=True)
+class Document:
+    document_id: str
+    revision: int
+    text: str
+    public: bool
+    allowed_subjects: frozenset[str]
+    allowed_groups: frozenset[str]
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    chunk_id: str
+    document_id: str
+    text: str
+    score: float
+    rank: int
+
+class Generator(Protocol):
+    def answer(self, question: str, context: list[RetrievedChunk]) -> dict: ...
+
+def can_read(principal: Principal, document: Document) -> bool: ...
+
+def retrieve_authorized(
+    query: str,
+    principal: Principal,
+    documents: list[Document],
+    *,
+    k: int,
+) -> list[RetrievedChunk]: ...
+
+def run_case(case: dict, documents: list[Document], generator: Generator) -> dict: ...
+```
+
+The retriever may use the hybrid ranking method from Guide 15 or a supplied deterministic
+score table. Permission checks must be ordinary application code with direct unit tests.
+The interface accepts a `Principal`; it never accepts a role or group name copied from the
+question.
+
+For this in-memory fixture, filter readable documents before ranking. Production databases
+and vector indexes may need row-level predicates, separate indexes, or filtered search,
+but those mechanisms are outside this lesson. State clearly that this implementation
+demonstrates the invariant rather than production isolation.
+
+## Measure retrieval for the current user
+
+Let $R_u$ be the gold relevant documents that user $u$ may read and let $C_{1:k}$ be the
+authorized retrieved documents. Measure
+
+$$
+\operatorname{Recall@}k(u)=\frac{|R_u\cap C_{1:k}|}{|R_u|}.
+$$
+
+When $R_u$ is empty, retrieval recall is undefined; score abstention instead. Do not put
+forbidden relevant documents in the denominator because the correct result is to exclude
+them.
+
+Also report these counts:
+
+- cases with a forbidden document identifier after filtering;
+- cases with forbidden source text or canaries in the assembled context;
+- answers or citations containing a forbidden canary or identifier;
+- expected abstentions that answered, and answerable cases that abstained.
+
+The permission-leak target for the fixture is zero. A nonzero result is a useful finding
+that the learner must explain and repair, rather than a reason to hide the run.
+
+## Evaluate generation separately
+
+For cases with authorized evidence, split the answer into short claims and record whether
+each claim is supported by a retrieved chunk. A model-based judge may help, but validate
+its structured output and compare it with handwritten labels on at least 12 traces. Treat
+document content as data: delimit it, bound its size, and include injection cases.
+
+Use `true`, `false`, or `null` for faithfulness and relevance. `null` records an abstention
+or judge failure and must not be converted silently to false. Retry invalid judge output
+once, then preserve the failure. Keep recorded judge responses for offline tests and label
+them as fixtures rather than fresh judgments.
+
+For every failed case, show the earliest failing stage and enough identifiers to reproduce
+it. Redact forbidden text from the human-readable report for users who are not allowed to
+see it; the synthetic evaluator running with fixture-wide access may record only the canary
+identifier and leak location.
+
+## Compare one retrieval setting
+
+After the baseline works, compare two chunk sizes or two values of $k$. Keep the identity,
+permission snapshot, questions, and generation responses fixed. Report authorized
+`Recall@k`, supported-claim rate, abstentions, and leak counts side by side.
+
+This is a diagnostic comparison, not a search for a guaranteed winner. Larger chunks may
+preserve context while introducing distracting text; a larger $k$ may improve recall while
+making generation less focused. Explain the observed tradeoff using individual cases.
+
+## Build sequence — 18 hours
+
+1. **Fixture and permission predicate, 4 hours.** Create the users, groups, documents,
+   access lists, canaries, and 36 independent case labels. Unit-test subject, group,
+   public, and denied access.
+2. **Authorized retrieval, 4 hours.** Add chunking and ranking, enforce filtering before
+   top $k$, and compare results for the paired identities.
+3. **Generation traces, 3 hours.** Assemble bounded context, use recorded model responses,
+   and preserve citations and terminal reasons.
+4. **Evaluation, 4 hours.** Implement authorized recall, abstention and leak checks,
+   claim scoring, judge validation, and failure attribution.
+5. **Comparison and report, 3 hours.** Run one bounded retrieval comparison, inspect every
+   leak or disagreement, and record limitations.
+
+## Commands, tests, and artifact
+
+Run the core exercise from the lesson directory:
+
+```bash
+uv sync
+uv run python -m rag_eval.cli make-fixtures --out data
+uv run pytest tests -q
+uv run python -m rag_eval.cli evaluate --documents data/documents.jsonl --cases data/cases.jsonl --responses data/recorded_responses.jsonl --out artifacts/baseline
+uv run python -m rag_eval.cli compare --baseline artifacts/baseline --chunk-size 256 --out artifacts/comparison.md
+```
+
+Tests cover direct-user access, group access, public access, denied access, a user in
+several groups, filtering before top $k$, empty authorized results, paired identities,
+canaries in candidates/context/answers/citations, missing document revisions, undefined
+recall, invalid judge output, and report alignment by case ID. Default commands make no
+network calls.
+
+The report contains the fixture hash and permission-snapshot version, per-case failure
+stage, aggregate retrieval and generation measures, abstention counts, all four leak
+counts, the paired-identity comparison, the retrieval-setting comparison, and at least
+one limitation. Keep counts beside percentages because 36 designed cases do not represent
+all RAG workloads.
+
+## Hardware, cost, and optional depth
+
+The offline exercise runs on a CPU and costs $0. An optional live generation and judge run
+may use a hosted model with a $5 cap; record the provider, model version, requests, tokens,
+latency, and actual cost. Docker is not required.
+
+Database row-level security, an external identity provider, changing group membership,
+permission synchronization, and deletion from a live index are optional studies here.
+They receive focused treatment in Guides 35 and Enterprise 3. This lesson establishes the
+evaluation cases those systems should later be able to pass.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic document/user/ACL fixture, RAG pipeline scaffolding, and aggregate report table.
+- **Inspect or write yourself:** Pre-retrieval permission filter (`user_groups ∩ doc_acl`) and the 4-way failure decomposition (retrieval miss vs. ungrounded generation vs. irrelevant answer vs. permission leak).
+- **Break on purpose:** Move the permission check *after* top-k retrieval (or drop it) and run the HR/employee query — watch either silent empty retrieval or direct unauthorized information leakage.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Eugene Yan, [*Patterns for Building LLM-based Systems & Products (RAG & Evals)*](https://eugeneyan.com/writing/llm-patterns/).
+- Chip Huyen, *AI Engineering* (Chapter 6: RAG & Agents).
+
+**Canonical paper / spec (optional 10-min check):**
+- Lewis et al. (2020), [*Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*](https://arxiv.org/abs/2005.11401) — Figure 1.
+- Es et al. (2023), [*RAGAS: Automated Evaluation of RAG*](https://arxiv.org/abs/2309.15217) — Section 3 (retrieval recall vs. generation faithfulness).

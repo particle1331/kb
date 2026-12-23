@@ -1,0 +1,408 @@
+---
+id: reinforcement-learning-week-01
+title: RL01. Multi-Armed Bandits
+status: active
+source_path: reinforcement-learning/week01.md
+---
+# RL01. Multi-Armed Bandits
+
+- **Course:** [Reinforcement Learning](README.md)
+- **Arc:** 1 — Foundations
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+The exploration–exploitation tradeoff appears here in its purest form, with no
+state transitions to obscure it. This week implements epsilon-greedy, Upper
+Confidence Bound, and Thompson Sampling on a stationary multi-armed bandit
+problem. Regret curves for each algorithm, averaged over many random seeds,
+show their distinct exploration strategies converging at different rates. The
+result isolates the exploration–exploitation tradeoff completely from
+everything an MDP would add on top of it.
+
+## Prerequisites
+
+- **Python project skills:** you should be comfortable writing a small Python
+  package, running `pytest`, and producing a
+  matplotlib figure without hand-holding. No RL background is assumed.
+- **Probability**: expectation and variance of a random variable, the sample
+  mean as an estimator, and enough intuition about the Central Limit Theorem to
+  know that an average of $N$ samples has standard error shrinking like
+  $1/\sqrt{N}$.
+- **A little Bayes**: what a prior, likelihood, and posterior are. You need only
+  the Beta–Bernoulli conjugate pair, which this week re-derives in situ, so a
+  hazy memory is fine.
+- No prior week of this course — Week 1 is the entry point. Everything an MDP
+  adds (state, transitions, discounting) is deliberately *absent* here so the
+  exploration–exploitation question stands alone.
+
+## The problem, precisely
+
+A $k$-armed bandit is the degenerate MDP with a single state. At each timestep
+$t = 1, 2, \dots, T$ you pull one of $k$ arms, $A_t \in \{1, \dots, k\}$, and
+receive a reward $R_t$ drawn from that arm's fixed but unknown distribution.
+"Stationary" means the distributions never change over time. Each arm $a$ has a
+true mean value
+
+$$
+q_*(a) = \mathbb{E}[R_t \mid A_t = a].
+$$
+
+If you knew every $q_*(a)$, the problem is trivial: always pull
+$a^* = \arg\max_a q_*(a)$. You don't. You only see rewards from arms you actually
+pull, so learning which arm is best *costs you* pulls of suboptimal arms. That
+cost is the entire subject of the week.
+
+### Regret is the scoreboard
+
+The clean way to score an agent is not cumulative reward (which depends on the
+arbitrary reward scale) but **regret** — how much worse you did than an oracle
+that pulled $a^*$ every step. Per-step expected regret is $q_*(a^*) - q_*(A_t)$;
+cumulative regret over a horizon $T$ is
+
+$$
+\mathrm{Regret}(T) \;=\; T\,q_*(a^*) \;-\; \sum_{t=1}^{T} \mathbb{E}\big[q_*(A_t)\big]
+\;=\; \sum_{a} \Delta_a \, \mathbb{E}[N_T(a)],
+$$
+
+where $\Delta_a = q_*(a^*) - q_*(a)$ is arm $a$'s suboptimality gap and
+$N_T(a)$ is the number of times arm $a$ was pulled by time $T$. The second form
+is the one to internalize: **regret is gaps times how often you pulled the wrong
+arms**. An algorithm keeps regret low by pulling high-gap arms rarely.
+
+A useful sanity anchor is the Lai–Robbins lower bound: for this problem class,
+*no* algorithm can beat $\mathcal{O}(\log T)$ cumulative regret asymptotically.
+The three algorithms you build split cleanly along this line — one of them
+cannot achieve it, and two can.
+
+## The three algorithms
+
+You will implement three agents against the same environment interface. Each
+answers "explore or exploit?" differently.
+
+### 1. Epsilon-greedy
+
+Keep a running estimate $Q_t(a)$ of each arm's value (the sample mean of its
+observed rewards). With probability $1 - \varepsilon$ pull the current best
+($\arg\max_a Q_t(a)$); with probability $\varepsilon$ pull a uniformly random
+arm. Update the chosen arm's estimate incrementally so you never store history:
+
+$$
+Q_{t+1}(a) = Q_t(a) + \frac{1}{N_t(a)}\big(R_t - Q_t(a)\big).
+$$
+
+The flaw is structural and worth feeling directly: a *fixed* $\varepsilon$
+explores at a constant rate forever, so it keeps paying $\varepsilon \cdot
+\bar{\Delta}$ regret per step even after it's certain which arm is best. Its
+cumulative regret grows **linearly** in $T$. A decaying schedule
+$\varepsilon_t \propto 1/t$ can recover logarithmic regret, which makes a good
+optional ablation.
+
+### 2. Upper Confidence Bound (UCB1)
+
+Replace random exploration with *optimism under uncertainty*: prefer arms that
+are either good or under-explored. UCB1 pulls
+
+$$
+A_t = \arg\max_a \left[ Q_t(a) + c\sqrt{\frac{\ln t}{N_t(a)}} \right].
+$$
+
+The bonus term is a one-sided confidence radius from Hoeffding's inequality: it
+is large for rarely-pulled arms (small $N_t(a)$) and shrinks as evidence
+accumulates. UCB1 explores deterministically and *directs* its exploration at
+the arms that could plausibly still be best, achieving $\mathcal{O}(\log T)$
+regret. The constant $c$ (often $\sqrt 2$) trades exploration against
+exploitation.
+
+### 3. Thompson Sampling
+
+Be Bayesian. Maintain a posterior over each arm's mean and, each step, **sample
+one value per arm from its posterior and pull the arm with the highest sample**.
+For Bernoulli rewards the Beta–Bernoulli conjugate pair makes this a few lines:
+start each arm at $\mathrm{Beta}(1,1)$ (uniform), and after observing reward
+$r \in \{0,1\}$ from arm $a$, update
+
+$$
+\alpha_a \leftarrow \alpha_a + r, \qquad \beta_a \leftarrow \beta_a + (1 - r).
+$$
+
+Sampling from the posterior means well-understood good arms get pulled often
+while uncertain arms occasionally win the sampling lottery and get explored —
+probability matching that also achieves $\mathcal{O}(\log T)$ regret, usually
+with the best empirical constant of the three.
+
+> **Mental model.** Line the three up by *where the randomness lives*.
+> Epsilon-greedy injects exploration by flipping a coin over *actions*
+> (undirected — it's just as likely to re-explore a known-terrible arm). UCB
+> removes randomness entirely and explores by *inflating value estimates* with a
+> confidence bonus (directed, deterministic). Thompson keeps randomness but
+> moves it into the *belief* — it samples plausible worlds and acts greedily in
+> each. Undirected → directed-deterministic → directed-stochastic is the axis
+> the whole week draws out.
+
+## What you're building
+
+A small, testable Python package with a clean split between the environment, the
+agents, the experiment runner, and the plotting. Keep the agent interface
+identical across all three so the runner never special-cases an algorithm.
+
+```
+courses/reinforcement-learning/week01/
+├── README.md                  # this guide
+├── bandits/
+│   ├── __init__.py
+│   ├── environment.py         # BernoulliBandit / GaussianBandit
+│   ├── agents.py              # EpsilonGreedy, UCB1, ThompsonSampling
+│   ├── experiment.py          # run one episode; average over seeds
+│   └── plotting.py            # regret / %-optimal-action figures
+├── scripts/
+│   └── run_benchmark.py       # CLI entry point -> writes figures + summary
+├── tests/
+│   ├── test_environment.py
+│   ├── test_agents.py
+│   └── test_experiment.py
+└── results/                   # generated figures + summary.json (gitignored)
+```
+
+### Key interfaces (stubs — you fill the bodies)
+
+Define one agent protocol and hold every algorithm to it. `select_arm` returns
+an arm index; `update` folds in the observed reward. Nothing else.
+
+```python
+from typing import Protocol
+import numpy as np
+
+
+class Agent(Protocol):
+    """A bandit policy over ``k`` arms."""
+
+    def select_arm(self) -> int:
+        """Return the index of the arm to pull this step."""
+        ...
+
+    def update(self, arm: int, reward: float) -> None:
+        """Incorporate the observed reward for ``arm``."""
+        ...
+```
+
+The environment owns the ground truth and is the *only* object that knows
+$q_*(a)$. Agents never see it; the experiment runner uses it only to score
+regret.
+
+```python
+from dataclasses import dataclass, field
+import numpy as np
+
+
+@dataclass
+class BernoulliBandit:
+    """Stationary k-armed bandit with Bernoulli(p_a) rewards."""
+
+    probs: np.ndarray                       # shape (k,), true means q_*(a)
+    rng: np.random.Generator = field(default_factory=np.random.default_rng)
+
+    @property
+    def k(self) -> int:
+        ...  # TODO: number of arms
+
+    @property
+    def optimal_arm(self) -> int:
+        ...  # TODO: argmax of true means (for regret bookkeeping only)
+
+    def pull(self, arm: int) -> float:
+        """Sample a reward from ``arm``'s distribution."""
+        ...  # TODO: draw Bernoulli(probs[arm]) via self.rng
+```
+
+Agent shells — signatures and state only, no working policy logic:
+
+```python
+@dataclass
+class EpsilonGreedy:
+    k: int
+    epsilon: float
+    rng: np.random.Generator = field(default_factory=np.random.default_rng)
+    q: np.ndarray = field(init=False)      # value estimates Q_t(a)
+    n: np.ndarray = field(init=False)      # pull counts N_t(a)
+
+    def select_arm(self) -> int:
+        # TODO: with prob epsilon pick uniformly, else argmax(self.q)
+        ...
+
+    def update(self, arm: int, reward: float) -> None:
+        # TODO: incremental sample-mean update
+        ...
+
+
+@dataclass
+class UCB1:
+    k: int
+    c: float = 2.0 ** 0.5
+    # TODO: track t, per-arm counts and means; return the UCB argmax
+
+
+@dataclass
+class ThompsonSampling:
+    k: int
+    # TODO: Beta(alpha, beta) per arm; sample per arm and pull the argmax
+```
+
+The experiment runner is deliberately algorithm-agnostic — it drives any `Agent`
+and records the two curves you'll plot.
+
+```python
+@dataclass
+class EpisodeResult:
+    rewards: np.ndarray          # shape (T,)
+    optimal_action: np.ndarray   # shape (T,), bool: was A_t == a*?
+    regret: np.ndarray           # shape (T,), per-step expected regret
+
+    @property
+    def cumulative_regret(self) -> np.ndarray:
+        ...  # TODO: np.cumsum(self.regret)
+
+
+def run_episode(agent: Agent, env: BernoulliBandit, horizon: int) -> EpisodeResult:
+    """Pull `horizon` arms, returning per-step reward/optimality/regret."""
+    ...  # TODO: loop select_arm -> pull -> update; record metrics
+
+
+def run_experiment(
+    make_agent, make_env, horizon: int, seeds: int
+) -> np.ndarray:
+    """Average cumulative regret over `seeds` independent runs.
+
+    Returns an array of shape (seeds, horizon). The caller reduces to a mean
+    curve and a confidence band.
+    """
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+Work in this order; each milestone is independently testable before the next.
+
+1. **Environment first.** Implement `BernoulliBandit.pull` and the `optimal_arm`
+   property. Write its tests before any agent exists: a fixed seed reproduces a
+   fixed reward sequence, and the empirical mean of `pull(a)` over many draws
+   converges to `probs[a]`. This is your ground truth — get it airtight.
+2. **Epsilon-greedy.** The simplest agent, and the one whose incremental-mean
+   update every later algorithm reuses. Verify that with $\varepsilon = 0$ it is
+   pure greedy and can lock onto a wrong arm, and that with $\varepsilon > 0$ it
+   eventually finds the best arm given enough steps.
+3. **The runner.** Wire `run_episode` and `run_experiment`. At this point you
+   can already produce a (noisy, single-algorithm) regret curve — a good moment
+   to confirm the plumbing end to end.
+4. **UCB1.** Handle the cold-start correctly: each arm must be pulled once before
+   the $\sqrt{\ln t / N_t(a)}$ bonus is defined (divide-by-zero otherwise). This
+   edge case is the classic UCB bug.
+5. **Thompson Sampling.** Add the Beta posterior. Confirm a single arm's
+   posterior mean tracks its true $p_a$ as pulls accumulate.
+6. **The benchmark.** Sweep all three across many seeds, average, and plot. This
+   is the deliverable — see the next section.
+
+Build the environment and runner to be reusable: Weeks 2–4 reuse this exact
+experiment-and-plot harness on tabular MDPs, so a clean seed-averaging loop pays
+off immediately.
+
+## Benchmarks
+
+The checkable artifact is a **multi-seed regret benchmark** comparing all three
+algorithms on one shared bandit instance.
+
+**Methodology.**
+
+- Fix a single problem: e.g. $k = 10$ arms with true means drawn once and then
+  frozen (a common choice is $q_*(a) \sim \mathcal{N}(0,1)$ for Gaussian rewards,
+  or fixed Bernoulli probabilities such as one arm at $0.9$ and the rest spread
+  below it). Every algorithm and every seed sees the *same* instance so
+  differences are attributable to the policy, not the draw.
+- Run each algorithm for a horizon $T$ (e.g. $T = 1000$) over many independent
+  seeds (e.g. $500$–$2000$). Each seed reseeds only the agent's and the reward
+  sampler's randomness, not the arm means.
+- Record two curves per algorithm, averaged across seeds: **cumulative regret**
+  vs. $t$, and **% optimal action** ($A_t = a^*$) vs. $t$. Report a mean line
+  with a shaded confidence band (e.g. $\pm 1$ standard error across seeds).
+- Fix and report every hyperparameter: $\varepsilon$, the UCB constant $c$, the
+  Thompson prior, $T$, seed count, and the arm configuration. Emit them to
+  `results/summary.json` alongside final-step regret per algorithm so the run is
+  reproducible from the file alone.
+
+**Expected result shape.**
+
+- **Epsilon-greedy** with fixed $\varepsilon$: cumulative regret that keeps
+  rising roughly *linearly* — the tell-tale constant exploration tax. Its
+  %-optimal-action curve plateaus below $1 - \varepsilon + \varepsilon/k$ rather
+  than approaching 1.
+- **UCB1** and **Thompson Sampling**: cumulative-regret curves that visibly
+  *bend over* toward the $\log T$ regime and %-optimal-action curves that climb
+  toward 1. Thompson typically has the lowest final regret and the smallest
+  band; UCB is close behind and completely deterministic.
+- The qualitative ordering (linear vs. sub-linear regret) should be robust to
+  reasonable hyperparameter choices and stable across seeds. If epsilon-greedy
+  ever *beats* the log-regret algorithms at large $T$, that is a bug — most
+  likely in your regret accounting or your cold-start handling, not a real
+  finding.
+
+An optional extension that earns its place: add a **decaying-$\varepsilon$**
+variant ($\varepsilon_t \propto 1/t$) and show its regret curve bending over to
+join the UCB/Thompson regime — direct evidence that it was the *constant* rate,
+not exploration itself, that made fixed epsilon-greedy lose.
+
+## Running and testing
+
+Run everything through the workspace's `uv`-managed environment; no extra
+dependencies beyond NumPy, matplotlib, and pytest are needed.
+
+```bash
+# from the repo root
+uv run python -m bandits.experiment            # smoke-test the runner
+uv run python courses/reinforcement-learning/week01/scripts/run_benchmark.py \
+    --arms 10 --horizon 1000 --seeds 1000 --out results/
+
+uv run pytest courses/reinforcement-learning/week01/tests -q
+```
+
+**What the tests should pin down** (write them as you go, not at the end):
+
+- *Environment*: fixed seed → deterministic reward stream; empirical arm means
+  converge to `probs`; `optimal_arm` matches `argmax(probs)`.
+- *Agents*: each conforms to the `Agent` protocol; the incremental mean equals
+  the batch mean of the same rewards; UCB pulls every arm once before repeating;
+  a Thompson arm's posterior mean converges to its true $p_a$.
+- *Experiment*: regret is non-negative and the cumulative curve is monotonically
+  non-decreasing; averaging over more seeds shrinks the confidence band; results
+  are reproducible from a fixed master seed.
+
+Determinism is the security-and-correctness practice that actually matters here:
+thread a single `numpy.random.Generator` seed through the environment, agents,
+and runner, and record it in `summary.json`. Never seed the global
+`numpy.random` state, and never use Python's `random` for reward sampling — a
+reproducible benchmark is one you can debug, and a non-reproducible regret curve
+is unfalsifiable.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. This is a tabular, toy-scale problem; a full
+  1000-seed × 1000-step sweep of all three algorithms finishes in seconds to a
+  couple of minutes on a laptop. No GPU, and vectorizing across seeds with NumPy
+  is a nice-to-have, not a requirement.
+- **Cost:** \$0. No hosted API calls, no cloud resources, no paid services.
+- **Subscriptions / accounts:** none. No Docker and no cloud account are
+  required this week — everything runs locally in the repo's `uv` environment.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Multi-seed bandit environment harness and cumulative-regret plotting script.
+- **Inspect or write yourself:** $\varepsilon$-greedy, **Upper Confidence Bound (UCB1: $\hat{\mu}_a + c\sqrt{\ln t / N_a}$)**, and **Thompson Sampling** (Beta/Gaussian posterior draw).
+- **Break on purpose:** Set $\varepsilon = 0$ (pure greedy) on a noisy bandit and watch it lock permanently onto a suboptimal arm (linear regret!), whereas UCB and Thompson Sampling achieve logarithmic regret.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Lilian Weng (Lil'Log), [*The Multi-Armed Bandit Problem and Its Solutions*](https://lilianweng.github.io/posts/2018-01-23-multi-armed-bandit/) — crisp, clean tour of $\varepsilon$-greedy, UCB, and Thompson Sampling.
+- Sutton & Barto, *Reinforcement Learning: An Introduction* (Chapter 2 — free online).
+
+**Canonical paper / spec (optional 10-min check):**
+- Auer et al. (2002), *Finite-time Analysis of the Multiarmed Bandit Problem* — conceptual origin of UCB's $\sqrt{\ln t / N_a}$ optimism bonus.

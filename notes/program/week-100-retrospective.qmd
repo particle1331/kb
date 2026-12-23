@@ -1,0 +1,60 @@
+---
+id: week-100-retrospective
+title: Week 100. Sabbatical and Retrospective
+status: active
+source_path: week100.md
+---
+# Week 100. Sabbatical and Retrospective
+
+- **Program:** [AI engineering in 100 weeks](README.md)
+
+## Abstract
+
+This is a recovery and reflection week, not a hundredth build. Step away from the
+backlog, review the evidence you actually produced, choose three artifacts that show
+how your thinking changed, and decide what deserves the next sustained block of work.
+The result is a short retrospective, not a polished rewrite of two years of work.
+
+## Prerequisites
+
+- Whatever portion of the curriculum you completed. Finishing every build is not a
+  prerequisite for reflecting on the work you did.
+- Access to whatever lesson artifacts and notes you produced.
+- A willingness to leave rough work rough when it still shows useful learning.
+
+## Scope
+
+The intended scope is at most three focused hours for the retrospective. The rest remains
+a sabbatical. Repairing old projects, rerunning expensive experiments, redesigning a
+portfolio, and beginning the next specialization are outside this week's scope.
+
+## Retrospective artifact
+
+Create `RETROSPECTIVE.md` with five short sections:
+
+1. **Starting point:** what you expected to learn and what felt difficult at the start.
+2. **Three artifacts:** link three pieces of evidence and write two or three sentences
+   about what each proves. Choose for learning value, not visual polish.
+3. **Changed beliefs:** name three technical or engineering beliefs that changed.
+4. **Unfinished edges:** record one recurring failure, limitation, or question without
+   turning it into a repair project.
+5. **Next block:** choose one specialization or project for the next sustained block,
+   plus the smallest first action. It is also valid to choose a longer break.
+
+The comparison for this week is your starting point versus your present evidence. A
+messy artifact that changed how you work is stronger evidence than a polished artifact
+you learned little from.
+
+## Review procedure
+
+A single top-to-bottom read is enough. Each selected artifact should open or reproduce
+from its documented command. An inaccessible artifact can be recorded as a limitation
+rather than rebuilt during the sabbatical. This retrospective uses the shared
+[weekly evidence convention](README.md), with the starting
+point serving as its baseline.
+
+## Hardware, cost & subscriptions
+
+- Any device that can open your notes and artifacts; no accelerator is needed.
+- Cost target: $0. Hosting, paid reruns, and a new portfolio tool are unnecessary.
+- No new subscription or account is required.

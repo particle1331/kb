@@ -1,0 +1,385 @@
+---
+id: foundations-week-06
+title: F06. Weight-Only Quantization (INT8/NF4)
+status: active
+source_path: foundations/week06.md
+---
+# F06. Weight-Only Quantization (INT8/NF4)
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** B — Inference Internals
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Quantization is the default lever for fitting a larger model onto smaller
+hardware, but its accuracy cost is easy to get wrong without measuring it
+yourself. This week implements INT8 (or NF4) weight-only quantization of a small
+model's linear layers by hand, including calibration, and compares perplexity and
+latency against fp16 on a held-out set. The resulting perplexity-versus-latency
+table identifies which layers, if any, are most sensitive to quantization error.
+The accuracy/latency/memory tradeoff is quantified from first-hand numbers rather
+than taken on faith from a model card.
+
+## Prerequisites
+
+- **Week 4 (Naive vs. KV-Cached Decoding)** — conceptually. You need a working
+  autoregressive forward/decoding loop over a small open model, and a mental model
+  of where the weight matrices live inside a decoder block. You will swap the
+  `Linear` layers underneath that loop; you do **not** need the elective batching
+  scheduler.
+- **Week 2 (transformer block)** — conceptually. You should know which weights
+  dominate a decoder-only model: the four attention projections
+  ($W_Q, W_K, W_V, W_O$) and the two (or three, for gated) MLP matrices. These are
+  the tensors you will quantize; embeddings, `LayerNorm`, and biases you will
+  deliberately leave in fp16.
+- **Numerics comfort**: fixed-point vs floating-point representation, signed
+  integer ranges, and rounding. Nothing beyond high-school algebra is required, but
+  you should be comfortable reasoning about a value's dynamic range and where
+  precision is lost.
+- **Tooling**: PyTorch, a way to load a small pretrained causal LM (e.g. a
+  ~125M–1.3B model via `transformers`), and the ability to run at least one
+  reference fp16 forward pass for baseline perplexity.
+
+## What "weight-only quantization" actually means
+
+The model's linear layers store weights $W \in \mathbb{R}^{d_\text{out}\times d_\text{in}}$
+in fp16 (2 bytes/param). *Weight-only* quantization stores those weights in a
+low-bit integer format and **dequantizes back to fp16 just before the matmul** —
+activations stay in fp16 the whole time. This is the format behind
+`bitsandbytes` 8-bit / NF4 and most GGUF "Q" types. Contrast with **W8A8**
+(activations also quantized to int8, integer matmul), which is faster but harder to
+keep accurate and out of scope this week.
+
+So every quantized layer computes:
+
+$$
+y = x \cdot \text{dequant}(Q, s, z)^\top + b
+$$
+
+where $Q$ is the stored integer tensor, $s$ the scale(s), $z$ the zero-point(s),
+and $x, b, y$ remain fp16. The win is **memory** (and the memory-bandwidth-bound
+latency that follows from it); the cost is a small accuracy hit you are here to
+measure.
+
+### INT8 symmetric quantization
+
+For a group of weights with absolute max $\alpha = \max |W|$, a signed 8-bit
+symmetric quantizer maps to $[-127, 127]$:
+
+$$
+s = \frac{\alpha}{127}, \qquad
+Q = \text{clamp}\!\big(\text{round}(W / s),\, -127,\, 127\big), \qquad
+\hat{W} = s \cdot Q
+$$
+
+Symmetric (zero-point $z = 0$) is the usual choice for weights, which are roughly
+zero-centered. **Affine/asymmetric** quantization adds a zero-point $z$ and uses
+the full $[0,255]$ range — worth supporting as an option and comparing:
+
+$$
+s = \frac{\max W - \min W}{255}, \quad z = \text{round}(-\min W / s), \quad
+Q = \text{clamp}(\text{round}(W/s) + z,\, 0,\, 255)
+$$
+
+### Granularity: per-tensor vs per-channel vs per-group
+
+One scale for a whole matrix (per-tensor) is cheapest but lets a single outlier
+row inflate $\alpha$ and crush precision everywhere else. **Per-channel** (one
+scale per output row, i.e. per $d_\text{out}$) is the standard weight-quantization
+granularity and usually the accuracy sweet spot. **Per-group** (one scale per
+contiguous block of $g$ weights, e.g. $g=64$ or $128$ along $d_\text{in}$) is what
+NF4/GGUF use — finer still, at the cost of storing more scales. Support at least
+per-tensor and per-channel; per-group is a natural stretch and is required if you
+implement NF4 well.
+
+Quantization error per weight is bounded by half a step:
+
+$$
+|W_i - \hat{W}_i| \le \tfrac{1}{2}\, s_{\text{group}(i)}
+$$
+
+which is exactly why shrinking the group (smaller $s$) reduces error — and why
+outliers, which force a large $s$, are the whole problem.
+
+### NF4 (4-bit NormalFloat)
+
+NF4 stores 4 bits/weight (16 levels) but the levels are **not** uniform — they are
+the quantiles of a standard normal, so they allocate more codes where weights
+actually cluster. Per block (typically 64 weights) you:
+
+1. compute the block's absmax $\alpha$ and normalize $w' = w / \alpha \in [-1, 1]$;
+2. map each $w'$ to the nearest of the 16 fixed NF4 levels (a lookup, not a formula);
+3. store the 4-bit index + the block's $\alpha$ (itself often stored fp16 or
+   double-quantized — you may skip double-quant this week).
+
+The 16 NF4 levels are a fixed constant table (asymmetric, includes an exact $0$).
+You can hard-code them; the interesting engineering is the blockwise pack/unpack
+and the nearest-level search, not deriving the table. NF4 vs INT8 is the headline
+accuracy/memory comparison of the week.
+
+## What you're building
+
+A small library that (a) replaces `nn.Linear` layers in a pretrained causal LM
+with a quantizing linear layer, (b) supports INT8 and NF4 with selectable
+granularity, and (c) drives a benchmark that produces the perplexity/latency/memory
+table and the per-layer sensitivity sweep. You are **not** writing a training loop
+or a serving stack — you are instrumenting an existing model.
+
+```
+week06/
+├── README.md                 # this guide
+├── pyproject.toml            # or requirements.txt
+├── src/
+│   └── quant/
+│       ├── __init__.py
+│       ├── int8.py           # symmetric/affine int8 quantize + dequant
+│       ├── nf4.py            # NF4 level table, blockwise pack/unpack
+│       ├── qlinear.py        # QuantLinear module (stores Q + scales, dequant in forward)
+│       ├── convert.py        # walk a model, swap eligible nn.Linear -> QuantLinear
+│       ├── calibrate.py      # compute scales/zero-points (weight stats; optional act stats)
+│       └── metrics.py        # perplexity, latency timing, memory accounting
+├── scripts/
+│   ├── run_baseline.py       # fp16 reference perplexity + latency + memory
+│   ├── run_quantize.py       # quantize a model, re-measure
+│   └── sensitivity_sweep.py  # quantize one layer/group at a time, attribute error
+├── tests/
+│   ├── test_int8_roundtrip.py
+│   ├── test_nf4_roundtrip.py
+│   └── test_qlinear_forward.py
+└── results/
+    ├── benchmarks.md         # the checkable artifact (tables + notes)
+    └── *.csv                 # raw numbers behind the tables
+```
+
+### Key stub interfaces
+
+Signatures and shells only — the bodies are yours to build.
+
+```python
+# src/quant/int8.py
+import torch
+from dataclasses import dataclass
+
+@dataclass
+class Int8Tensor:
+    q: torch.Tensor          # int8 codes, shape == weight shape
+    scale: torch.Tensor      # per-tensor scalar or per-channel [d_out]
+    zero_point: torch.Tensor | None  # None for symmetric
+    orig_dtype: torch.dtype
+
+def quantize_int8(
+    w: torch.Tensor,
+    *,
+    symmetric: bool = True,
+    granularity: str = "per_channel",  # "per_tensor" | "per_channel"
+) -> Int8Tensor:
+    """Quantize a weight matrix to int8. Compute alpha/scale per the chosen
+    granularity, round, clamp to [-127,127] (sym) or [0,255] (affine)."""
+    ...  # TODO
+
+def dequantize_int8(t: Int8Tensor) -> torch.Tensor:
+    """Return s * (q - z) cast back to t.orig_dtype."""
+    ...  # TODO
+```
+
+```python
+# src/quant/nf4.py
+import torch
+
+NF4_LEVELS: torch.Tensor = ...  # TODO: the 16 fixed NormalFloat-4 levels, sorted
+
+def quantize_nf4(w: torch.Tensor, *, block_size: int = 64) -> "NF4Tensor":
+    """Blockwise: absmax-normalize each block, snap to nearest NF4 level,
+    store 4-bit indices (packed 2-per-byte) + per-block absmax."""
+    ...  # TODO
+
+def dequantize_nf4(t: "NF4Tensor") -> torch.Tensor:
+    """Look up levels by index, rescale by per-block absmax, reshape back."""
+    ...  # TODO
+```
+
+```python
+# src/quant/qlinear.py
+import torch
+import torch.nn as nn
+
+class QuantLinear(nn.Module):
+    """Drop-in for nn.Linear. Stores a quantized weight; dequantizes to
+    `compute_dtype` inside forward and does a normal fp16 matmul. Bias stays fp16."""
+
+    def __init__(self, in_features: int, out_features: int, *,
+                 scheme: str, bias: bool = True,
+                 compute_dtype: torch.dtype = torch.float16):
+        super().__init__()
+        # store q/scale/zero_point buffers (register_buffer), not an fp16 weight
+        ...  # TODO
+
+    @classmethod
+    def from_linear(cls, linear: nn.Linear, *, scheme: str, **kw) -> "QuantLinear":
+        """Quantize linear.weight with the chosen scheme and return a QuantLinear."""
+        ...  # TODO
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self._dequantize()          # -> compute_dtype
+        return torch.nn.functional.linear(x, w, self.bias)
+```
+
+```python
+# src/quant/convert.py
+import torch.nn as nn
+
+def quantize_model(
+    model: nn.Module,
+    *,
+    scheme: str,                         # "int8" | "int8_affine" | "nf4"
+    include: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj",
+                                "gate_proj", "up_proj", "down_proj"),
+    skip: tuple[str, ...] = ("lm_head", "embed", "norm"),
+) -> nn.Module:
+    """Recursively replace matching nn.Linear modules with QuantLinear.from_linear.
+    Skip embeddings, norms, and (by default) the LM head — quantizing the head
+    disproportionately hurts perplexity; make that a measurable choice, not a default."""
+    ...  # TODO
+```
+
+```python
+# src/quant/metrics.py
+import torch
+
+@torch.no_grad()
+def perplexity(model, token_ids: torch.Tensor, *, stride: int = 512) -> float:
+    """Sliding-window PPL over a held-out corpus: exp(mean token NLL)."""
+    ...  # TODO
+
+def time_decode(model, prompt_ids, *, new_tokens: int = 128,
+                warmup: int = 3, iters: int = 10) -> dict:
+    """Warm up, synchronize CUDA, time N decode steps. Return median tok/s + p50/p90 latency."""
+    ...  # TODO
+
+def memory_footprint(model) -> dict:
+    """Sum stored bytes: quantized codes + scales + fp16 tails. Report MB and
+    compression ratio vs the fp16 baseline."""
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Round-trip the quantizers in isolation.** Before touching a model, prove
+   `dequantize(quantize(W)) ≈ W`. For INT8 per-channel, assert max abs error
+   $\le \tfrac{1}{2}\max_i s_i$. For NF4, check the error distribution is centered
+   and bounded per block. These tests are cheap and catch 90% of bugs.
+2. **Build `QuantLinear` and verify its forward.** Feed the same input through an
+   `nn.Linear` and its `QuantLinear.from_linear` copy; the outputs should match to
+   within quantization noise (a small relative Frobenius error, *not* exact). Store
+   codes as `int8`/packed `uint8` buffers so the memory saving is real — a common
+   bug is keeping the fp16 weight around and saving nothing.
+3. **Convert a real model and get a number.** Run `run_baseline.py` (fp16 PPL,
+   latency, memory), then `run_quantize.py` for INT8 and NF4. Confirm PPL rises
+   only modestly and memory drops as predicted ($\approx 2\times$ for INT8,
+   $\approx 4\times$ for NF4 on the quantized tensors).
+4. **Per-layer sensitivity sweep.** Quantize exactly one layer (or one layer
+   *type*, e.g. only `down_proj`) at a time, leaving the rest fp16, and record the
+   PPL delta attributable to it. This is the analysis the abstract promises: it
+   ranks layers by fragility.
+5. **Write up `results/benchmarks.md`.** Tables + two or three sentences of
+   interpretation. This file is the deliverable, not the code.
+
+### A note on outliers (why the sweep matters)
+
+Transformer weights — especially in the MLP `down_proj` and the attention output
+projection — often contain a few large-magnitude channels. Because per-tensor
+scale is set by the single worst value, those outliers can dominate error. Expect
+the sweep to show a small number of layers carrying most of the accuracy loss;
+per-channel or per-group granularity is the standard mitigation, and demonstrating
+that shift (per-tensor → per-channel drops PPL back down) is a strong result.
+
+## Checkable artifact — Benchmarks
+
+The deliverable is `results/benchmarks.md`, backed by CSVs, containing:
+
+**1. Accuracy / latency / memory table** on the same held-out corpus and hardware:
+
+| Scheme | Granularity | PPL | Δ PPL vs fp16 | Median tok/s | Weight MB | Compression |
+| --- | --- | --- | --- | --- | --- | --- |
+| fp16 (baseline) | — | *x.xx* | 0.00 | *…* | *…* | 1.00× |
+| INT8 sym | per-channel | *…* | *…* | *…* | *…* | ~2× |
+| INT8 sym | per-tensor | *…* | *…* | *…* | *…* | ~2× |
+| NF4 | per-block(64) | *…* | *…* | *…* | *…* | ~4× |
+
+*Expected shape:* memory drops cleanly and predictably; PPL rises a little (INT8
+per-channel typically a small fraction of a point; NF4 more, per-tensor INT8
+worse still). Latency behavior is the honest surprise — pure-PyTorch dequant can be
+*slower* than fp16 because you pay dequant cost without a fused int kernel; report
+what you actually measure and say why (memory-bandwidth savings vs dequant
+overhead), rather than assuming a speedup.
+
+**2. Per-layer sensitivity table:** for each quantized layer/type, PPL with only
+that layer quantized, sorted most-harmful first — plus one line naming the most
+sensitive layer and the plausible reason (outlier channels).
+
+**Methodology to state explicitly:** the exact corpus and token count for PPL, the
+PPL window/stride, warmup + iteration count and CUDA synchronization for timing,
+the device and dtype, and precisely which layers were included/skipped. A result
+without this metadata is not reproducible.
+
+## How to run and test it
+
+```bash
+# unit + round-trip tests first — they gate everything else
+pytest -q
+
+# baseline, then each scheme
+python scripts/run_baseline.py --model distilgpt2 --corpus data/held-out.txt
+python scripts/run_quantize.py --model distilgpt2 --scheme int8 --granularity per_channel
+python scripts/run_quantize.py --model distilgpt2 --scheme nf4 --block-size 64
+python scripts/sensitivity_sweep.py --model distilgpt2 --scheme int8
+```
+
+- **Determinism:** fix seeds and use the *same* corpus slice and token count across
+  every run, or the PPL deltas are noise.
+- **Correctness gate:** the round-trip and forward-equivalence tests must pass
+  before any benchmark number is trustworthy — a "great" PPL from a silently
+  fp16-fallback layer is the classic false positive.
+- **Sanity check the memory claim** by actually summing buffer bytes, not by
+  trusting `dtype`; assert the compression ratio matches theory.
+
+### Security & hygiene
+
+- Loading a pretrained model executes downloaded code paths — pull weights only
+  from trusted sources and pin versions; treat `trust_remote_code=True` as a
+  deliberate, reviewed choice, not a default.
+- No secrets are needed this week; if you add any config, commit a
+  `.env.example` and keep real values (and large weight/cache dirs) out of git.
+- No network service is exposed, so there is no request surface to harden — keep it
+  that way; this is a local measurement harness.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** a single consumer GPU (8 GB VRAM+) or a free/cheap cloud GPU
+  (Colab free tier, or a RunPod/Vast.ai spot instance at roughly
+  \$0.20–\$0.40/hr) gives meaningful fp16-vs-quantized latency and lets you use a
+  1–1.3B model. CPU-only is fine for **correctness** (round-trip tests, forward
+  equivalence, PPL on a small model) but latency numbers on CPU are not
+  representative — label them as such if you must.
+- **Cost:** \$0 on a local or free-tier GPU. A few cents to a couple of dollars if
+  you rent a spot GPU for the latency runs. Models are small (≤1–2B, often
+  distilled) by design; nothing here needs a multi-GPU node.
+- **Subscriptions:** none. No Docker, no hosted LLM API key, and no cloud account
+  are required this week — everything runs locally against a downloaded open model.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Model loader, held-out perplexity runner, latency timer, and per-layer sensitivity table.
+- **Inspect or write yourself:** Symmetric/asymmetric per-channel scale & zero-point quantization/dequantization (`q = round(w / s)`), and outlier-aware / group-wise scaling.
+- **Break on purpose:** Switch from per-channel (or group-wise) scaling to a single **per-tensor** scale on a layer with weight outliers and watch perplexity blow up immediately.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Maarten Grootendorst, [*A Visual Guide to Quantization*](https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-quantization) — crystal-clear diagrams of INT8, FP4/NF4, group-wise scaling, and outliers.
+- Hugging Face, *Quantization Concepts Guide*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Dettmers et al. (2022), [*LLM.int8()*](https://arxiv.org/abs/2208.07339) — Figure 1 (emergent outlier features).
+- Dettmers et al. (2023), [*QLoRA (NF4)*](https://arxiv.org/abs/2305.14314) — Section 2 (NormalFloat4 & double quantization).

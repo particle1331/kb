@@ -1,0 +1,454 @@
+---
+id: foundations-week-14
+title: F14. ANN Vector Search From Scratch (HNSW or IVF)
+status: active
+source_path: foundations/week14.md
+---
+# F14. ANN Vector Search From Scratch (HNSW or IVF)
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** D — Search & Retrieval
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Every vector database runs an approximate nearest-neighbor algorithm under the
+hood, and building one removes the mystery from all of them. This week you
+implement HNSW (or IVF) by hand over a dense embedding index and compare recall
+and latency against brute-force cosine search across a sweep of index-size and
+search-parameter settings (`ef` or `nprobe`). The resulting recall-versus-latency
+curves make the approximate-nearest-neighbor tradeoff explicit at every setting in
+the sweep, and compressing the vectors themselves — int8/binary quantization and
+Matryoshka truncation to a shorter prefix — adds a second recall-versus-memory
+axis measured on the same index. This is the same tradeoff every vector database
+product page is quietly making a default choice about on your behalf.
+
+## Prerequisites
+
+- **Embeddings as vectors.** You should be comfortable that a text (or image)
+  embedding is a fixed-length dense vector, and that semantic similarity is
+  measured by an inner product or cosine — i.e. nearby vectors mean similar
+  meaning. You do not need to have trained an embedding model.
+- **Retrieval evaluation.** The `recall@k` and MRR notions from the sparse-retrieval
+  week of this arc carry over directly. Here, though, "relevant" is defined by the
+  exact brute-force top-k rather than a human label — you are measuring how well the
+  approximation reproduces the *exact* answer, not how good the embeddings are.
+- **Complexity intuition.** You should be able to reason informally about
+  $O(n)$ vs. sublinear search and why a linear scan over millions of vectors is the
+  thing we are trying to avoid.
+- **Python numerics.** Comfort with NumPy vectorized operations (broadcasting,
+  `argsort`, `argpartition`, dtype control) is assumed; the whole week lives in
+  NumPy with no ANN library.
+
+## What you are building
+
+A small, self-contained ANN library plus a benchmark harness. Concretely:
+
+1. A **brute-force exact index** — the ground-truth oracle every measurement is
+   scored against.
+2. **One ANN index** — choose either **HNSW** (a navigable small-world graph) or
+   **IVF** (inverted file / coarse quantization). Pick one and do it well; the
+   "or" in the title is a real choice, not a request for both.
+3. A **vector compression layer** — int8 scalar quantization, 1-bit binary
+   quantization, and Matryoshka prefix truncation — that plugs underneath the index
+   so you can measure a second, memory-oriented tradeoff on the *same* index.
+4. A **benchmark harness** that sweeps parameters and emits the recall/latency/memory
+   tables and plots that constitute this week's checkable artifact.
+
+You do **not** need to train embeddings. Embed a small corpus once with any free
+local model (e.g. a `sentence-transformers` MiniLM, ~384-dim) or even a cached
+`.npy` of precomputed vectors, and treat that matrix as your fixed dataset.
+
+### File structure
+
+```
+week14-ann-search/
+├── README.md
+├── pyproject.toml
+├── .env.example              # only if you fetch embeddings from an API; prefer local
+├── src/
+│   └── annsearch/
+│       ├── __init__.py
+│       ├── dataset.py        # load/embed corpus -> (N, d) float32 matrix + queries
+│       ├── distance.py       # cosine / L2 / dot; normalization helpers
+│       ├── exact.py          # brute-force oracle (ground-truth top-k)
+│       ├── hnsw.py           # OR ivf.py — the one ANN index you chose
+│       ├── quantize.py       # int8 / binary / Matryoshka codecs
+│       ├── metrics.py        # recall@k, MRR, latency timing, memory accounting
+│       └── protocols.py      # the shared VectorIndex interface
+├── scripts/
+│   ├── build_dataset.py      # embed once, cache to data/*.npy
+│   └── run_benchmark.py      # sweep params -> results/*.csv + plots
+├── tests/
+│   ├── test_exact.py
+│   ├── test_index_recall.py  # ANN recall must clear a floor at high ef/nprobe
+│   └── test_quantize.py      # round-trip + monotonic recall/memory checks
+├── data/                     # gitignored embeddings cache
+└── results/                  # gitignored CSVs + figures
+```
+
+Keep `data/` and `results/` out of git; commit the code and this README, not the
+artifacts.
+
+## Core concepts
+
+### The problem, stated precisely
+
+Given a dataset of $N$ vectors $\{x_i\}_{i=1}^N \subset \mathbb{R}^d$ and a query
+$q \in \mathbb{R}^d$, exact k-NN returns
+
+$$\text{top-}k(q) = \text*{arg\,min}_{S:\,|S|=k} \sum_{i \in S} \text{dist}(q, x_i).$$
+
+For cosine similarity, if you **L2-normalize every vector once** at load time, then
+
+$$\cos(q, x) = \frac{q \cdot x}{\lVert q\rVert\,\lVert x\rVert} = \hat q \cdot \hat x,$$
+
+so cosine ranking reduces to a plain dot product and "nearest" (largest cosine) and
+"smallest L2 distance" agree. Normalizing up front is the single most useful
+simplification this week — do it in `dataset.py` and let the rest of the code assume
+unit vectors.
+
+Brute force computes all $N$ dot products in $O(Nd)$ per query. ANN buys sublinear
+*expected* query time by only ever looking at a small, cleverly chosen subset of the
+$N$ vectors — at the cost of sometimes missing a true neighbor. **Recall is the
+price you pay for speed**, and quantifying that exchange rate is the entire point.
+
+### Recall, defined against the oracle
+
+Let $A_k(q)$ be the set the ANN index returns and $G_k(q)$ the exact top-k from the
+oracle. Recall@k for a query is
+
+$$\text{recall@}k(q) = \frac{|A_k(q) \cap G_k(q)|}{k},$$
+
+averaged over the query set. Note this is *approximation* recall, not
+retrieval-quality recall: a perfect ANN index scores 1.0 even if the embeddings are
+bad, because the oracle is computed from the same embeddings.
+
+### Path A — HNSW (a navigable small-world graph)
+
+HNSW builds a multi-layer proximity graph. Each node exists on layer 0 and,
+probabilistically, on some number of higher layers; higher layers are sparse and act
+as an express skip-list over the space. Search enters at the top layer's entry
+point, greedily hops toward the query, then descends a layer and repeats, doing a
+best-first beam search on layer 0.
+
+Key ideas to internalize:
+
+- **Layer assignment.** A node's maximum layer is drawn as
+  $\ell = \lfloor -\ln(U)\cdot m_L \rfloor$ with $U \sim \text{Uniform}(0,1)$ and
+  $m_L = 1/\ln M$. This geometric decay makes the expected graph height $O(\log N)$.
+- **Neighbor selection.** On insertion you connect a new node to up to $M$ neighbors
+  per layer, chosen from a candidate pool of size `ef_construction` using a
+  heuristic that keeps the graph *navigable* (diverse directions) rather than merely
+  keeping the $M$ closest — the diversity heuristic is what prevents clustered dead
+  ends.
+- **Search.** A single knob, `ef` (search beam width), trades recall for latency:
+  larger `ef` explores more of the graph. Expected search cost is roughly
+  $O(\text{ef}\cdot \log N \cdot d)$.
+
+### Path B — IVF (inverted file / coarse quantization)
+
+IVF partitions the space into `nlist` Voronoi cells by running k-means over a sample
+of the data; each cell has a centroid and an inverted list of the vectors assigned
+to it. At query time you find the `nprobe` closest centroids and scan only those
+cells' lists.
+
+Key ideas to internalize:
+
+- **Training.** k-means over (a sample of) the dataset yields `nlist` centroids;
+  assignment is one $\arg\min$ over centroids per vector.
+- **The single knob.** `nprobe` (how many cells to scan) trades recall for latency,
+  exactly analogous to HNSW's `ef`. With `nprobe = nlist` you degrade to brute force.
+- **Cost.** Query cost is roughly $O(\text{nlist}\cdot d)$ to rank centroids plus
+  $O(\tfrac{\text{nprobe}}{\text{nlist}} N d)$ to scan the probed lists — the second
+  term is the payoff: you touch a `nprobe/nlist` fraction of the data.
+
+A common heuristic is $\text{nlist} \approx \sqrt{N}$; treat that as a starting
+point in your sweep, not a law.
+
+### Vector compression (the second axis)
+
+Independent of *which* vectors you visit, you can shrink *how big each vector is*:
+
+- **int8 scalar quantization.** Map each float32 component into 256 buckets via a
+  per-dimension (or global) scale and zero-point:
+  $q = \text{round}(x/s) + z$. Storage drops 4× (32→8 bits). Distances are
+  computed in int8/int32 with a scale correction. Expect a small recall dip.
+- **Binary (1-bit) quantization.** Keep only the sign of each component;
+  similarity becomes Hamming distance (a `popcount` on XORed bit-vectors),
+  ~32× smaller and extremely fast, with a larger recall dip — often used as a fast
+  *first-stage* filter before an exact re-rank.
+- **Matryoshka truncation.** If the embedding model is Matryoshka-trained (or you
+  just accept the degradation), keep only the first $d' < d$ dimensions. Storage and
+  compute scale as $d'/d$. Recall degrades gracefully with $d'$.
+
+Each codec is a pair of functions — encode the dataset, and score a query against
+the encoded store — so it can slot under the exact index *and* the ANN index without
+changing either.
+
+## Stub interfaces
+
+A single protocol lets the harness treat every index the same way.
+
+```python
+# src/annsearch/protocols.py
+from typing import Protocol, runtime_checkable
+import numpy as np
+
+@runtime_checkable
+class VectorIndex(Protocol):
+    """Any index the benchmark can score: build once, query many."""
+
+    def build(self, vectors: np.ndarray) -> None:
+        """Index an (N, d) float32 matrix of *unit-normalized* vectors."""
+        ...  # TODO
+
+    def query(self, q: np.ndarray, k: int) -> np.ndarray:
+        """Return indices of the approximate top-k for a single (d,) query."""
+        ...
+
+    @property
+    def memory_bytes(self) -> int:
+        """Bytes held by the index payload (vectors + structure)."""
+        ...
+```
+
+```python
+# src/annsearch/exact.py
+import numpy as np
+
+class ExactIndex:
+    """Brute-force cosine/dot oracle. This defines ground truth."""
+
+    def build(self, vectors: np.ndarray) -> None:
+        # TODO: store the (N, d) matrix; assume it is already unit-normalized
+        ...
+
+    def query(self, q: np.ndarray, k: int) -> np.ndarray:
+        # TODO: scores = self._X @ q ; return argpartition top-k, then sort
+        ...
+```
+
+```python
+# src/annsearch/hnsw.py   (choose ONE of hnsw.py / ivf.py)
+from dataclasses import dataclass, field
+import numpy as np
+
+@dataclass
+class HNSW:
+    M: int = 16                 # neighbors per node per layer
+    ef_construction: int = 200  # candidate pool width at build time
+    ef: int = 64                # search beam width (the recall/latency knob)
+    # internal state
+    _layers: list = field(default_factory=list)   # adjacency per layer
+    _entry: int | None = None
+
+    def _assign_layer(self, rng: np.random.Generator) -> int:
+        # TODO: floor(-ln(U) / ln(M)); geometric decay -> O(log N) height
+        ...
+
+    def _search_layer(self, q, entry_points, ef, layer) -> list[int]:
+        # TODO: best-first beam search; maintain a visited set + candidate heap
+        ...
+
+    def _select_neighbors(self, cand, M) -> list[int]:
+        # TODO: diversity heuristic, not just the M nearest
+        ...
+
+    def build(self, vectors: np.ndarray) -> None:
+        # TODO: insert nodes one by one, wiring layers top-down
+        ...
+
+    def query(self, q: np.ndarray, k: int) -> np.ndarray:
+        # TODO: descend layers greedily, then beam-search layer 0 with self.ef
+        ...
+
+    @property
+    def memory_bytes(self) -> int:
+        ...
+```
+
+```python
+# src/annsearch/ivf.py   (the alternative to hnsw.py)
+from dataclasses import dataclass
+import numpy as np
+
+@dataclass
+class IVF:
+    nlist: int = 256    # number of Voronoi cells (~ sqrt(N) to start)
+    nprobe: int = 8     # cells scanned at query time (the recall/latency knob)
+
+    def _kmeans(self, sample: np.ndarray) -> np.ndarray:
+        # TODO: Lloyd's algorithm -> (nlist, d) centroids
+        ...
+
+    def build(self, vectors: np.ndarray) -> None:
+        # TODO: train centroids, assign every vector to its nearest cell,
+        #       build inverted lists {cell_id -> [row indices]}
+        ...
+
+    def query(self, q: np.ndarray, k: int) -> np.ndarray:
+        # TODO: rank centroids, scan the top-`nprobe` lists, merge top-k
+        ...
+
+    @property
+    def memory_bytes(self) -> int:
+        ...
+```
+
+```python
+# src/annsearch/quantize.py
+from typing import Protocol
+import numpy as np
+
+class Codec(Protocol):
+    def encode(self, vectors: np.ndarray): ...
+    def score(self, encoded, q: np.ndarray) -> np.ndarray:
+        """Similarity of the encoded store to a (raw or encoded) query."""
+        ...
+    @property
+    def bytes_per_vector(self) -> int: ...
+
+class Int8Codec:
+    # TODO: per-dim scale + zero-point; store int8; score with scale correction
+    ...
+
+class BinaryCodec:
+    # TODO: sign bits packed with np.packbits; score via popcount(XOR)
+    ...
+
+class MatryoshkaCodec:
+    def __init__(self, dims: int): self.dims = dims
+    # TODO: keep first `dims` components, renormalize, score as dot product
+    ...
+```
+
+```python
+# src/annsearch/metrics.py
+import numpy as np
+
+def recall_at_k(approx: np.ndarray, exact: np.ndarray, k: int) -> float:
+    """Mean over queries of |approx_k ∩ exact_k| / k."""  # TODO
+    ...
+
+def time_queries(index, queries: np.ndarray, k: int) -> dict:
+    """Return latency stats (p50/p95 ms/query) over the query set."""  # TODO
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Dataset + oracle.** Embed (or load) a small corpus — start at $N \approx 10\text{k}$,
+   $d \approx 384$ — normalize, cache to `data/*.npy`, and implement `ExactIndex`.
+   Sanity check: `ExactIndex` on the query set is your ground truth; a query for a
+   dataset vector returns itself at rank 0.
+2. **The ANN index.** Implement HNSW *or* IVF against `VectorIndex`. First get it
+   *correct* (recall ≈ 1.0 at a large `ef`/`nprobe`), then get it *fast*. A useful
+   invariant: as the knob → its max, ANN recall → the exact oracle.
+3. **The sweep harness.** In `run_benchmark.py`, loop over the knob and over $N$,
+   record recall@k and per-query latency, and write tidy long-format CSV to
+   `results/`.
+4. **Compression layer.** Add the three codecs and rerun the recall/latency sweep at
+   a fixed good knob setting, now varying the codec, to trace the recall-vs-memory
+   axis.
+5. **Plots + write-up.** Produce the two figures below and a short paragraph reading
+   off where each curve's knee sits.
+
+Scope guard: one ANN algorithm, three codecs, one small dataset. Resist adding PQ,
+OPQ, GPU kernels, or a second graph type — those are stretch goals, not the week.
+
+## Checkable artifact — Benchmarks
+
+The deliverable that demonstrates the abstract's claims is a benchmark report with
+two axes, all scored against the brute-force oracle on the same embeddings.
+
+**Axis 1 — recall vs. latency (the ANN tradeoff).**
+
+- Sweep the single search knob (`ef` for HNSW, `nprobe` for IVF) across ~6–8 values
+  from "cheap/low-recall" to "expensive/near-exact."
+- Repeat for ~3 dataset sizes $N$ (e.g. 1k / 10k / 50k) to show how the curve shifts
+  as the index grows.
+- **Expected shape:** a monotone-increasing, concave recall-vs-latency curve with a
+  clear knee — recall climbs steeply then saturates near 1.0 while latency keeps
+  rising. ANN should reach, say, ≥0.95 recall@10 at a small fraction of brute-force
+  latency; brute force is the single point at recall = 1.0 and the highest latency,
+  and every ANN point should sit above/left of it (Pareto-better) until the knob is
+  maxed.
+
+**Axis 2 — recall vs. memory (the compression tradeoff).**
+
+- Fix the search knob at a good operating point and vary the codec:
+  float32 → int8 → Matryoshka(d′) → binary.
+- Report bytes/vector and recall@10 for each.
+- **Expected shape:** a descending staircase — int8 costs ~4× less memory for a
+  small recall drop; Matryoshka trades recall smoothly as $d'$ shrinks; binary is
+  ~32× smaller with the largest drop (and is the natural candidate for a
+  filter-then-rerank two-stage scheme, worth noting even if you don't build it).
+
+**Report contents (`results/`):**
+
+- `sweep.csv` — long-format rows of `(index, N, knob_name, knob_value, codec, recall@10, p50_ms, p95_ms, memory_bytes)`.
+- `recall_vs_latency.png` — one line per $N$.
+- `recall_vs_memory.png` — one bar/point per codec.
+- 1–2 paragraphs stating where each knee is and what default you'd ship.
+
+A reader can verify your week by re-running `run_benchmark.py` and checking that the
+CSV reproduces the two curves with the qualitative shapes above.
+
+## How to run and test it
+
+- **Run the pipeline:**
+
+  ```bash
+  uv run python scripts/build_dataset.py      # embed once -> data/*.npy
+  uv run python scripts/run_benchmark.py      # sweep -> results/*.csv + *.png
+  ```
+
+- **Tests (`pytest`), each a cheap correctness gate:**
+  - `test_exact.py` — a dataset vector queried against the index returns itself first.
+  - `test_index_recall.py` — at the max knob, ANN recall@10 ≥ 0.99 vs. the oracle on
+    a tiny fixed dataset (correctness before speed).
+  - `test_quantize.py` — each codec round-trips within tolerance, reported
+    `bytes_per_vector` matches the dtype, and recall is monotone in the compression
+    level on a fixed seed.
+
+- **Determinism:** seed every RNG (layer assignment, k-means init, dataset sampling)
+  so the sweep and tests are reproducible; record the seed in the CSV.
+
+## Security & hygiene
+
+- If you pull embeddings from a hosted API instead of a local model, keep the key in
+  `.env` (loaded at runtime) and commit only `.env.example` — never the real key.
+  Prefer the local model so the week is genuinely $0 and offline.
+- The corpus you embed is untrusted text, not code — you never execute it, so there's
+  no sandboxing concern this week; just don't `eval`/`pickle`-load anything you
+  didn't produce. Load caches with `np.load(..., allow_pickle=False)`.
+- Gitignore `data/` and `results/` so large binaries and any embedded corpus don't
+  land in version control.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. Everything — embedding a small corpus, building the index,
+  and the entire sweep — runs comfortably on a laptop. Keep $N \le 50\text{k}$ and
+  $d \approx 384$ so a full sweep finishes in minutes; no GPU is needed.
+- **Cost:** \$0 with a small local/free embedding model (e.g. a MiniLM via
+  `sentence-transformers`) or precomputed `.npy` vectors. No rented GPU hours.
+- **Subscriptions:** none required. No hosted LLM API and no Docker are needed. A
+  hosted embedding API is optional only if you'd rather not run a local model — in
+  which case a few cents covers embedding the corpus once, and the `.env` hygiene
+  above applies.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Dense embedding generator, brute-force cosine ground-truth runner, and recall-vs-latency / recall-vs-memory plots.
+- **Inspect or write yourself:** HNSW multi-layer graph insertion + greedy `efSearch` beam search (or IVF k-means partition + `nprobe` scan), plus int8/binary quantization & Matryoshka prefix truncation.
+- **Break on purpose:** Set `efSearch = 1` (or `nprobe = 1`) and watch latency plummet while Recall@10 collapses — then sweep upward to see the exact elbow of the recall-latency curve.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Pinecone Learning Center, [*Hierarchical Navigable Small Worlds (HNSW)*](https://www.pinecone.io/learn/series/faiss/hnsw/) — crystal-clear visual explanation of skip-list graphs and `M`/`ef`.
+- Hugging Face Blog, [*Binary & Scalar Quantization + Matryoshka Embeddings*](https://huggingface.co/blog/embedding-quantization).
+
+**Canonical paper / spec (optional 10-min check):**
+- Malkov & Yashunin (2018), [*Efficient and Robust Approximate Nearest Neighbor Search Using HNSW Graphs*](https://arxiv.org/abs/1603.09320) — Figure 1 & Algorithm 2 (`SEARCH-LAYER`).

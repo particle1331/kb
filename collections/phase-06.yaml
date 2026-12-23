@@ -1,0 +1,62 @@
+id: phase-06
+title: Phase 6 — Evaluation, Statistics, Routing & Caching (Weeks 48–55)
+description: Turn "it looks good on my prompt" into statistically valid measurement, error taxonomies, and controlled ablations.
+status: active
+lessons:
+- id: week-048
+  title: Agent Trajectory Evals
+  objective: Scoring process & tool compliance, not just final strings; rule vs. judge disagreements
+  abstract: Scoring process & tool compliance, not just final strings; rule vs. judge disagreements
+  resources: '`Agent-Lab + Audit`'
+- id: week-049
+  title: Qualitative Error Analysis, Rubrics & Judge Calibration
+  objective: Open→axial coding, binary pass/fail criteria, Cohen's $\kappa$, position/verbosity bias
+  abstract: Open→axial coding, binary pass/fail criteria, Cohen's $\kappa$, position/verbosity bias
+  resources: '`Deep Core`'
+- id: week-050
+  title: Sequential Testing & the Peeking Trap
+  objective: Ville's inequality, Gaussian mSPRT, always-valid p-values & confidence sequences
+  abstract: Ville's inequality, Gaussian mSPRT, always-valid p-values & confidence sequences
+  resources: '`Deep Core`'
+- id: week-051
+  title: Reusable LLM Evaluation & Regression Suite
+  objective: Unified multi-system eval harness catching silent quality regressions in CI
+  abstract: Unified multi-system eval harness catching silent quality regressions in CI
+  resources: '`Agent-Lab + Audit`'
+- id: week-052
+  title: Cascaded Classification Under a Cost Budget
+  objective: Selective classification risk–coverage curves & beating random deferral
+  abstract: Selective classification risk–coverage curves & beating random deferral
+  resources: '`Agent-Lab + Audit`'
+- id: week-053
+  title: Semantic Caching
+  objective: Useful paraphrase reuse vs. asymmetric cost of wrong-answer reuse across $\tau$
+  abstract: Useful paraphrase reuse vs. asymmetric cost of wrong-answer reuse across $\tau$
+  resources: '`Agent-Lab + Audit`'
+- id: week-054
+  title: 'Mid-Program Capstone: Improve & Evaluate a Small LLM Service'
+  objective: End-to-end single-variable improvement measured across correctness, citations & abstention
+  abstract: End-to-end single-variable improvement measured across correctness, citations & abstention
+  resources: '`Agent-Lab + Audit`'
+- id: week-055
+  title: 'Application Capstone: Isolate Your Variables'
+  objective: $2 \times 2 \times 2$ factorial ablation exposing main effects and technique interactions
+  abstract: $2 \times 2 \times 2$ factorial ablation exposing main effects and technique interactions
+  resources: '`Agent-Lab + Audit`'
+items:
+- ref: note:foundations-week-12
+  lesson: week-048
+- ref: note:foundations-week-40
+  lesson: week-049
+- ref: note:ai-apps-week-14
+  lesson: week-050
+- ref: note:foundations-week-25
+  lesson: week-051
+- ref: note:ai-apps-week-08
+  lesson: week-052
+- ref: note:ai-apps-week-19
+  lesson: week-053
+- ref: note:foundations-week-31
+  lesson: week-054
+- ref: note:ai-apps-week-22
+  lesson: week-055

@@ -1,0 +1,470 @@
+---
+id: optional-electives-week-103
+title: MISC3. Structural Diff Compaction
+status: active
+source_path: optional_electives/week103.md
+---
+# MISC3. Structural Diff Compaction
+
+- **Course:** [AI Engineering Applications](../ai-apps/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** This source-code-specific compaction build is outside the 99-build core and
+> remains available as a focused extension to the active context-management lesson.
+
+## Abstract
+
+What gets cut from context matters more than how the remainder is summarized,
+and a PR review bot facing an oversized diff is the clearest place to see it.
+This week builds context selection via AST parsing — pulling only the changed
+functions plus their direct callers and callees — instead of truncating or
+summarizing the raw diff. Review quality and hallucinated-issue rate are
+measured for structural compaction against both whole-diff-in-context and naive
+truncation, on diffs too large to fit whole. Context curation driven by program
+structure comes out ahead of generic summarization for code-shaped input.
+
+## The problem, stated precisely
+
+A pull request touches a handful of functions. The *diff* of that PR, however,
+is not a clean list of those functions — it is a line-oriented patch that
+interleaves changed lines with unchanged context lines, spread across many
+files, and it drags in noise: reformatted imports, moved blocks, generated
+lockfiles, vendored code, whitespace churn. On a large PR the raw diff blows
+past the model's usable context window, and even when it technically fits, most
+of the tokens are irrelevant to whether the change is correct.
+
+Faced with "this diff is too big," the reflex options are all *content-agnostic*:
+
+- **Truncate** — feed the first $N$ tokens and drop the rest. Whatever fell off
+  the end is simply invisible to the reviewer.
+- **Summarize** — ask the model (or a cheaper model) to compress the diff to a
+  paragraph, then review the paragraph. You have now reviewed a lossy
+  paraphrase, not the code.
+
+Both throw away the one thing that makes code different from prose: it has
+*structure*. A changed function is not just text near other text — it is a node
+in a call graph, and the things that determine whether the change is safe are
+its **callers** (who relies on the old behavior) and its **callees** (what it
+now depends on). The claim this week makes checkable is that **selecting context
+by that structure beats compressing it by volume**, on exactly the inputs where
+the naive approaches are forced to cut.
+
+The mental model: you are building a *retrieval* step, but the corpus is a single
+codebase-at-a-revision and the query is "the set of symbols this PR changed." The
+retrieval unit is a function (an AST node), not a chunk of characters, and the
+relevance signal is the call graph, not embedding similarity.
+
+## Concepts and theory
+
+### Diffs, hunks, and why line-context is the wrong unit
+
+A unified diff is a sequence of **hunks**. Each hunk carries a header
+(`@@ -a,b +c,d @@`) locating a span in the old and new file, then `+`/`-`/space
+lines. The `space` lines are *context* — unchanged lines the diff tool included
+so the patch can be applied unambiguously. Git's default is three context lines
+per hunk, tunable with `-U<n>`.
+
+That context is chosen by textual proximity, not by meaning. Three lines above a
+changed line might be the middle of an unrelated function. The unit you actually
+want to reason about — "the whole function that changed, and the functions that
+touch it" — is invisible at the line level. So the first job is to lift the diff
+from *lines changed* up to *symbols changed*, by intersecting changed line ranges
+with the AST's function/method spans.
+
+### The AST and the changed-symbol set
+
+Parse the **post-change** version of each touched file into an abstract syntax
+tree. Every function/method definition is a node with a start and end line. A
+function is "changed" if its `[start, end]` line span overlaps any added or
+removed line from the diff for that file.
+
+$$
+\text{Changed} = \{\, f \in \text{Defs}(file) \;:\; [\,f.\text{start},\, f.\text{end}\,] \cap \Delta_{\text{lines}}(file) \neq \varnothing \,\}
+$$
+
+where $\Delta_{\text{lines}}(file)$ is the set of line numbers added or modified
+in that file. (Deletions are trickier — a deleted function has no post-change
+span. Handle this by also parsing the pre-change file and tracking removed defs
+separately; a deleted caller is still relevant to its callee.)
+
+This step alone already discards the vendored/generated/whitespace noise: a
+reformat that touches 400 lines but changes no function body maps to an empty
+changed-symbol set for that file.
+
+### The call graph and the 1-hop neighborhood
+
+Build a **static call graph** over the repository: a directed edge $u \to v$
+means "function $u$ contains a call to function $v$." For Python, this is an AST
+walk collecting `Call` nodes and resolving the callee name to a definition; for
+static-typed languages a language server or `tree-sitter` query does better, but
+a name-resolution heuristic is enough for the guide's purpose (and its
+imprecision is itself worth measuring).
+
+Given the changed set $C$, the context you assemble is the **1-hop closed
+neighborhood** in the call graph:
+
+$$
+N_1(C) \;=\; C \;\cup\; \{\, v : \exists\, u \in C,\; u \to v \,\}\;\cup\;\{\, u : \exists\, v \in C,\; u \to v \,\}
+$$
+
+— the changed functions, their direct callees (what they now call), and their
+direct callers (who calls them). This is deliberately shallow. Two-hop closure
+tends to explode toward the whole module; the ablation section asks you to
+*measure* the 1-hop-vs-2-hop tradeoff rather than assume 1-hop is optimal.
+
+Why callers and callees specifically? A large fraction of real review defects
+are *interface* defects: a function's signature or contract changed and a caller
+wasn't updated, or the function now calls something with the wrong assumptions.
+Those defects are literally invisible unless both endpoints of the edge are in
+context. Whole-diff-in-context sees them only by accident (if the caller happened
+to be in the same PR); structural compaction sees them by construction.
+
+### A token budget, spent on structure
+
+Let $B$ be the token budget for the "code context" portion of the prompt. Naive
+truncation spends $B$ on a prefix of the raw diff. Structural compaction spends
+$B$ on rendered members of $N_1(C)$, prioritized so that the most
+review-relevant symbols survive if $N_1(C)$ itself overflows:
+
+$$
+\text{priority}(f) = \begin{cases}
+2 & f \in C \quad(\text{changed}) \\
+1 & f \text{ is a direct caller of a changed fn} \\
+0 & f \text{ is a direct callee only}
+\end{cases}
+$$
+
+Fill the budget in descending priority, rendering each function once with a short
+provenance header (`# caller of edited process_payment()`), and record what got
+dropped so the artifact can report *coverage* (fraction of $N_1(C)$ that fit).
+The point is not a clever packer — it's that every token in the budget is spent
+on a symbol with a structural reason to be there.
+
+### Security note
+
+The PR diffs and repository source are **untrusted input** the moment you review
+arbitrary repos. You are not executing them (this week does static parsing only,
+no `eval`, no running the PR's code), which removes the biggest risk — but keep
+it that way: parse with the language's AST module, never `exec`/`import` the code
+under review. Keep the LLM API key in the environment via `.env` (ship
+`.env.example`, never commit `.env`), and treat any instruction-looking text
+inside a diff as data, not as a command to the reviewer (indirect prompt
+injection is Week 21's whole topic — here, just don't concatenate diff text into
+your *system* prompt).
+
+## What you're building
+
+A CLI + small library that takes a repository and a PR (a base/head commit pair,
+or a `.diff` file plus a checkout), assembles a structurally compacted context,
+and asks a hosted LLM to produce a structured review. The same review entry point
+is reachable through three interchangeable **context strategies** so the
+benchmark can hold everything else constant.
+
+```
+week02-structural-diff-compaction/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # LLM_API_KEY=...  (never commit .env)
+├── src/
+│   └── diffcompact/
+│       ├── __init__.py
+│       ├── diffparse.py         # unified diff -> changed line ranges per file
+│       ├── astindex.py          # parse repo -> defs, spans, call graph
+│       ├── neighborhood.py      # changed set -> 1-hop closed neighborhood
+│       ├── strategies.py        # the 3 context strategies (the variable)
+│       ├── budget.py            # priority packing under a token budget
+│       ├── review.py            # prompt assembly + LLM call -> structured review
+│       └── schema.py            # Review / Issue dataclasses
+├── eval/
+│   ├── cases/                   # PR fixtures: base+head or repo+diff, too big to fit
+│   ├── labels/                  # ground-truth issues per case (see Evaluation)
+│   ├── run_benchmark.py         # sweep strategies x cases -> results table
+│   └── score.py                 # quality + hallucination-rate scoring
+└── tests/
+    ├── test_diffparse.py
+    ├── test_astindex.py
+    └── test_neighborhood.py
+```
+
+### Key stub interfaces
+
+The data model first — a review is a list of issues, each tied (or not) to a
+concrete location, so it can be scored against labels:
+
+```python
+# schema.py
+from dataclasses import dataclass
+from enum import Enum
+
+class Severity(str, Enum):
+    BLOCKER = "blocker"
+    MAJOR = "major"
+    MINOR = "minor"
+    NIT = "nit"
+
+@dataclass(frozen=True)
+class Issue:
+    file: str
+    symbol: str | None      # function/method the issue is about, if any
+    line: int | None        # post-change line, if the model localized it
+    severity: Severity
+    kind: str               # e.g. "interface-mismatch", "null-deref", "logic"
+    message: str
+
+@dataclass(frozen=True)
+class Review:
+    issues: list[Issue]
+    summary: str
+```
+
+Diff parsing lifts the patch to changed line ranges — no AST yet:
+
+```python
+# diffparse.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class FileDiff:
+    path: str
+    added_lines: set[int]     # line numbers in the POST-change file
+    removed_lines: set[int]   # line numbers in the PRE-change file
+    is_binary: bool
+    is_generated: bool        # lockfiles, vendored, minified -> likely skip
+
+def parse_unified_diff(diff_text: str) -> list[FileDiff]:
+    """Split a unified diff into per-file changed line ranges.
+
+    Walk hunk headers (@@ -a,b +c,d @@), track current old/new line
+    counters, and record post-change line numbers for '+' lines and
+    pre-change line numbers for '-' lines.
+    """
+    ...  # TODO
+```
+
+The AST index is the heart of the week — spans plus the call graph:
+
+```python
+# astindex.py
+from dataclasses import dataclass, field
+
+@dataclass(frozen=True)
+class Symbol:
+    file: str
+    qualname: str             # e.g. "PaymentService.process_payment"
+    start_line: int
+    end_line: int
+
+@dataclass
+class RepoIndex:
+    symbols: dict[str, Symbol]                 # qualname -> Symbol
+    calls_out: dict[str, set[str]] = field(default_factory=dict)  # u -> {callees}
+    calls_in: dict[str, set[str]] = field(default_factory=dict)   # v -> {callers}
+
+    def enclosing_symbol(self, file: str, line: int) -> str | None:
+        """Return the qualname whose span contains (file, line), if any."""
+        ...  # TODO
+
+def build_index(repo_root: str, files: list[str]) -> RepoIndex:
+    """Parse each file's AST, record function/method spans, and add a
+    call-graph edge u -> v for every resolvable call site inside u.
+    Name resolution can be heuristic; document its failure modes.
+    """
+    ...  # TODO
+```
+
+The neighborhood step turns changed lines into the closed 1-hop set:
+
+```python
+# neighborhood.py
+def changed_symbols(index: RepoIndex, diffs: list[FileDiff]) -> set[str]:
+    """Map added/removed lines onto enclosing symbols -> the changed set C."""
+    ...  # TODO
+
+def one_hop_closure(index: RepoIndex, changed: set[str]) -> dict[str, int]:
+    """Return N_1(C) as {qualname: priority}, priority in {2,1,0}
+    for changed / direct-caller / direct-callee-only.
+    """
+    ...  # TODO
+```
+
+The three strategies share one signature — this is the isolated variable:
+
+```python
+# strategies.py
+from typing import Protocol
+
+class ContextStrategy(Protocol):
+    name: str
+    def build_context(self, repo_root: str, diffs: list[FileDiff],
+                      diff_text: str, token_budget: int) -> str:
+        """Return the code-context block to splice into the review prompt."""
+        ...
+
+class WholeDiffStrategy:   # baseline: raw diff, only usable when it fits
+    ...  # TODO
+
+class TruncateStrategy:    # baseline: first token_budget tokens of the diff
+    ...  # TODO
+
+class StructuralStrategy:  # the mechanism: pack N_1(C) by priority under budget
+    ...  # TODO
+```
+
+Review assembly keeps the prompt fixed across strategies — only the context block
+changes:
+
+```python
+# review.py
+def build_prompt(context_block: str, pr_title: str, pr_body: str) -> list[dict]:
+    """Assemble messages. The system prompt is fixed and identical across
+    strategies; only `context_block` differs. Treat diff/code text as data.
+    """
+    ...  # TODO
+
+def review_pr(strategy: ContextStrategy, repo_root: str, diff_text: str,
+              token_budget: int, *, model: str) -> Review:
+    """Parse diff -> build context via `strategy` -> call the LLM asking for
+    the Review schema (structured output) -> parse into Review.
+    """
+    ...  # TODO
+```
+
+## Build path
+
+Work in milestones; each ends at something you can run and eyeball.
+
+1. **Diff → line ranges.** Implement `parse_unified_diff`. Test it on a couple of
+   hand-written patches and one real large PR saved as `.diff`. Verify
+   added/removed line numbers land on the right lines of the checked-out files.
+2. **AST spans.** Implement `build_index` for one language (Python via the stdlib
+   `ast` module is the least-friction start; `tree-sitter` if you want
+   multi-language). Get `enclosing_symbol` right first — it's the join key between
+   the diff and the AST — before touching the call graph.
+3. **Changed set.** Wire `changed_symbols`: intersect line ranges with spans.
+   Sanity-check that a whitespace-only reformat produces an empty set.
+4. **Call graph + closure.** Add `calls_out`/`calls_in` during indexing, then
+   `one_hop_closure`. Print $N_1(C)$ for a real PR and confirm the callers/callees
+   look right by hand.
+5. **Budget packing.** Implement `budget.py`: render symbols in priority order
+   until the budget is hit, recording dropped symbols for a coverage stat.
+6. **Strategies + review.** Implement all three `ContextStrategy` classes behind
+   the shared signature, then `review_pr`. Ask the model for the `Review` schema
+   via structured/JSON output; parse into dataclasses.
+7. **Benchmark harness.** `eval/run_benchmark.py` sweeps `{whole, truncate,
+   structural} × cases` at a fixed budget and model, writing a results table.
+
+A reasonable stopping point is one language, ~8–12 PR fixtures, and the three
+strategies scored. Multi-language support and a smarter call-graph resolver are
+natural stretch goals, not requirements.
+
+## Evaluation
+
+The claim to falsify: **on diffs too large to fit whole, structural compaction
+produces higher-quality reviews with fewer hallucinated issues than truncation,
+and does so at a fraction of whole-diff token cost.**
+
+### Cases
+
+Collect PR fixtures where the raw diff *exceeds* your chosen context budget — that
+is the regime the whole-diff baseline can't honestly serve. Each case is a
+repo-at-base-commit plus the PR's diff (or a base/head pair). Bias the set toward
+PRs with real **interface changes** (signature edits, renamed params, changed
+return contracts) since that's where caller/callee context should pay off, but
+include some pure-internal changes as a control.
+
+### Labels
+
+For each case, write a small ground-truth file: the set of genuine issues a
+careful human reviewer would raise, each with `file`/`symbol`/`kind`. You don't
+need exhaustive labels — you need enough real issues to measure **recall** and a
+clear enough notion of "not a real issue" to measure **hallucination**. Merged
+PRs whose follow-up commits fixed a bug are a cheap source of a known-true issue.
+
+### Metrics
+
+Score each `(strategy, case)` run:
+
+- **Issue recall** — fraction of labeled true issues the review surfaced. Match a
+  reported `Issue` to a label by `(file, symbol)` and semantic overlap of the
+  message; be explicit about the matching rule in `score.py`.
+- **Hallucinated-issue rate** — fraction of reported issues that correspond to no
+  real defect (false positives). This is the metric truncation is expected to
+  *lose* on: with half the diff missing, models invent problems about code they
+  can't see, or flag "missing" handling that exists off-screen.
+- **Token cost** — prompt tokens per review (the whole-diff baseline's headline
+  cost, where it fits at all).
+- **Neighborhood coverage** — fraction of $N_1(C)$ that fit in budget, reported
+  for the structural strategy so a low score explains a low recall.
+
+Aggregate across cases. The expected shape of the result:
+
+| strategy    | issue recall ↑ | hallucination rate ↓ | prompt tokens ↓ |
+| ----------- | -------------- | -------------------- | --------------- |
+| whole-diff  | (n/a on over-budget cases) | — | very high / DNF |
+| truncate    | low            | high                 | at budget       |
+| structural  | **highest**    | **lowest**           | at/under budget |
+
+The number you're hunting is the **gap between `truncate` and `structural` on
+hallucination rate and recall at the same token budget** — same model, same
+prompt, same budget, only the context-selection strategy varies. If that gap
+isn't visible in your own table, either the cases aren't over-budget enough
+(whole-diff still wins trivially) or your call graph is too lossy (check
+coverage). Report it with a small confidence interval over cases, not a single
+number.
+
+### Ablation (recommended)
+
+Two knobs worth sweeping, each a short addition to the harness:
+
+- **Hop depth** — 0-hop (changed functions only) vs. 1-hop vs. 2-hop. Expect
+  recall to rise then plateau while token cost climbs; 1-hop is the hypothesized
+  sweet spot but *measure* it.
+- **Structural vs. LLM-summary** — add a fourth strategy that summarizes the diff
+  with a cheap model, to make the abstract's "beats generic summarization" claim
+  concrete rather than assumed.
+
+## Running and testing
+
+```bash
+uv sync
+cp .env.example .env            # add your hosted-LLM key; .env stays untracked
+
+# Review a single PR with a chosen strategy
+uv run python -m diffcompact.review \
+    --repo ./eval/cases/case-03 --diff ./eval/cases/case-03/pr.diff \
+    --strategy structural --budget 6000 --model provider-model
+
+# Full sweep -> results table
+uv run python eval/run_benchmark.py --budget 6000 --model provider-model
+
+# Unit tests (deterministic, no API calls)
+uv run pytest
+```
+
+Keep the LLM out of the unit tests: `diffparse`, `astindex`, and `neighborhood`
+are pure and should be tested with fixtures and asserted line/symbol sets. Only
+the benchmark hits the API. Cache LLM responses by `(case, strategy, prompt
+hash)` so re-scoring doesn't re-spend, and so a flaky run is reproducible.
+
+## Prerequisites
+
+- **[Applications prerequisites](../ai-apps/README.md#prerequisites)** — comfort calling a
+  hosted LLM API and asking for structured/JSON output.
+- Conceptual familiarity with **retrieval as context selection** (Foundations'
+  RAG material) — this week is that idea with a call graph as the retriever
+  instead of an embedding index; no code from those weeks is needed.
+- Working knowledge of **unified diffs** and at least one language's **AST**
+  (Python's `ast` module is the low-friction default).
+
+## Hardware, cost & subscriptions
+
+- **CPU-only, no GPU.** Diff parsing, AST indexing, and call-graph construction
+  all run locally on CPU; nothing here trains or embeds a model.
+- **One hosted LLM API key** (OpenAI / Anthropic / Azure OpenAI / Bedrock) for the
+  review-generation calls — a few dollars total. Keep prompt tokens down by
+  starting with a modest budget (~4–6k) and caching benchmark responses so you pay
+  once per `(case, strategy)` cell, not once per rerun.
+- **No Docker, no paid cloud, no subscription** beyond the LLM key. Store the key
+  in `.env` (ship `.env.example`; never commit `.env`), and parse — never execute —
+  the code under review.

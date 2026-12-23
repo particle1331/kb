@@ -19,8 +19,8 @@ GUIDE_MARKUP = """\
       <section>
         <h3>1 · Start or resume</h3>
         <p>On <strong>Home → Continue learning</strong>, pick any topic. Each remembers its own place.
-          Open <strong>curriculum</strong> for the full paths; the <strong>learning board</strong> shows what’s up next,
-          underway, ready for review or done.</p>
+          In <strong>Curriculum</strong>, skim the abstracts, then open a lesson.
+          The <strong>learning board</strong> shows what’s up next, underway, ready for review or done.</p>
         <p><strong>First visit?</strong> Try <em>ML101 → One training step</em>. Predict which
           tensors and weights change before you run the code.</p>
       </section>

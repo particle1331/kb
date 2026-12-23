@@ -289,8 +289,12 @@ def course_repo(tmp_path: Path) -> Path:
         "start: spectrum\n"
         "lessons:\n"
         "  - id: certificates\n"
-        "    title: Why are spectral gaps useful?\n"
+        "    title: Spectral Gaps\n"
+        "    question: Why are spectral gaps useful?\n"
         "    objective: Explain a posteriori bounds.\n"
+        "    resources: |\n"
+        "      - Read [@trefethen1997numerical].\n"
+        "      - Try the [exercise](https://example.com/exercise).\n"
         "  - id: spectrum\n"
         "    title: When can a matrix be diagonalized?\n"
         "    objective: Predict perturbation sensitivity.\n"
@@ -312,7 +316,7 @@ def course_repo(tmp_path: Path) -> Path:
 
 def test_course_index_search_and_membership(course_repo: Path) -> None:
     urn = "collection:la-course"
-    for text in ("LA102", "Why are spectral gaps useful?", "perturbation sensitivity"):
+    for text in ("LA102", "Spectral Gaps", "Why are spectral gaps useful?", "perturbation sensitivity"):
         assert [result["urn"] for result in search(course_repo, text)] == [urn]
     for text in ("LA101", "tensor networks", "unicorn", "pterodactyl"):
         assert search(course_repo, text) == []
@@ -343,16 +347,19 @@ def test_collection_lessons_in_cli_and_mcp(
         "purpose": "Connect algebra and computation.",
         "start": "la-course",
     }
-    assert collection["start"] == "spectrum"
+    assert collection["start"] == "certificates"
     first, second = collection["lessons"]
     assert first == {
         "id": "certificates",
-        "title": "Why are spectral gaps useful?",
+        "title": "Spectral Gaps",
+        "question": "Why are spectral gaps useful?",
         "objective": "Explain a posteriori bounds.",
         "minutes": None,
+        "resources": "- Read [@trefethen1997numerical].\n- Try the [exercise](https://example.com/exercise).",
         "items": [],
     }
-    assert (second["id"], second["minutes"]) == ("spectrum", 20)
+    assert (second["id"], second["minutes"], second["question"]) == ("spectrum", 20, None)
+    assert second["resources"] is None
     items = collection["items"]
     assert [item["urn"] for item in items] == ["note:eigenvalues", "note:svd", "project:svd-lab"]
     assert [item.get("lesson") for item in items] == ["spectrum", None, "spectrum"]
@@ -374,10 +381,13 @@ def test_collection_lessons_in_cli_and_mcp(
     assert main(args) == 0
     text = capsys.readouterr().out
     assert "course: LA102 | Mathematics" in text
-    assert text.index("1. Why are spectral gaps useful?") < text.index(
-        "2. When can a matrix be diagonalized? (20 min) [suggested start]"
+    assert text.index("1. Spectral Gaps\n       Why are spectral gaps useful?") < text.index(
+        "2. When can a matrix be diagonalized? (20 min)"
     )
+    assert "suggested start" not in text.lower()
     assert "Predict perturbation sensitivity." in text
+    assert text.count("Resources:") == 1
+    assert "Resources:\n         - Read [@trefethen1997numerical]." in text
     assert "further material:\n    2. note:svd - Singular Value Decomposition" in text
 
 

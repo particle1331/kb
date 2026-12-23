@@ -1,0 +1,453 @@
+---
+id: enterprise-ai-week-09
+title: EAI09. Build-vs-Buy Vendor Evaluation
+status: active
+source_path: enterprise-ai/week09.md
+---
+# EAI09. Build-vs-Buy Vendor Evaluation
+
+- **Course:** [Enterprise AI Engineering](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+This comparison, written down and defensible, is a real work product enterprise AI
+engineers are asked for, and "we should just build it" is rarely the right default
+answer. This week picks a specific enterprise use case and structurally evaluates
+two or three real options — a hosted API, a self-hosted model, a third-party
+platform — against a written rubric covering cost, compliance, latency, and lock-in
+risk, culminating in a decision memo. The completed memo carries a defensible
+recommendation backed directly by the rubric scores. The result is a rehearsed,
+real work product for the "tell me about a build-vs-buy decision you made"
+interview question.
+
+This is a **document week**. The deliverable that gets checked is prose — a memo a
+reviewer could act on — not a running system. The engineering discipline is in the
+*method*: a rubric with explicit weights, evidence gathered rather than asserted,
+and a recommendation that falls out of the scores instead of being reverse-justified
+after you already picked a favorite. The optional code exists only to turn two of
+the rubric axes (latency and cost) from guesses into measurements.
+
+## Prerequisites
+
+- **Writing:** comfort producing structured prose for a technical and business
+  audience, since this week's output is reviewed for clarity and completeness.
+- **Conceptual, not code:** a working mental model of the three delivery shapes you'll
+  be comparing — a **hosted LLM API**, a **self-hosted / open-weights model** you run
+  yourself, and a **third-party platform** that wraps a model in an application layer.
+  You do not need to have built all three; you need to be able to reason about their
+  cost, compliance, and operational differences.
+- **No prior week required.** This is a research-and-writing deliverable that stands
+  alone. It *pairs* naturally with the compliance and cost themes of the earlier
+  weeks (network isolation, cost attribution, data lifecycle) — you may reuse those
+  as concrete evidence — but nothing here builds on their code.
+- **Optional tooling** (only if you run the benchmark harness): a Python 3.11+
+  environment, `git`, a package manager (`uv` recommended), Docker if you self-host a
+  small model locally, and one hosted LLM API key.
+
+## What you'll be able to do by the end
+
+- Frame a real enterprise use case as a **build-vs-buy decision** with named,
+  comparable options rather than a vibe.
+- Design a **weighted scoring rubric** whose axes (cost, compliance, latency,
+  lock-in risk) and weights are chosen *before* you look at the contenders.
+- Estimate **total cost of ownership (TCO)**, not just sticker price, and reason
+  about **lock-in / switching cost** as a quantity rather than an adjective.
+- Gather **evidence** — including real latency/cost measurements from a tiny harness —
+  and cite it so a reviewer can trust each score.
+- Write a **decision memo** whose recommendation is *traceable* to the scorecard, and
+  defend it out loud in an interview.
+
+## Mental model: the recommendation should be an output, not an input
+
+The failure mode of every build-vs-buy doc is **motivated reasoning**: the author
+already knows they want to build (it's more fun) or buy (it's less work), and the
+"evaluation" is a costume for a decision already made. A defensible memo inverts
+that. You fix the **axes** and their **weights** first, gather **evidence** per
+option per axis, convert evidence to **scores**, and let the weighted sum *tell you*
+the answer. If the number surprises you, that's the method working — you either
+learned something or you mis-weighted, and either way you write down which.
+
+So the artifact you're really building is a small, auditable decision function:
+
+$$
+\text{recommendation} = \arg\max_{o \in \text{options}} \; \sum_{i} w_i \, s_i(o)
+$$
+
+and the memo is the human-readable explanation of that function's inputs and output.
+Everything below is in service of making each $w_i$ and each $s_i(o)$ defensible.
+
+## Key concepts & definitions
+
+- **Build vs. buy.** "Build" = you own and operate the capability (self-host a model,
+  write the serving/ops layer). "Buy" = you rent it (a hosted API, or a third-party
+  platform). Most real answers are a **spectrum** — buy the model, build the guardrails;
+  or buy the platform but self-host the vector store — so name the *specific* boundary
+  each option draws.
+- **The three canonical options** for an LLM feature:
+  - **Hosted API** — call someone else's model over the network (OpenAI, Anthropic,
+    Azure OpenAI, Bedrock). Lowest ops burden, highest per-token price at scale,
+    strongest data-residency questions.
+  - **Self-hosted / open-weights** — run an open model on infra you control. Highest
+    ops burden, best data control, real fixed cost even at zero traffic.
+  - **Third-party platform** — a vendor product that wraps a model in an app layer
+    (RAG-as-a-service, an agent platform, a support-bot SaaS). Fastest to ship,
+    highest lock-in, hardest to audit.
+- **Total cost of ownership (TCO).** The all-in cost over a horizon $T$, not the
+  per-unit price. Includes usage/licensing **plus** the engineering time to build and
+  operate, infra, monitoring, and the cost of the compliance work each option forces.
+- **Lock-in / switching cost.** What it would cost — in money *and* calendar time — to
+  leave this option later. Driven by proprietary formats, data gravity, bespoke
+  integration surface, and contractual terms (egress fees, minimum commits).
+- **Compliance / data residency.** Where the data physically goes and who can touch
+  it: does prompt content leave your boundary, can you get a signed DPA / no-training
+  guarantee, does it satisfy the region/regulatory constraint (GDPR, HIPAA, a
+  "data can't leave the tenant" rule). This is a **first-class rubric axis**, not a
+  footnote — it's frequently the axis that kills an otherwise-cheap option.
+- **Weighted rubric.** A fixed set of axes, each with a weight $w_i$ (summing to 1) and
+  a per-option score $s_i$ on a common scale (say 1–5). The **weights encode business
+  priorities**; the **scores encode evidence**. Keeping those two separate is the whole
+  trick.
+- **Weakest-link / veto axis.** Some axes aren't tradeable — if an option *fails*
+  compliance outright, no amount of cheapness saves it. Mark such axes as **gating**
+  so a fatal score can veto rather than merely lower the total.
+- **Decision memo.** A short, structured document: context, options, method, evidence,
+  scores, recommendation, risks. Written for a reader who will *decide*, not admire.
+
+## The scoring model — the math that earns its place
+
+**Weighted score.** With axes $i = 1 \dots n$, weights $w_i \ge 0$ normalized so
+$\sum_i w_i = 1$, and per-option scores $s_i(o)$ on a fixed scale (e.g. $\{1,\dots,5\}$):
+
+$$
+\text{Score}(o) = \sum_{i=1}^{n} w_i \, s_i(o), \qquad \sum_{i=1}^{n} w_i = 1 .
+$$
+
+Pick the option with the highest $\text{Score}(o)$ — unless a gating axis vetoes it.
+
+**Gating (veto) axes.** Let $G$ be the set of gating axes and $\tau_i$ a minimum
+acceptable score on axis $i$. Define the eligible set
+
+$$
+\mathcal{E} = \{\, o : s_i(o) \ge \tau_i \ \text{for all } i \in G \,\},
+$$
+
+and choose $\arg\max_{o \in \mathcal{E}} \text{Score}(o)$. If $\mathcal{E}$ is empty,
+the honest memo says "none of these clear the bar" and reframes the use case — that is
+itself a valid, defensible outcome.
+
+**Score normalization for cost/latency.** Cost and latency are *lower-is-better*
+continuous numbers; convert them to the 1–5 scale before weighting, e.g. min–max
+inverted:
+
+$$
+s_{\text{cost}}(o) = 1 + 4 \cdot \frac{C_{\max} - C(o)}{C_{\max} - C_{\min}} ,
+$$
+
+so the cheapest option scores 5 and the priciest scores 1, with the rest linearly in
+between. Do the same for measured latency. Write the mapping down so a reviewer can
+reproduce a score from the raw evidence.
+
+**TCO over a horizon.** For option $o$ over $T$ months at monthly request volume $Q$:
+
+$$
+\text{TCO}(o, T) = \underbrace{F(o)}_{\text{one-time build}}
+\; + \; T \cdot \Big( \underbrace{c_{\text{usage}}(o)\, Q}_{\text{per-request}}
+\; + \; \underbrace{c_{\text{infra}}(o)}_{\text{fixed / mo}}
+\; + \; \underbrace{c_{\text{ops}}(o)}_{\text{eng time / mo}} \Big) .
+$$
+
+The instructive move is plotting $\text{TCO}$ vs. $Q$ for each option: a hosted API is
+usually cheap at low volume and expensive at high volume; self-hosting is the reverse
+(high fixed cost, low marginal cost). Their **crossover volume** $Q^\*$ — where two
+options' TCO lines intersect — is often the single most decision-relevant number in the
+whole memo, so surface it explicitly.
+
+**Lock-in / switching cost** as a modeled quantity, not an adjective. Estimate the
+expected cost to exit later:
+
+$$
+L(o) = p_{\text{switch}} \cdot \big( \text{migration eng-time} \cdot r + \text{egress \& contract fees} \big),
+$$
+
+where $p_{\text{switch}}$ is your rough probability of needing to switch within the
+horizon and $r$ is a loaded engineering rate. You don't need false precision — the
+point is to make lock-in a line you can defend, then map it onto the 1–5 axis like the
+others.
+
+## What you're producing & how it's organized
+
+The **primary deliverables are documents.** The optional harness is a thin supporting
+tool to produce two of the evidence numbers (latency, per-request cost). Nothing below
+is provided — you write the memo, fill the rubric, and (optionally) build the harness
+from the stubs.
+
+```
+week09/
+├── README.md
+├── docs/
+│   ├── decision-memo.md         # THE deliverable — the graded artifact
+│   ├── rubric.md                # axes, weights, scoring guide (fill before scoring)
+│   ├── scorecard.md             # the filled table: options × axes → weighted total
+│   └── evidence/                # citations & raw numbers backing each score
+│       ├── cost-model.md        # TCO assumptions, per-option cost breakdown, Q* crossover
+│       ├── compliance-notes.md  # data-residency findings, DPA/no-train status per option
+│       └── latency-results.md   # numbers exported from the harness (or hand-gathered)
+├── harness/                     # OPTIONAL supporting tooling
+│   ├── pyproject.toml
+│   ├── .env.example             # API keys referenced by name only — never a real .env
+│   ├── benchmark.py             # measure p50/p95 latency + per-request cost per option
+│   ├── options.py               # Option protocol + one adapter per contender
+│   └── report.py                # summarize runs → tables for evidence/latency-results.md
+└── results/                     # generated CSV/plots from the harness (git-ignored)
+```
+
+If you skip the harness entirely, you still have a complete, checkable week — just
+gather latency/cost from published pricing pages and vendor benchmarks and cite them
+in `evidence/`. The harness upgrades those axes from *cited* to *measured*.
+
+### Document templates (fill the headings)
+
+**`docs/rubric.md`** — decide these *before* looking hard at any option:
+
+```markdown
+# Rubric — <use case name>
+
+## Axes & weights (weights sum to 1.0)
+| Axis            | Weight | Gating? | What a 5 looks like | What a 1 looks like |
+| --------------- | ------ | ------- | ------------------- | ------------------- |
+| Cost (TCO)      | 0.30   | no      | ...                 | ...                 |
+| Compliance      | 0.30   | YES     | ...                 | ...                 |
+| Latency         | 0.20   | no      | ...                 | ...                 |
+| Lock-in risk    | 0.20   | no      | ...                 | ...                 |
+
+## Scoring guide (1–5) per axis
+- Cost: normalized from TCO at expected volume Q = ... (see cost-model.md).
+- Compliance: gating — a fatal finding (data leaves boundary, no DPA) caps at <tau>.
+- Latency: normalized from measured p95 (see latency-results.md).
+- Lock-in: normalized from L(o) estimate (see cost-model.md).
+```
+
+**`docs/scorecard.md`** — the computed result the memo points at:
+
+```markdown
+# Scorecard — <use case name>
+
+| Axis (weight)        | Option A: Hosted API | Option B: Self-hosted | Option C: Platform |
+| -------------------- | -------------------- | --------------------- | ------------------ |
+| Cost (0.30)          | s=..                 | s=..                  | s=..               |
+| Compliance* (0.30)   | s=..                 | s=..                  | s=..               |
+| Latency (0.20)       | s=..                 | s=..                  | s=..               |
+| Lock-in (0.20)       | s=..                 | s=..                  | s=..               |
+| **Weighted total**   | **..**               | **..**                | **..**             |
+| Eligible after gate? | yes/no               | yes/no                | yes/no             |
+
+*Compliance is a gating axis: a score below <tau> vetoes the option regardless of total.
+
+**Winner:** Option __ — highest weighted total among eligible options.
+```
+
+**`docs/decision-memo.md`** — the graded artifact. Suggested section skeleton:
+
+```markdown
+# Decision Memo: Build vs. Buy for <use case>
+
+**Author / date / audience:** ...
+**Recommendation (one sentence, up front):** We should <build|buy|hybrid> using
+<Option X> because it wins on <the axes that decided it>.
+
+## 1. Context & use case
+What the feature is, who uses it, expected volume Q, and the hard constraints
+(regulatory, latency budget, budget cap).
+
+## 2. Options considered
+Option A / B / C — what each actually is, and the build/buy boundary it draws.
+
+## 3. Evaluation method
+The rubric: axes, weights, why those weights, which axes gate. (Link rubric.md.)
+
+## 4. Evidence
+Per axis, the numbers and their sources — cost model, compliance findings,
+measured latency, lock-in estimate. (Link evidence/.)
+
+## 5. Scores
+The scorecard, and one line per cell explaining the score from the evidence.
+
+## 6. Recommendation
+The winner, why it wins *from the scores*, and the crossover volume Q* at which
+the answer would flip.
+
+## 7. Risks & what would change this decision
+Top 3 risks of the chosen option and the trigger that would make you revisit.
+```
+
+### Stub interfaces (optional harness only)
+
+Signatures and docstrings, bodies left as `...`/`# TODO`. Build these only if you want
+measured latency/cost instead of cited numbers. Keep every option behind one interface
+so the benchmark treats them identically.
+
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass(frozen=True)
+class CallResult:
+    """One request's outcome for benchmarking."""
+    latency_s: float          # wall-clock time for the call
+    prompt_tokens: int
+    completion_tokens: int
+    usd_cost: float           # computed from the option's price sheet
+    ok: bool                  # False on error/timeout (still recorded)
+
+class Option(Protocol):
+    """A contender in the evaluation: hosted API, self-hosted model, or platform.
+
+    Implementations must NOT hardcode secrets — read keys from the environment
+    (see .env.example) so nothing sensitive is ever committed.
+    """
+    name: str
+    def call(self, prompt: str) -> CallResult:
+        """Issue one representative request and return timing + token + cost data."""
+        ...
+
+class HostedApiOption:
+    def __init__(self, model: str, price_per_1k_in: float, price_per_1k_out: float) -> None:
+        """Read the API key from env; store per-token pricing for cost math."""
+        ...  # TODO
+    def call(self, prompt: str) -> "CallResult": ...  # TODO: time the request; compute usd_cost
+
+class SelfHostedOption:
+    def __init__(self, base_url: str, fixed_monthly_usd: float) -> None:
+        """Point at a locally served open model (e.g. a Docker container). Marginal
+        per-request $ ~ 0; fixed_monthly_usd carries the real cost into the TCO model."""
+        ...  # TODO
+    def call(self, prompt: str) -> "CallResult": ...  # TODO
+```
+
+```python
+def benchmark(option: "Option", prompts: list[str], *, runs: int) -> list["CallResult"]:
+    """Call `option` over `prompts` x `runs`, returning every CallResult (including
+    failures). Do NOT average here — keep raw results so report.py can compute p50/p95."""
+    ...  # TODO
+
+def summarize(results: list["CallResult"]) -> dict:
+    """Reduce raw results to the evidence numbers: p50/p95 latency, success rate,
+    mean usd_cost per request. Return a dict ready to drop into latency-results.md."""
+    ...  # TODO
+```
+
+```python
+def tco(option_name: str, *, fixed_build_usd: float, fixed_monthly_usd: float,
+        usd_per_request: float, requests_per_month: int, horizon_months: int) -> float:
+    """TCO(o, T) from the cost model above. Vary requests_per_month to find the
+    crossover volume Q* where two options' TCO curves intersect."""
+    ...  # TODO
+```
+
+## How to build it — milestones
+
+1. **Pick the use case.** One concrete, bounded enterprise feature (e.g. "internal
+   support-ticket summarizer", "contract-clause extractor"). Write its volume $Q$,
+   latency budget, and hard constraints down first — these drive the weights.
+2. **Name the options.** Two or three *real, specific* contenders: a named hosted
+   model, a named open-weights model you'd self-host, and/or a named platform. Vague
+   ("some open model") isn't defensible.
+3. **Define the rubric.** Fill `rubric.md`: axes, weights (justified by the use case),
+   which axes gate, and the 1–5 scoring guide per axis — **before** you research the
+   options, so the weights aren't reverse-engineered from a favorite.
+4. **Gather evidence.** Cost model + Q\* crossover in `cost-model.md`; data-residency /
+   DPA / no-training findings in `compliance-notes.md`; latency/cost in
+   `latency-results.md` — measured via the harness or cited from pricing/benchmarks.
+5. **Score.** Convert evidence to 1–5 per axis using the normalization rules; fill
+   `scorecard.md`; apply the gate; compute weighted totals.
+6. **Write the memo.** `decision-memo.md`, recommendation up front, every score
+   traceable to evidence, plus the risks and the trigger that would flip the decision.
+7. **Rehearse.** Say the recommendation and its two strongest supporting numbers out
+   loud in under a minute — that's the interview deliverable.
+
+## Checkable artifact — Decision memo + scorecard
+
+The graded artifact is the pair `docs/decision-memo.md` + `docs/scorecard.md`, judged
+by whether the **recommendation follows from the rubric scores** rather than from the
+author's preference. It passes when an independent reviewer can verify all of:
+
+- **Weights precede options.** The rubric's weights are justified by the use case's
+  constraints, not tuned to make a favorite win. A reader can see *why* compliance is
+  0.30 and not 0.10 for *this* use case.
+- **Every score is backed.** Each cell in the scorecard cites a specific number or
+  finding in `evidence/` — a measured p95 latency, a per-request cost, a DPA status —
+  not an adjective. No "feels fast", no "probably compliant".
+- **The recommendation is the arg-max.** The chosen option is the highest weighted
+  total *among options that clear the gate*. If the winner is not the raw top score
+  because a gate vetoed a cheaper option, the memo says so explicitly.
+- **The flip point is named.** The memo states the crossover volume $Q^\*$ (or the
+  specific finding) at which the recommendation would change — proof the author
+  understands the decision is conditional, not absolute.
+
+*Expected shape of the result:* a one-page-ish memo whose first sentence is the
+recommendation, a scorecard table where the weighted totals visibly produce that
+recommendation, and an `evidence/` folder where each score is defensible. A reviewer
+should be able to disagree with a **weight** and re-run the arithmetic in their head to
+see whether the answer changes — that reproducibility is the mark of a defensible memo.
+
+### Interview-readiness self-check (optional)
+
+Answer these from your own memo without notes; if you can't, the memo isn't done:
+
+- "Why buy instead of build here?" → the two axes that decided it.
+- "When would you have built instead?" → your $Q^\*$ or the constraint that flips it.
+- "What's the biggest risk of your pick?" → the top risk and its mitigation.
+
+## How to run & test (optional harness)
+
+Skip entirely if you gathered latency/cost by citation. If you built the harness:
+
+```bash
+# from within courses/enterprise-ai/week09/harness/
+cp .env.example .env                 # fill in real keys locally; .env is git-ignored
+uv sync                              # or: pip install -e .
+# self-host a small open model for the self-hosted option, e.g. via Docker, then:
+uv run python benchmark.py           # runs each option, writes raw results to ../results/
+uv run python report.py              # p50/p95 latency + mean $/request → tables you paste into evidence/
+```
+
+Security & hygiene for the harness:
+
+- **No secrets committed.** Keys come from the environment; commit only `.env.example`
+  with key *names*, never values. The real `.env` stays git-ignored.
+- **Costs are real.** Each benchmarked call to a hosted API costs money — keep prompt
+  sets tiny and `runs` small; the goal is a representative p95, not a load test. Stay
+  well within the course's under-\$50 envelope.
+- **Isolate the self-hosted option.** Run it in a container so it doesn't leak into
+  your host environment, mirroring how you'd actually evaluate it.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The deliverable is a document; the optional harness runs a
+  small open model on CPU (short prompts, few runs) purely to sample latency — no GPU
+  is required and none would change the decision.
+- **Cost:** \$0 if you evaluate by citation. A few dollars at most if you trial a
+  hosted API to gather real latency/cost evidence — keep prompt sets and run counts
+  tiny; this is sampling, not benchmarking at scale. Comfortably inside the course's
+  under-\$50 total.
+- **Subscriptions / secrets:** none required. If you run the harness against a hosted
+  API, use one of the course's allowed providers (OpenAI/Anthropic/Azure OpenAI/
+  Bedrock) via an env-loaded key; commit only `.env.example`, never a real `.env`.
+  Docker is optional this week, used only if you self-host a model to measure the
+  self-hosted option firsthand.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Optional spreadsheet/markdown rubric scorer and cost-projection table.
+- **Inspect or write yourself:** **Do this yourself (Design/Reading mode):** Write the weighted evaluation rubric (cost, compliance, latency, lock-in, eng headcount), score 3 real options honestly, and author the 2-page decision memo — then use an AI agent as a *hostile CFO/CISO reviewer* to attack your assumptions.
+- **Break on purpose:** Flip one major assumption (e.g., 5× traffic growth or a strict zero-egress compliance mandate) and verify whether your rubric cleanly flips the winning recommendation.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Chip Huyen, *AI Engineering* (Chapter on Build vs. Buy & Model Selection).
+- Will Larson, [*Writing Engineering Strategy & RFCs*](https://lethain.com/engineering-strategy/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Amazon PR/FAQ & Engineering RFC Decision Memo templates — industry structure for high-stakes vendor decisions.

@@ -1,0 +1,485 @@
+---
+id: ai-apps-week-20
+title: AI20. Production Vector Search with pgvector
+status: active
+source_path: ai-apps/week20.md
+---
+# AI20. Production Vector Search with pgvector
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Building HNSW by hand explains the algorithm, but a production system stores
+embeddings next to the relational data they belong to and queries both together,
+which makes the interesting problems metadata filtering, index selection,
+freshness, and transactional consistency rather than the ANN math itself. This
+week builds semantic search on Postgres with the pgvector extension: embeddings
+live in a table alongside their metadata, HNSW and IVFFlat indexes are created and
+tuned, and filtered vector search combines a relational `WHERE` clause with
+nearest-neighbor ordering — exercising the pre-filter-versus-post-filter decision
+that determines whether a selective filter returns correct results or silently
+drops the true neighbors. Recall and latency are benchmarked against a
+brute-force baseline over the same data across index type, the `lists`/`m`/`ef_search`
+build-and-query parameters, and several filter selectivities, alongside the cost
+of incremental upserts and deletes so index freshness is measured, not assumed.
+The result is a production vector-store operating profile grounded in your own
+numbers — when pgvector's HNSW or IVFFlat is the right index, which knobs move
+recall versus latency, and how filtered search must be structured to stay correct
+— the layer every managed vector database is a repackaging of.
+
+## Prerequisites
+
+- **Conceptual:** Foundations Week 14 (ANN vector search from scratch) for the
+  HNSW/IVF internals this week now drives through a real engine — you should already
+  know *why* a graph or a coarse-quantizer index beats a linear scan, so here you
+  can focus on operating one rather than reinventing it. Foundations Week 16 (RAG
+  with an eval suite) for the recall@k methodology the benchmark reuses.
+- **SQL comfort:** you can write `CREATE INDEX`, `EXPLAIN ANALYZE`, a `WHERE` clause,
+  and a transaction. No prior pgvector experience assumed.
+- **Docker:** you can run a container from a `compose` file and connect to it. This
+  week's Postgres runs in Docker; nothing else needs it.
+- **Embeddings:** you can call an embedding model (hosted or local) and get back a
+  fixed-dimension float vector. Reuse whatever you used in the retrieval weeks.
+
+## The one idea: vector search is a database problem
+
+Foundations treated the index as the whole system — a graph in memory, queried in
+isolation. Production inverts that. The embedding is one column on a row that also
+carries `tenant_id`, `created_at`, `language`, `is_published`, and the source text.
+Real queries are never "nearest neighbors of $q$"; they are "nearest neighbors of
+$q$ **among rows this user is allowed to see, in English, published this quarter**."
+The moment a `WHERE` clause enters, the ANN index and the relational filter fight
+over who runs first, and getting that order wrong doesn't crash — it silently
+returns confident, wrong answers. That failure mode, not recall on an unfiltered
+benchmark, is what separates a demo from a production vector store.
+
+pgvector is the cleanest place to learn this because it makes the seam visible. The
+vector is just a column type; the index is just an index; the filter is just SQL.
+Nothing is hidden behind a managed API, so every tradeoff a hosted vector database
+makes for you is one you make explicitly here.
+
+### Distance operators and what your metric must match
+
+pgvector exposes distances as operators, and the operator you index on must match
+the metric your embedding model was trained for:
+
+| Operator | Distance | Use when |
+| --- | --- | --- |
+| `<->` | L2 (Euclidean) | model trained on Euclidean geometry |
+| `<#>` | negative inner product | raw dot-product models |
+| `<=>` | cosine distance | most sentence/text embeddings |
+
+Most modern text embeddings are cosine-normalized, so you'll almost certainly use
+`<=>`. The subtlety: an HNSW or IVFFlat index is built *for one operator class*.
+Query with a different operator and Postgres silently ignores the index and does a
+brute-force scan — fast to write, catastrophic at scale, and invisible until you
+read the `EXPLAIN` plan. Normalizing to unit vectors makes cosine and inner product
+rank-equivalent; decide your convention once and enforce it at insert time.
+
+For unit-norm vectors $u, v$, cosine similarity is $\cos(u,v)=u\cdot v$ and pgvector's
+cosine *distance* is $1-\cos(u,v)$, so ordering by `<=>` ascending returns most-similar
+first. Keep that identity in mind when you sanity-check results against your own
+brute-force NumPy computation.
+
+### The two indexes, and their opposite tradeoffs
+
+pgvector ships two approximate indexes. They are not interchangeable; they sit at
+opposite ends of a build-cost/query-cost tradeoff.
+
+**IVFFlat** partitions vectors into `lists` clusters (via k-means) and, at query
+time, scans only the `probes` nearest clusters. Fast to build, smaller, but recall
+depends on data being present *before* you build the index — it must see the vectors
+to cluster them. A useful rule of thumb pgvector's own docs give:
+
+$$\texttt{lists} \approx \frac{N}{1000}\ \text{for}\ N \le 10^6, \qquad \texttt{lists} \approx \sqrt{N}\ \text{for}\ N > 10^6$$
+
+and at query time set `probes` in roughly the $\sqrt{\texttt{lists}}$ range, trading
+recall for latency. Too few lists → giant clusters → slow. Too many → each cluster
+tiny → you must probe many to find neighbors.
+
+**HNSW** builds a multi-layer navigable small-world graph. Slower and more memory to
+build, but higher recall at a given latency and — crucially — it can be built on an
+empty table and stays good as you insert. Two build knobs, `m` (edges per node) and
+`ef_construction` (candidate list size while building), and one query knob,
+`ef_search` (candidate list size while querying). Larger `ef_search` → higher recall,
+higher latency, a monotone dial you'll sweep in the benchmark.
+
+The headline you're going to verify with your own numbers: **IVFFlat wins build time
+and memory; HNSW wins recall-at-latency and tolerates a growing table.** Which matters
+depends on whether your workload is write-heavy or read-heavy — exactly the decision
+a managed vector DB makes silently on your behalf.
+
+### The pre-filter vs post-filter trap
+
+This is the week's sharp edge. You want the nearest neighbors *that also satisfy* a
+`WHERE` clause. There are two ways it can happen, and they are not equivalent:
+
+- **Post-filter:** the ANN index returns its top-$k$ by distance, *then* the filter
+  drops rows that don't match. If your filter is selective — say 1% of rows match —
+  the index's top-$k$ may contain **zero** matching rows, and you return a short,
+  or empty, or wrong result set. The true neighbors were never fetched.
+- **Pre-filter:** the filter restricts the candidate set *first*, and the vector
+  search runs within it. Correct, but the ANN index may not be usable over an
+  arbitrary filtered subset, so Postgres can fall back to an exact scan of the
+  filtered rows — fast if the filter is very selective, slow if it isn't.
+
+pgvector's actual behavior is subtler than "pick one": with an approximate index and
+a `WHERE` clause, it applies the filter and keeps scanning the index until it has
+enough matching candidates, governed by `ef_search` (HNSW) or `probes` (IVFFlat). If
+those are too small relative to the filter's selectivity, recall collapses — you get
+*approximate results over an approximately-filtered set*. The mitigations you'll
+measure:
+
+- raise `ef_search`/`probes` so more candidates survive the filter;
+- add a **partial index** or a **B-tree index on the filter column** so a selective
+  filter can pre-restrict cheaply;
+- for very selective filters, accept an exact scan (drop the ANN index for that path)
+  because scanning 1% of rows exactly can beat an approximate index that keeps missing.
+
+Define filter **selectivity** as $s = \frac{|\{\text{rows matching WHERE}\}|}{N}$. The
+benchmark's whole job on this axis is to plot recall against $s$ and show where each
+strategy breaks. There is no single right answer — there's a crossover, and you find
+it empirically.
+
+## What you're building
+
+A small, self-contained semantic-search service over Postgres + pgvector, plus a
+benchmark harness that turns the tradeoffs above into numbers. Suggested layout:
+
+```
+week20-pgvector-search/
+├── docker-compose.yml          # pgvector/pgvector:pg16 (you write this)
+├── .env.example                # DB_URL, EMBED_MODEL — committed template, never real secrets
+├── .gitignore                  # ignores .env, data dumps, benchmark artifacts
+├── pyproject.toml
+├── sql/
+│   ├── 001_schema.sql          # CREATE EXTENSION vector; documents table + metadata columns
+│   ├── 002_indexes.sql         # HNSW / IVFFlat / B-tree index DDL, parameterized by comment
+│   └── queries.sql             # reference read-only query shapes with EXPLAIN
+├── src/
+│   ├── config.py               # env-driven settings; no hard-coded credentials
+│   ├── db.py                   # connection pool, context-managed transactions
+│   ├── embed.py                # text -> unit-norm vector (hosted or local model)
+│   ├── store.py                # upsert / delete / search over the documents table
+│   ├── index.py                # build/drop HNSW & IVFFlat with given params
+│   └── search.py               # filtered search: pre/post-filter strategies
+├── bench/
+│   ├── corpus.py               # load/generate a labeled corpus with metadata
+│   ├── groundtruth.py          # exact brute-force neighbors = recall oracle
+│   ├── run.py                  # sweep index x params x selectivity; write results
+│   ├── freshness.py            # upsert/delete cost + recall-after-churn
+│   └── report.py               # aggregate -> tables/plots (the artifact)
+└── tests/
+    ├── test_store.py
+    ├── test_search_correctness.py
+    └── test_index_used.py      # asserts EXPLAIN actually uses the index
+```
+
+You are writing all of this yourself. The stubs below fix the interfaces; the bodies
+are yours.
+
+### Schema and the security seam
+
+The table is the whole design. Vector column, metadata columns you'll filter on, and
+the source text:
+
+```sql
+-- sql/001_schema.sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE documents (
+    id           BIGSERIAL PRIMARY KEY,
+    external_id  TEXT UNIQUE NOT NULL,          -- for idempotent upserts
+    content      TEXT NOT NULL,
+    embedding    vector(768) NOT NULL,          -- match your model's dimension
+    tenant_id    INT NOT NULL,                  -- a filter axis
+    lang         TEXT NOT NULL,                 -- a filter axis
+    is_published BOOLEAN NOT NULL DEFAULT TRUE, -- a filter axis
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- TODO: choose vector dimension to match EMBED_MODEL exactly; a mismatch is a hard error.
+```
+
+Security and hygiene are not optional here because this week stands up a network
+service backed by a database:
+
+- **No committed secrets.** The database URL and any embedding API key live in `.env`,
+  which is git-ignored. Commit `.env.example` with the *keys* and dummy values only.
+- **Connections come from config**, never string-concatenated with user input.
+- **Never build SQL by string interpolation of query text or filter values** — use
+  parameterized queries everywhere (`%s`/bound params). A vector search endpoint that
+  interpolates a `WHERE` clause is a SQL-injection hole like any other.
+- **Least-privilege DB role** for the app; the migration role that runs `CREATE
+  EXTENSION` is separate from the runtime role that only reads/writes `documents`.
+- Treat the embedding text as untrusted input — validate its length and content type
+  before it hits the model or the DB.
+
+### Stub interfaces
+
+Connection and transaction handling — one place, context-managed, so a failed write
+never half-commits:
+
+```python
+# src/db.py
+from contextlib import contextmanager
+from typing import Iterator
+
+class Database:
+    def __init__(self, dsn: str) -> None:
+        """Hold a connection pool built from dsn (read from env, never hard-coded)."""
+        ...
+
+    @contextmanager
+    def transaction(self) -> Iterator["Cursor"]:
+        """Yield a cursor inside BEGIN/COMMIT; ROLLBACK on exception. # TODO"""
+        ...
+```
+
+The store is the CRUD surface. Note `search` takes the filter as *structured* input,
+never a raw SQL string:
+
+```python
+# src/store.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Filter:
+    tenant_id: int | None = None
+    lang: str | None = None
+    is_published: bool | None = None
+    # TODO: compile to a parameterized WHERE clause + bound params, never string-interp.
+
+@dataclass(frozen=True)
+class Hit:
+    external_id: str
+    distance: float
+    content: str
+
+class DocumentStore:
+    def __init__(self, db: "Database", embed: "Embedder") -> None: ...
+
+    def upsert(self, external_id: str, content: str, meta: dict) -> None:
+        """Embed content, INSERT ... ON CONFLICT (external_id) DO UPDATE. # TODO"""
+        ...
+
+    def delete(self, external_id: str) -> None: ...
+
+    def search(self, query: str, k: int, flt: Filter,
+               strategy: str = "prefilter") -> list[Hit]:
+        """Embed query; ORDER BY embedding <=> $q; apply flt per strategy. # TODO"""
+        ...
+```
+
+Index management — parameterized so the benchmark can rebuild under different knobs:
+
+```python
+# src/index.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class HnswParams:
+    m: int = 16
+    ef_construction: int = 64
+
+@dataclass(frozen=True)
+class IvfflatParams:
+    lists: int = 100
+
+class IndexManager:
+    def build_hnsw(self, params: HnswParams) -> float:
+        """CREATE INDEX ... USING hnsw (embedding vector_cosine_ops); return build seconds. # TODO"""
+        ...
+
+    def build_ivfflat(self, params: IvfflatParams) -> float:
+        """Requires data present before build; return build seconds. # TODO"""
+        ...
+
+    def drop_vector_index(self) -> None: ...
+
+    def set_query_params(self, *, ef_search: int | None = None,
+                         probes: int | None = None) -> None:
+        """SET hnsw.ef_search / ivfflat.probes for the session. # TODO"""
+        ...
+```
+
+The filtered-search strategies — the heart of the week — made explicit so the
+benchmark can compare them head to head:
+
+```python
+# src/search.py
+def search_postfilter(store, query, k, flt):
+    # ANN top-k first, then drop non-matching rows in Python. Expect recall loss
+    # as selectivity drops. # TODO
+    ...
+
+def search_prefilter(store, query, k, flt):
+    # Restrict by WHERE first (aided by a B-tree/partial index), then order by distance.
+    # TODO
+    ...
+
+def search_exact(store, query, k, flt):
+    # No ANN index: sequential scan with WHERE + ORDER BY <=>. The recall oracle
+    # for a given filter. # TODO
+    ...
+```
+
+The recall oracle and the benchmark runner:
+
+```python
+# bench/groundtruth.py
+def exact_neighbors(query_vec, corpus_vecs, k, mask) -> list[int]:
+    """Brute-force top-k under the boolean filter mask. Ground truth for recall@k. # TODO"""
+    ...
+
+# bench/run.py
+def recall_at_k(pred_ids: list[str], true_ids: list[str]) -> float:
+    """|pred ∩ true| / k. # TODO"""
+    ...
+
+def sweep() -> "list[dict]":
+    """For index in {none, ivfflat, hnsw}:
+         for params in grid:            # lists / m / ef_search / probes
+           for selectivity in {1.0, 0.5, 0.1, 0.01}:
+             measure recall@k, p50/p95 latency, build_time.
+       Return rows for report.py. # TODO"""
+    ...
+```
+
+## Build path
+
+Work in milestones; each one produces something you can check before moving on.
+
+1. **Stand up the store.** `docker compose up` a `pgvector/pgvector` image, apply
+   `001_schema.sql`, confirm `CREATE EXTENSION vector` succeeds and you can insert a
+   hand-written `vector(3)` literal and order by `<=>`. This is your "hello, vector."
+2. **Wire embeddings.** Implement `Embedder`, enforce unit-norm output, assert its
+   dimension matches the column. Upsert a handful of real documents.
+3. **Correctness before speed.** With **no** vector index (sequential scan), implement
+   `search_exact`. Cross-check its results against a NumPy brute-force over the same
+   vectors — if these disagree, your distance operator or normalization is wrong. Fix
+   it here, while the system is small.
+4. **Build the indexes.** Implement `build_ivfflat` and `build_hnsw`. Use
+   `EXPLAIN ANALYZE` to *prove* the index is used (the plan says `Index Scan using
+   ... hnsw`, not `Seq Scan`). `test_index_used.py` should assert this — it's the most
+   common silent failure in the whole week.
+5. **Filtered search.** Implement all three strategies. Construct a corpus where a
+   metadata value matches, say, 1% of rows, and watch post-filter return garbage while
+   pre-filter/exact stay correct. Seeing this failure with your own eyes is the point.
+6. **Freshness.** Implement `upsert`/`delete` and measure how recall and latency drift
+   as you churn the table *after* the index is built — especially IVFFlat, whose
+   clusters go stale as data shifts away from the centroids it was built on.
+7. **Benchmark and report.** Run the sweep, aggregate, and produce the artifact.
+
+## Benchmarks — the checkable artifact
+
+The week's abstract claims a "production vector-store operating profile grounded in
+your own numbers." The benchmark is what grounds it. Hold the corpus, embedding
+model, query set, and $k$ constant; vary only one axis at a time.
+
+**Fixed:** one corpus (10k–100k rows is plenty on CPU), one embedding model, one
+query set with known ground-truth neighbors (from `search_exact`), $k=10$.
+
+**Axes swept:**
+
+- **Index type:** none (brute force baseline) · IVFFlat · HNSW.
+- **Build/query knobs:** IVFFlat `lists` and `probes`; HNSW `m`, `ef_construction`,
+  and `ef_search`.
+- **Filter selectivity** $s \in \{1.0, 0.5, 0.1, 0.01\}$, each under post-filter,
+  pre-filter, and exact.
+- **Freshness:** recall and query latency measured immediately after build, then after
+  a batch of upserts/deletes churns some fraction of rows.
+
+**Measured, per configuration:** recall@10 (vs the exact oracle), query latency p50
+and p95, index build time, and index size on disk. For freshness: upsert/delete
+throughput and the recall delta after churn.
+
+**Expected shape of the result** (illustrative — your numbers replace these):
+
+| index | knob | recall@10 | p50 (ms) | p95 (ms) | build (s) | size (MB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| none (exact) | — | 1.00 | … | … | 0 | 0 |
+| ivfflat | lists=100, probes=1 | 0.7x | low | … | low | small |
+| ivfflat | lists=100, probes=10 | 0.9x | higher | … | low | small |
+| hnsw | m=16, ef_search=40 | 0.9x | low | … | high | larger |
+| hnsw | m=16, ef_search=200 | 0.9x+ | higher | … | high | larger |
+
+And a filter-selectivity table that exposes the trap:
+
+| selectivity $s$ | post-filter recall@10 | pre-filter recall@10 | exact recall@10 |
+| --- | --- | --- | --- |
+| 1.00 | ~0.9x | ~0.9x | 1.00 |
+| 0.10 | dropping | ~0.9x | 1.00 |
+| 0.01 | collapses | ~0.9x (or exact faster) | 1.00 |
+
+Two plots make the story legible: **recall vs latency** (each index type a curve as
+you sweep `ef_search`/`probes` — HNSW's curve should sit above IVFFlat's), and
+**recall vs selectivity** per strategy (post-filter's line should fall off a cliff as
+$s$ shrinks while pre-filter/exact stay flat). The week is *done* when those two
+plots, built from your own output, show the effects the abstract claims — and if you
+can't see them, the week isn't done.
+
+Interpretation you should be able to defend from the numbers: at what selectivity
+does exact scan beat the ANN index? Where does HNSW's recall-at-latency edge justify
+its build cost over IVFFlat? How much does an IVFFlat index degrade after churn before
+a `REINDEX` pays for itself?
+
+## How to run and test
+
+```
+docker compose up -d                # start Postgres + pgvector
+cp .env.example .env                # fill in DB_URL / embedding creds locally
+psql "$DB_URL" -f sql/001_schema.sql
+python -m bench.corpus --load       # ingest + embed the corpus
+python -m bench.run                 # sweep, write results
+python -m bench.report              # emit tables + plots (the artifact)
+pytest                              # correctness + "index actually used" tests
+```
+
+The tests carry real weight this week:
+
+- `test_search_correctness.py` — for a fixed query, `search_exact` matches a NumPy
+  brute-force top-$k$. This is your ground-truth guarantee; everything downstream
+  trusts it.
+- `test_index_used.py` — parse `EXPLAIN` output and assert the vector index is used
+  for the ANN path (and, deliberately, *not* used when you query with the wrong
+  operator — proving you understand the operator-class rule).
+- `test_store.py` — upsert is idempotent on `external_id`; delete removes the row and
+  the neighbor no longer appears.
+
+Tear down with `docker compose down -v` when finished; never commit the data volume
+or your `.env`.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** The database, both index types, and the benchmark all run on CPU. No
+  GPU is used or helpful here — a GPU only speeds bulk embedding, which is a one-time
+  ingest cost you can also do on CPU at this corpus size.
+- **Docker required.** Postgres + pgvector runs in a local container
+  (`pgvector/pgvector:pg16` or similar). This is the only piece of infrastructure the
+  week needs, and it's local — no cloud database account.
+- **Cost: `$0`–a few dollars.** With a local embedding model the whole week is free;
+  with a hosted embedding API, budget a few dollars to embed the corpus once (cache
+  the vectors so re-runs don't re-embed). No paid vector-database service is needed —
+  building the alternative is the point.
+- **Secrets & security.** Keep the database URL and any embedding key in a
+  git-ignored `.env`; commit only `.env.example`. Use a least-privilege runtime DB
+  role, parameterized queries throughout, and context-managed transactions so a failed
+  write rolls back cleanly. Tear down the container volume when done.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Docker Compose Postgres+`pgvector` setup, synthetic embedding+metadata loader, and recall/latency sweep plots.
+- **Inspect or write yourself:** `CREATE INDEX ... USING hnsw` vs. `ivfflat` tuning (`m`, `ef_construction`, `ef_search`, `lists`, `probes`) and **selective filtered vector search** (`WHERE tenant_id = ... ORDER BY emb <=> q LIMIT 10`).
+- **Break on purpose:** Run a 1% selective `WHERE` filter with default `pgvector` HNSW post-filtering (`ef_search=40`) and watch it return fewer than 10 rows (or terrible recall!) — then enable iterative index scan / pre-filtering and watch recall recover.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- `pgvector` README, [*HNSW, IVFFlat, and Iterative Index Scans*](https://github.com/pgvector/pgvector) — practical tuning guide from the maintainers.
+- Neon / Supabase Engineering Blogs, *Filtered Vector Search in Postgres*.
+
+**Canonical paper / spec (optional 10-min check):**
+- PostgreSQL + `pgvector` 0.8 documentation on `hnsw.iterative_scan` — exact mechanics of pre- vs. post-filtering.

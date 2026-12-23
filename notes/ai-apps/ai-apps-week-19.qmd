@@ -1,0 +1,290 @@
+---
+id: ai-apps-week-19
+title: AI19. Semantic Caching
+status: active
+source_path: ai-apps/week19.md
+---
+# AI19. Semantic Caching
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a local semantic response cache over a fixed stream of synthetic support questions.
+An exact cache reuses an answer only for the same normalized text. The semantic cache may
+reuse the nearest prior answer when its supplied similarity score reaches a threshold. Sweep
+that threshold and measure useful reuse, wrong-answer reuse, cost units, and latency.
+
+This lesson isolates the semantic decision: when are two differently worded requests safe
+to answer alike? Source-data changes, permission changes, expiry, concurrent fills, and
+cache outages belong in Systems Guide 13. The core fixture keeps knowledge and permissions
+fixed so those operational failures cannot be confused with a bad similarity match.
+
+## Prerequisites and scope
+
+- Validating structured outputs from [Guide 1](week01.md), or equivalent
+  experience.
+- Confidence scores, threshold sweeps, development/test separation, and held-out operating
+  points from [Guide 8](week08.md).
+- Basic vector similarity and binary confusion counts.
+
+The extraction-confidence elective is not required. The fixture supplies normalized
+embedding vectors and recorded
+backend responses, so the core exercise needs no model API, embedding download, approximate
+nearest-neighbor index, Redis server, or database. The paths below describe files you will
+create around that fixture.
+
+## Deep Mental Models & First Principles
+
+- **Exact Caching vs. Semantic Caching:** An exact cache hashes normalized text ($0\%$ false-hit risk, low hit rate on natural-language paraphrases). A **semantic cache** embeds incoming queries and reuses a prior answer when $\cos(\mathbf{e}_q, \mathbf{e}_{	ext{cached}}) \ge 	au$ — trading a higher hit rate against **semantic false-hit risk** (returning a cached answer to a *differently meant* question!).
+- **The Asymmetric Cost of False Hits:** Two questions can have cosine similarity `0.94` yet opposite answers! Example: *"Can I cancel my annual plan before renewal?"* vs. *"Can I cancel my annual plan after renewal?"* or *"Reset password for EU tenant"* vs. *"Reset password for US tenant"*. One wrong cached answer destroys user trust far faster than saving $0.002 helps.
+- **Threshold Calibration Is Domain-Specific (Anisotropy Trap):** Because embedding spaces are anisotropic ([Foundations Week 37](../foundations/week37.md)), a threshold like $	au = 0.85$ means completely different things across embedding models and domains. You *must* sweep $	au$ on realistic paraphrase + hard-negative near-miss pairs to measure **useful hit rate vs. wrong-answer reuse rate**.
+- **Caching Boundary:** Semantic caching is safest on **stateless, public, time-invariant FAQ/support queries** — and dangerous on personalized, time-sensitive, multi-turn, or permission-scoped queries unless scoped by exact tenant/revision keys ([Systems Week 13](../systems-security/week13.md)).
+
+## Start with three questions
+
+Process these queries in order:
+
+1. “How do I reset my password?”
+2. “I forgot my password; what are the reset steps?”
+3. “How do I reset another employee's password?”
+
+The second query may safely reuse the first answer. The third shares many words but has a
+different answer and must miss. Print each nearest prior query, its similarity, and the
+decision at thresholds 0.80, 0.90, and 0.97.
+
+A **semantic hit** occurs when similarity reaches the threshold. A **true hit** reuses an
+answer that the labels permit for the new query. A **false hit** reuses an answer from a
+different answer-equivalence group. False hits are the new failure mode introduced by
+semantic reuse.
+
+The threshold is a confidence boundary like the one in Guide 8. Lower values reuse more
+answers but admit more near-miss queries; higher values approach exact matching.
+
+## Fix the eligibility boundary first
+
+Every request and cache entry has an eligibility key:
+
+```text
+(synthetic_tenant_id, permission_scope, knowledge_revision, response_schema_version)
+```
+
+Search only entries with the identical key, then apply semantic similarity. A high score
+must never cross a tenant, permission scope, knowledge revision, or response schema. The
+query text cannot override any part of this key.
+
+This key prevents the exercise from teaching unsafe global reuse, but it does not implement
+permission revocation or invalidation. Systems Guide 13 changes data and permissions while
+cached responses exist, tests concurrent fills, and handles cache failure. Here those fields
+remain fixed during a replay so the measured error is specifically semantic mismatch.
+
+## Use a labeled, ordered fixture
+
+The fixture contains 700 synthetic query events:
+
+- 250 development events for choosing a similarity threshold;
+- 450 test events replayed once with the frozen configuration.
+
+Each row contains the query, split, eligibility key, normalized embedding vector, recorded
+backend response ID, answer-equivalence group, embedding latency, backend latency, and
+synthetic cost units. Exact repeats, paraphrases, unrelated queries, and deliberately close
+near misses are interleaved.
+
+Order is part of the fixture because a cache can reuse only an earlier entry. Reset the
+cache between configurations and replay the same event order. Validate unique event IDs,
+finite unit-length vectors, known response IDs, positive revisions, bounded text, and one
+recorded response for every miss.
+
+The answer-equivalence group is available only to the evaluator. Lookup sees the query
+vector and eligibility key, not the gold group.
+
+## Implement exact and semantic reuse
+
+The exact baseline normalizes Unicode and whitespace, then matches the full query string
+inside the eligibility boundary. Document the normalization; do not add stemming or keyword
+rules to the exact baseline.
+
+For semantic lookup, let $\textbf{q}$ be the incoming unit vector and
+$\textbf{c}_j$ a prior eligible query vector. The nearest score is
+
+$$
+s^\star=\max_j\ \textbf{q}^{\top}\textbf{c}_j.
+$$
+
+Reuse the nearest entry when $s^\star\geq\tau$; otherwise call the recorded backend and
+insert the new query-response pair. An empty cache always misses. At equal similarity, use
+the earliest inserted entry so replays are deterministic.
+
+Only validated structured backend responses may be stored. A malformed response remains a
+recorded backend failure and is not inserted. Do not let a cache hit bypass the response
+schema check.
+
+## Account for value and harm
+
+Report these counts for each configuration:
+
+- exact or semantic hits and misses;
+- true and false hits;
+- backend calls;
+- malformed backend responses;
+- mean cost units and mean/95th-percentile latency.
+
+Define hit precision as
+
+$$
+\operatorname{hit\ precision}=
+\frac{\text{true hits}}{\text{true hits}+\text{false hits}}.
+$$
+
+Define reusable-query recall as the fraction of events that had a valid earlier answer in
+their eligibility group and were served that answer from cache. Preserve the counts and
+report an undefined value when a denominator is zero.
+
+Every lookup pays its embedding and search latency. A miss also pays backend latency and
+cost; a hit does not. Use the fixture's `cost_units` rather than current provider prices.
+Compare exact cache, semantic cache, and no cache using the same ordered events.
+
+## Choose one semantic threshold
+
+Sweep $\tau\in\{0.75,0.80,\ldots,0.98\}$ on the development stream. Before reading the
+results, write an operating rule. A default is: among thresholds with hit precision of at
+least 0.99, choose the one with the fewest backend calls. If none qualifies, report that no
+safe semantic threshold was found.
+
+Freeze the threshold and eligibility schema, then replay the test stream once. Compare it
+with exact and no-cache references. Inspect every false hit, including its two queries,
+answer groups, similarity, and eligibility key. Because all text is synthetic, these local
+examples may appear in the report.
+
+Do not tune the embedding vectors, threshold grid, or equivalence labels after reading test
+false hits. A poor held-out result is evidence that semantic reuse is unsuitable for this
+fixture or score.
+
+## Project shape and incomplete interfaces
+
+```text
+week19/
+├── pyproject.toml
+├── semantic_cache/
+│   ├── schema.py
+│   ├── fixtures.py
+│   ├── exact.py
+│   ├── semantic.py
+│   ├── replay.py
+│   ├── metrics.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   ├── events.jsonl
+│   └── responses.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class EligibilityKey:
+    tenant_id: str
+    permission_scope: str
+    knowledge_revision: int
+    schema_version: int
+
+@dataclass(frozen=True)
+class Entry:
+    event_id: str
+    normalized_query: str
+    vector: tuple[float, ...]
+    response_id: str
+    eligibility: EligibilityKey
+
+@dataclass(frozen=True)
+class Lookup:
+    hit: bool
+    entry: Entry | None
+    similarity: float | None
+    reason: str
+
+def exact_lookup(query: str, eligibility: EligibilityKey, entries: list[Entry]) -> Lookup: ...
+
+def semantic_lookup(
+    vector: tuple[float, ...],
+    eligibility: EligibilityKey,
+    entries: list[Entry],
+    threshold: float,
+) -> Lookup: ...
+
+def replay(events: list[dict], *, mode: str, threshold: float | None = None) -> list[dict]: ...
+```
+
+Keep lookup side-effect free. The replay layer decides whether to serve, call the recorded
+backend, and insert. This separation lets tests verify the semantic decision before state
+changes.
+
+## Failure-focused tests
+
+Test an empty cache, exact repeat, safe paraphrase, close near miss, similarity exactly at
+the threshold, equal-score tie, non-unit vector, unknown response, malformed response, and
+every differing eligibility-key field. Confirm that the same vector cannot hit across two
+tenants or revisions.
+
+Test replay isolation by running configurations in different orders and comparing outputs.
+Test metric denominators, cost arithmetic, and event alignment by ID. Verify that lookup
+never reads the gold answer-equivalence group.
+
+## Build sequence — 15 hours
+
+1. **Fixture and three-query walkthrough, 2 hours.** Validate vectors, responses, order,
+   eligibility keys, and the first decisions.
+2. **Exact and semantic lookup, 3 hours.** Implement deterministic matching and threshold
+   behavior behind side-effect-free interfaces.
+3. **Replay and accounting, 3 hours.** Add insertion, malformed-response handling, latency,
+   cost units, and independent resets.
+4. **Development sweep, 3 hours.** Run one threshold grid, apply the prewritten rule, and
+   freeze the configuration.
+5. **Held-out comparison, 2 hours.** Evaluate no cache, exact cache, and the frozen semantic
+   cache on the test stream.
+6. **Report, 2 hours.** Inspect every false hit and state the operational limits excluded
+   from the fixture.
+
+## Commands and artifact
+
+```bash
+uv sync
+uv run python -m semantic_cache.cli make-fixture --out data
+uv run pytest tests -q
+uv run python -m semantic_cache.cli sweep --events data/events.jsonl --split development --out artifacts/development.csv
+uv run python -m semantic_cache.cli select --sweep artifacts/development.csv --out artifacts/selection.json
+uv run python -m semantic_cache.cli evaluate --events data/events.jsonl --responses data/responses.jsonl --selection artifacts/selection.json --out artifacts/report.md
+```
+
+The report contains fixture and configuration hashes, eligibility schema, development
+sweep, frozen threshold, held-out hit/miss counts, hit precision, reusable-query recall,
+backend calls, cost and latency, exact/no-cache references, every false hit, and at least
+one limitation. No feasible semantic threshold is a valid result.
+
+## Hardware, cost, and optional depth
+
+The core exercise runs on a CPU, makes no network calls, and costs $0. A live embedding
+model or approximate index may replace the supplied vectors after the baseline is complete.
+
+Expiry, invalidation, edits, permission revocation, concurrent fills, bounded eviction,
+distributed cache coherence, and behavior during cache failure belong in Systems Guide 13.
+They are optional here because adding them would answer a different question from semantic
+answer equivalence.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic support-question stream fixture, exact-cache baseline, and threshold-sweep plotter.
+- **Inspect or write yourself:** Semantic lookup (`cos >= tau`), eligibility gate (blocking non-cacheable queries), and separating **useful reuse** from **wrong-answer reuse** across $\tau$.
+- **Break on purpose:** Include near-miss opposite-meaning questions (high cosine similarity, different intent/policy) and lower $\tau$ from `0.95` to `0.80` to watch wrong-answer reuse spike.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Redis / GPTCache Engineering Blogs, *Semantic Caching Thresholds and False-Hit Failure Modes*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Bang (2023), [*GPTCache: An Open-Source Semantic Cache for LLM Applications*](https://aclanthology.org/2023.nlposs-1.4/) — skim Section 2.

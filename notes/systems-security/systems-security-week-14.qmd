@@ -1,0 +1,194 @@
+---
+id: systems-security-week-14
+title: SS14. Debugging a Running Application
+status: active
+source_path: systems-security/week14.md
+---
+# SS14. Debugging a Running Application
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Run a small service with one selected fault: blocking its asynchronous request handler,
+leaking database connections, or retaining document objects after requests finish.
+Use logs, traces, and resource measurements to decide which explanation fits. Make one
+repair and repeat the same requests to see whether the evidence changes.
+
+Start with a healthy `/process` request and record its path. A later slow request is
+much easier to explain when you know which stages normally take time.
+
+## Prerequisites and bounded setup
+
+You know Python execution from [Foundations 32](../foundations/week32.md),
+instrumentation concepts from [Foundations 22](../foundations/week22.md),
+and jobs, deployment, and transactions from Guides [2](week02.md),
+[10](week10.md), and [11](week11.md). Prior implementations and
+portfolio apps are not required.
+
+Use Python 3.13, FastAPI/Uvicorn, Psycopg with a connection pool, HTTPX, pytest,
+OpenTelemetry's Python instrumentation, and PostgreSQL 17. Record versions and lock
+dependencies. The guide supplies a fixture contract, not prewritten executable code.
+Allow three hours for routine scaffolding, using an AI coding assistant if useful.
+Do not spend the week building a dashboard platform.
+
+## Deep Mental Models & First Principles
+
+- **Scientific Method for Incident Debugging (Hypothesize → Discriminate → Verify):** Amateur debugging randomly restarts services or tweaks config until symptoms stop. Senior debugging treats telemetry as evidence to **falsify competing hypotheses**: *"If this is a DB lock contention issue, p95 SQL wait time will spike while CPU stays low; if this is a CPU-bound Python loop, CPU hits 100% and event-loop lag spikes."*
+- **The Three Pillars of Observability (and What Each Sees):**
+  - **Metrics (RED / USE):** Cheap aggregates (Rate, Errors, Duration; Utilization, Saturation, Errors) tell you *that* something is broken and *when* it started.
+  - **Distributed Traces (Spans):** Show *where* time went inside one specific slow request across API → DB → retriever → model.
+  - **Correlated Structured Logs (`trace_id` / `request_id`):** Show *why* it failed (exact exception, retry count, rejected payload metadata).
+- **One change per measurement:** Changing two variables at once destroys attribution. Apply one surgical fix, replay the identical workload, and confirm the hypothesized bottleneck disappears in the metrics.
+
+## Fixture contract
+
+Create one API process with these routes:
+
+| Route | Normal behavior |
+|---|---|
+| `GET /live` | Respond immediately without querying the database |
+| `POST /process` | Accept at most 64 KB text, acquire a connection, query a tiny lookup table, asynchronously wait 50 ms, return a word count |
+| `GET /lab-stats` | Return active requests, connections checked out, pool wait count, and retained-object count; local lab only |
+
+Use a pool of four database connections and an explicit acquisition timeout. Add an
+event-loop heartbeat every 20 ms and record the actual gaps. Export OpenTelemetry
+spans to the console initially; a collector/viewer is optional. Automatic instrumentation
+can capture library boundaries, while manual spans name your own application stages.
+[OpenTelemetry Python instrumentation](https://opentelemetry.io/docs/zero-code/python/)
+
+A **log** records an event. A **metric** summarizes a quantity over time. A **trace**
+connects operations belonging to one request; each timed operation is a **span**. Use
+request and trace IDs to connect evidence. Log stage names, sizes, and outcomes, not raw
+document text or credentials. A slow request trace alone cannot explain CPU use or
+memory growth; collect those observations too.
+
+## Three fault switches
+
+Implement three small fault functions behind a local-only `LAB_FAULT` setting. Keep a
+healthy mode and include a hard limit on experiment duration and retained bytes.
+
+1. **Blocking handler:** replace the 50 ms asynchronous wait with a 250 ms synchronous
+   sleep inside the async handler. Observe heartbeat and `/live` responsiveness.
+2. **Connection leak:** check out a connection and omit returning it on one injected
+   exception path. After enough requests, new database work waits for an available slot.
+3. **Retained objects:** append each input buffer to a process-global list after the
+   response. Cap retention at 32 MB so the experiment does not exhaust the laptop.
+
+Select one fault at launch and store its identity in a local answer file. Do not inspect
+that file until after recording a hypothesis. You may know the possible implementations;
+the exercise is selecting among explanations from evidence, not proving a blind study.
+The fault implementation must not print its name into ordinary request logs.
+
+## Project and incomplete interfaces
+
+```text
+week14/
+├── pyproject.toml
+├── compose.yaml
+├── debugging_lab/
+│   ├── __init__.py
+│   ├── api.py
+│   ├── faults.py
+│   ├── instrumentation.py
+│   ├── load.py
+│   └── cli.py
+├── tests/
+└── artifacts/
+```
+
+```python
+def configure_observation(service_name: str) -> None: ...
+async def process_document(text: str) -> dict: ...
+async def probe_service(base_url: str, seconds: int, clients: int) -> list[dict]: ...
+def capture_memory_snapshot(label: str) -> str: ...
+def compare_runs(before_path: str, after_path: str) -> dict: ...
+```
+
+The test load uses fixed-size text with reproducible content. Configure one worker
+process so a second process cannot hide a blocked event loop or split the memory evidence.
+If you later add workers, report that as a separate experiment.
+
+## Investigation sequence — 17 hours
+
+1. **Scaffolding and healthy run, 3 hours.** Assemble the fixture, confirm connections
+   return to the pool, and save a 30-second baseline with four concurrent clients.
+2. **Known guided case, 2 hours.** Enable the blocking-handler fault. Compare heartbeat
+   gaps with `/live` response time, then return to healthy mode.
+3. **Select and observe, 3 hours.** Randomly select one fault and collect request outcomes,
+   stage durations, pool statistics, heartbeat gaps, and memory snapshots. List at
+   least two plausible explanations before inspecting the answer file.
+4. **Distinguishing experiment, 3 hours.** Change one diagnostic condition. For example,
+   compare a database-free probe with `/process`, or stop traffic and check whether
+   retained Python allocations remain. Record the predicted observation first.
+5. **Repair and repeat, 4 hours.** Reveal the selected fault and compare it with your
+   diagnosis. Repair its cause, restart into equivalent initial state, and rerun the
+   same traffic. Keep an unchanged healthy control run.
+6. **Report and cleanup, 2 hours.** Explain why the evidence supports or rejects the
+   diagnosis, document remaining ambiguity, and stop the service and containers.
+
+Use `cProfile` when CPU execution is a plausible cause; it cannot account for every
+external wait. Use `tracemalloc` snapshots to identify retained Python allocations.
+Resident process memory can remain elevated after objects are freed because allocators
+retain memory; distinguish those measurements before declaring a leak.
+
+## Commands and tests
+
+Implement the CLI and run from this lesson directory. `start` launches one recorded
+local API process, writes its PID and bound address, and returns; `stop` terminates only
+that recorded lab process. Avoid broad process-name kill commands.
+
+```bash
+uv sync
+docker compose up -d --wait postgres
+uv run pytest tests -q
+uv run python -m debugging_lab.cli start --fault healthy
+uv run python -m debugging_lab.cli probe --seconds 30 --clients 4 --out artifacts/healthy.jsonl
+uv run python -m debugging_lab.cli stop
+uv run python -m debugging_lab.cli start --fault random --answer-file artifacts/answer.json
+uv run python -m debugging_lab.cli probe --seconds 30 --clients 4 --out artifacts/unknown.jsonl
+uv run python -m debugging_lab.cli snapshot --label unknown
+uv run python -m debugging_lab.cli stop
+docker compose down
+```
+
+Repeat the probe after repair and save it as `repaired.jsonl`. Tests cover pool return
+after exceptions, bounded input and retention, response correctness, distinct request IDs,
+fault setting validation, and process cleanup. Performance claims come from measured
+runs, not tight latency assertions in unit tests. Include failures and timeouts in the
+denominator instead of reporting only successful requests.
+
+## What to record and how to interpret it
+
+Keep a short investigation note: symptoms, hypotheses, predicted discriminator, observed
+result, revealed cause, repair, and before/after evidence. A **percentile** describes a
+position in the sorted latency observations; the 95th percentile exposes slow requests
+that a mean can hide. Always report the sample size and error count alongside it.
+
+Higher latency with normal heartbeat and exhausted connections suggests a different
+investigation from heartbeat stalls on a database-free route. Rising retained allocations
+after repeated identical requests suggests something different again. These patterns
+guide a test; they are not universal proofs of a cause.
+
+## Hardware, cost, and optional depth
+
+CPU, Docker, and about 2–4 GB of free memory suffice; target cost $0. Keep the fault
+routes on loopback and the retention cap enabled. Distributed traces across an actual
+worker, a collector UI, or a CPU-heavy rather than sleep-based fault are optional.
+An inconclusive diagnosis with useful evidence is an acceptable learning result.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Fault-injected service fixture, workload replayer, and before/after telemetry report.
+- **Inspect or write yourself:** Correlating RED metrics + distributed trace spans + structured logs to **falsify two competing hypotheses** and pinpoint the single active fault before touching code.
+- **Break on purpose:** Guess a fix *before* checking telemetry vs. using traces/CPU/SQL-wait to isolate the exact layer — record how fast falsification prevents wild-goose chases.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Brendan Gregg, [*The USE Method*](https://www.brendangregg.com/usemethod.html) (5-min read) & Tom Wilkie, *The RED Method*.
+- Julia Evans, *Debugging & Profiling Zines*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Google SRE Book, [*Effective Troubleshooting*](https://sre.google/sre-book/effective-troubleshooting/) — Figure 12-1 (the scientific troubleshooting loop).

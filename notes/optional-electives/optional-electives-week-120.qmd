@@ -1,0 +1,366 @@
+---
+id: optional-electives-week-120
+title: MISC20. Actor-Critic (A2C)
+status: active
+source_path: optional_electives/week120.md
+---
+# MISC20. Actor-Critic (A2C)
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 2 — Deep RL
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Bootstrapping trades some bias for a large variance reduction — a pattern that
+recurs through the rest of this course. This week you combine a learned value
+function with policy gradients, replacing the Monte Carlo return of REINFORCE
+with a bootstrapped n-step or 1-step TD advantage estimate. The checkable
+result is a learning-curve comparison against Week 7's REINFORCE-with-baseline
+on the *identical* task: same environment, same policy network, same budget.
+By the end, bootstrapping should read as a tunable bias/variance dial rather
+than a strictly better or worse choice than full-episode returns.
+
+This is the last week of Arc 2 (Deep RL). Everything downstream — PPO, GAE,
+SAC, and the RLHF bridge — is a refinement of the actor-critic loop you build
+here.
+
+## Prerequisites
+
+Conceptual only — you do not need to re-read any earlier week's code, just
+carry the ideas forward.
+
+- **REINFORCE with a value-function baseline (Week 7)**: you should be able to
+  state, from memory, that the policy-gradient estimator is
+  $\nabla_\theta J = \mathbb{E}\big[\nabla_\theta \log \pi_\theta(a\mid s)\,\Psi\big]$
+  and that subtracting a state-dependent baseline $b(s)$ from the return leaves
+  the gradient unbiased while cutting its variance. Actor-critic is the natural
+  next step: let the baseline *become* the estimator.
+- **TD(0) vs. Monte Carlo (Week 3, conceptually)**: bootstrapping means
+  estimating a return from a later value estimate instead of waiting for the
+  full episode. You should recall that this introduces bias (your estimate is
+  only as good as the current value function) in exchange for lower variance
+  and per-step updates.
+- **The bias–variance framing itself**: high-variance-but-unbiased vs.
+  lower-variance-but-biased estimators of the same quantity. This is the axis
+  the whole week turns on.
+- **PyTorch training loops**: two loss terms, one or two optimizers, gradient
+  clipping, `.detach()` on bootstrap targets. All carries over from Foundations.
+
+## Concepts and theory
+
+### From baseline to critic
+
+REINFORCE-with-baseline already trains a value function $V_\phi(s)$, but only
+uses it as a *variance-reduction baseline* subtracted from the Monte Carlo
+return $G_t$. The advantage is estimated as
+
+$$
+\hat{A}_t^{\text{MC}} = G_t - V_\phi(s_t),
+\qquad
+G_t = \sum_{k=0}^{T-t-1} \gamma^k r_{t+k}.
+$$
+
+$G_t$ is unbiased but has variance that grows with episode length — every
+reward from $t$ to the end of the episode contributes noise. Actor-critic's
+move is to stop waiting for the full episode and *bootstrap*: replace the tail
+of the return with the critic's own estimate of it.
+
+### The bootstrapped (TD) advantage
+
+The one-step (TD(0)) advantage estimate is
+
+$$
+\hat{A}_t^{(1)} = r_t + \gamma V_\phi(s_{t+1}) - V_\phi(s_t) = \delta_t,
+$$
+
+the TD error. It uses exactly one real reward and then trusts the critic for
+everything after. The n-step generalization keeps $n$ real rewards before
+bootstrapping:
+
+$$
+\hat{A}_t^{(n)} = \left(\sum_{k=0}^{n-1} \gamma^k r_{t+k}\right)
++ \gamma^n V_\phi(s_{t+n}) - V_\phi(s_t).
+$$
+
+As $n \to \infty$ (or $n$ reaches the episode end), this collapses back to the
+Monte Carlo advantage. So $n$ is a literal dial between the two extremes you
+already know:
+
+- $n = 1$: maximum bootstrapping — lowest variance, highest bias.
+- $n = \infty$: no bootstrapping — REINFORCE-with-baseline, unbiased, high variance.
+
+### The bias/variance trade, precisely
+
+Bootstrapping substitutes $V_\phi(s_{t+n})$ for the true tail return. If the
+critic is wrong, that error propagates into the advantage — that is the **bias**.
+But $V_\phi(s_{t+n})$ is a single smoothed number instead of a sum of many noisy
+future rewards, so it slashes **variance**. Small $n$ leans on the critic (biased,
+stable); large $n$ leans on sampled rewards (unbiased, noisy). The whole point of
+this week is to *see* that a moderate $n$ can beat both endpoints on learning
+speed — not to assert it.
+
+### The two loss terms
+
+The **actor** (policy) is trained with the policy-gradient loss, using the
+critic's advantage as the weight, and treating the advantage as a constant
+(no gradient flows into the critic through this term):
+
+$$
+\mathcal{L}_{\text{actor}}(\theta)
+= -\,\mathbb{E}_t\!\left[\log \pi_\theta(a_t \mid s_t)\,\text{sg}(\hat{A}_t)\right]
+- \beta\,\mathbb{E}_t\big[\mathcal{H}[\pi_\theta(\cdot\mid s_t)]\big],
+$$
+
+where $\text{sg}(\cdot)$ is stop-gradient (`.detach()`) and the second
+term is an optional entropy bonus (coefficient $\beta$) that discourages
+premature determinism.
+
+The **critic** (value) is trained to regress toward the bootstrapped target:
+
+$$
+\mathcal{L}_{\text{critic}}(\phi)
+= \mathbb{E}_t\!\left[\big(V_\phi(s_t) - y_t\big)^2\right],
+\qquad
+y_t = \left(\sum_{k=0}^{n-1}\gamma^k r_{t+k}\right) + \gamma^n\,\text{sg}\!\big(V_\phi(s_{t+n})\big).
+$$
+
+The target $y_t$ is detached — you regress toward a fixed number, you do not
+differentiate through it. A common combined objective is
+$\mathcal{L} = \mathcal{L}_{\text{actor}} + c\,\mathcal{L}_{\text{critic}}$ with a
+value-loss weight $c$ (often $0.5$), optimized in one backward pass.
+
+### Why "A2C"
+
+**Advantage Actor-Critic**: the actor is the policy, the critic is the value
+function, and the two are coupled through the advantage. "A2C" specifically is
+the synchronous, single-worker form — collect a batch of transitions (a rollout
+of $N$ steps across one or several environments), compute advantages, take one
+update, repeat. No asynchronous workers, no replay buffer; it is on-policy, so
+every batch is discarded after its update.
+
+## What you're building
+
+A compact, from-scratch A2C agent on a classic control task (CartPole is the
+reference target — discrete actions, dense-ish reward, solves fast on CPU), plus
+the harness to run the head-to-head comparison against your Week 7 agent. Reuse
+Week 7's environment and policy architecture verbatim where you can — a fair
+comparison depends on it.
+
+### Suggested file tree
+
+```
+courses/reinforcement-learning/week08/
+├── README.md                # this guide
+├── networks.py              # shared trunk, actor head, critic head
+├── advantage.py             # n-step / 1-step advantage + value targets
+├── a2c.py                   # the A2C trainer (rollout → advantage → update)
+├── train.py                 # CLI entry: config, seeds, logging
+├── compare.py               # runs A2C vs REINFORCE-baseline, plots curves
+├── config.py                # hyperparameters (n, lr, gamma, entropy coef, ...)
+└── tests/
+    └── test_advantage.py    # unit tests for the advantage math
+```
+
+Keep REINFORCE-with-baseline reachable — either a small local reimplementation
+in this folder or an import of your Week 7 code. The comparison needs both agents
+runnable from one script.
+
+### Stub interfaces
+
+These are shapes to fill in, not solutions. Names and signatures are a
+suggestion; the contracts (what goes in, what comes out, what must be detached)
+are the part that matters.
+
+`networks.py` — shared feature trunk with two heads:
+
+```python
+import torch.nn as nn
+
+class ActorCritic(nn.Module):
+    """Shared MLP trunk; policy logits head + scalar value head."""
+
+    def __init__(self, obs_dim: int, n_actions: int, hidden: int = 128):
+        super().__init__()
+        # self.trunk = ...            # obs_dim -> hidden (shared features)
+        # self.actor_head = ...       # hidden  -> n_actions (logits)
+        # self.critic_head = ...      # hidden  -> 1 (state value)
+        raise NotImplementedError
+
+    def forward(self, obs):
+        """Return (logits, value) where value has shape (batch,)."""
+        raise NotImplementedError
+```
+
+Decide deliberately whether the trunk is *shared* (one network, two heads) or
+*separate* (independent actor and critic). Shared is more sample-efficient but
+couples the two learning signals; separate is easier to debug. Note your choice —
+it is a legitimate ablation.
+
+`advantage.py` — the heart of the week:
+
+```python
+def compute_advantages(rewards, values, dones, last_value, gamma, n_steps):
+    """
+    Compute n-step advantages and bootstrapped value targets for one rollout.
+
+    rewards:    (T,) rewards r_t collected in the rollout
+    values:     (T,) critic estimates V(s_t) for the same states
+    dones:      (T,) episode-termination flags (zero the bootstrap on done)
+    last_value: V(s_T) for the state after the final step (0 if terminal)
+
+    Returns (advantages, value_targets), each (T,).
+    Advantages are what the actor loss weights on; value_targets are the
+    regression targets for the critic. Must handle episode boundaries so no
+    advantage bootstraps across a `done`.
+    """
+    raise NotImplementedError
+```
+
+`a2c.py` — the trainer:
+
+```python
+class A2CTrainer:
+    def collect_rollout(self, n_steps): ...   # step env, store (s, a, r, done, logp, value)
+    def update(self, rollout):                # compute advantages, actor+critic loss, one step
+        ...
+    def train(self, total_steps): ...         # loop: collect -> update -> log return
+```
+
+The update must: (1) call `compute_advantages`, (2) build the detached actor
+weight and the detached critic target, (3) form
+$\mathcal{L}_{\text{actor}} + c\,\mathcal{L}_{\text{critic}} - \beta\,\mathcal{H}$,
+(4) backward, (5) optional gradient clip, (6) step. On-policy: discard the
+rollout after the update.
+
+## How to build it
+
+Work in the order that keeps each piece independently testable.
+
+1. **Networks first, verified by shape.** Build `ActorCritic`, run one random
+   observation through it, and assert `logits.shape == (batch, n_actions)` and
+   `value.shape == (batch,)`. Nothing else can be right until this is.
+2. **Advantage math second, verified by hand.** This is where bugs hide. Write
+   `compute_advantages` and unit-test it on a tiny hand-computed rollout (see
+   the test section). Check the `done` handling explicitly — the single most
+   common A2C bug is bootstrapping a value across an episode boundary.
+3. **The 1-step case before the n-step case.** Get $n = 1$ (pure TD) working
+   end-to-end first. It is the simplest advantage and the easiest to debug.
+   Generalize to n-step only once 1-step trains.
+4. **The update loop.** Wire actor loss + critic loss into one backward pass.
+   Confirm the advantage is detached in the actor term and the value target is
+   detached in the critic term — if either leaks gradient, learning will look
+   subtly broken rather than crash.
+5. **Sanity-check it learns.** Run on CartPole and confirm episode return climbs
+   off the floor within a few thousand steps. If it plateaus at random-policy
+   return, suspect a sign error in the advantage or a detach mistake before
+   touching hyperparameters.
+6. **Only then, the comparison harness.** Once A2C learns reliably, build
+   `compare.py` to run it against REINFORCE-with-baseline under matched
+   conditions.
+
+A few things worth getting right the first time: normalize advantages per batch
+(mean-zero, unit-variance) for stability; use separate learning rates or a value
+loss weight $c$ so the critic doesn't dominate; and set a fixed seed list so runs
+are reproducible.
+
+## The checkable artifact
+
+**Claim to test:** bootstrapped advantage estimation (A2C) changes the
+bias/variance profile of the policy gradient relative to Monte Carlo returns
+(REINFORCE-with-baseline), and this shows up as a difference in *learning speed
+and stability* — not merely a different final score.
+
+**Methodology.**
+
+- **Identical task, identical actor.** Same environment (e.g. CartPole-v1), same
+  policy architecture, same discount $\gamma$, same total environment-step
+  budget, same optimizer family. The *only* difference is the advantage
+  estimator: Monte Carlo (Week 7) vs. n-step TD (this week).
+- **Multiple seeds.** Run each agent over at least 5–10 seeds. A single-seed RL
+  comparison is noise; the whole point is the *distribution* of outcomes.
+- **Aggregate honestly.** Plot mean episode return vs. environment steps with a
+  shaded band for variability across seeds (std or interquartile range). Report
+  a threshold metric too: environment steps to first reach a fixed return (e.g.
+  475 on CartPole), median across seeds.
+- **Sweep $n$ (the earned extra).** Run A2C at $n \in \{1, 5, 20\}$ (or up to
+  full-episode). This is what turns a two-line comparison into evidence about the
+  *dial*.
+
+**Expected result shape.** Describe what you expect to see before you run it,
+then check:
+
+- A2C's learning curve should be **smoother** (narrower seed band) than
+  REINFORCE-with-baseline's, especially early — that is the variance reduction.
+- With a poorly-fit critic early in training, small-$n$ A2C may show a slight
+  bias artifact (slower initial climb or a lower early plateau) before the critic
+  catches up.
+- Across the $n$ sweep, expect a **non-monotonic** pattern: $n = 1$ lowest
+  variance but potentially biased, large $n$ high variance, and a middle value
+  often winning on steps-to-threshold. The exact winner is task- and
+  seed-dependent — the deliverable is the *shape* of the tradeoff, not a single
+  "best $n$."
+- The honest conclusion is a tradeoff, not a knockout: on CartPole, both agents
+  usually solve the task; A2C tends to get there with less run-to-run variance,
+  and the extremes of the $n$ sweep bracket the middle. If your A2C is
+  *strictly* worse everywhere, suspect the critic (learning rate, detach, or a
+  `done`-boundary bug) rather than a conceptual failure.
+
+A plot of both mean curves with seed bands on one axis, plus a small table of
+median steps-to-threshold per configuration, is the artifact. It is checkable
+because the qualitative shape (variance reduction, the tradeoff across $n$) is
+predictable in advance and either shows up or exposes a bug.
+
+## How to run and test it
+
+**Run.**
+
+```bash
+# train a single A2C agent
+python train.py --agent a2c --n-steps 5 --seed 0
+
+# run the full comparison across seeds and plot
+python compare.py --seeds 0 1 2 3 4 --env CartPole-v1 --steps 100000
+```
+
+Expose the levers that matter as flags: `--n-steps`, `--gamma`, `--entropy-coef`,
+`--value-coef`, `--lr`, `--seed`. Log episode return against cumulative
+environment steps (not episodes — episodes have varying length and make the two
+agents incomparable).
+
+**Test.** Unit-test the advantage function against numbers you compute by hand —
+this is the one piece where a silent bug will masquerade as a hyperparameter
+problem for hours.
+
+```python
+# tests/test_advantage.py  (stub)
+def test_one_step_advantage_matches_td_error():
+    # rollout of length 2, gamma known, values fixed by hand:
+    # A_t^(1) must equal r_t + gamma*V(s_{t+1}) - V(s_t)
+    ...
+
+def test_done_stops_bootstrap():
+    # with dones[t] = 1, the bootstrap term gamma*V(s_{t+1}) must be zeroed
+    ...
+
+def test_nstep_reduces_to_mc_at_episode_end():
+    # n >= remaining steps => advantage equals discounted return minus V(s_t)
+    ...
+```
+
+Cover, at minimum: the 1-step case equals the TD error; a `done` flag zeroes the
+bootstrap; and n-step at or beyond the episode length reduces to the Monte Carlo
+advantage. If those three pass and the agent still won't learn, the bug is in the
+update loop (detach, sign, or loss weighting), not the math.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** CPU is entirely sufficient — CartPole-scale training with a small
+  MLP runs in minutes. A free Colab T4 or similar GPU shortens wall-clock on the
+  multi-seed sweep but is not required.
+- **Cost:** \$0. Gymnasium environments run locally; no hosted API calls anywhere.
+- **Subscriptions / accounts:** none. No Docker or cloud account needed unless you
+  choose to rent a GPU purely for faster iteration on the seed sweep.
+- **Time budget:** ~15–20 hours AI-assisted — most of it on getting the advantage
+  math and `done`-boundary handling correct, and on running enough seeds for the
+  comparison to be honest rather than anecdotal.

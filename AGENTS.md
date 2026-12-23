@@ -15,7 +15,8 @@ project's `roadmap.yaml` and milestone handout instead of choosing a course less
 2. **Never duplicate relationship ownership:**
    - Note `topic` is derived **only** from its 1-level folder `notes/<topic>/<file>` (never put `topic:` in note frontmatter).
    - Collection membership & order live **only** in `collections/*.yaml` (never put `collections:` in note frontmatter).
-   - `curriculum.yaml` orders schools and course entries. Authored courses reuse collection manifests, which own ordered lessons; optional `items[].lesson` attaches existing material. On promotion, remove `title` and `question` from the curriculum entry. Preserve lesson IDs used in links and sessions.
+   - `curriculum.yaml` orders schools, paths and courses. Each school's first path is the main sequence; later paths are opt-in. Authored collections own ordered lessons; lesson 1 is the entry point. Use `lessons[].abstract` for the course list and `body`, `objective`, optional `answer` and `resources` for the dedicated lesson page. Optional `items[].lesson` attaches existing material. On promotion, remove `title` and `question` from the curriculum entry. Preserve lesson IDs used in links and sessions.
+   - Keep curriculum courses self-contained: use notes, local examples and readings, not project dependencies. Reference a course lesson from the project's `roadmap.yaml`, not the reverse. A standalone collection with `status: paused` retains its page outside the curriculum listing.
    - Project-to-note links live **only** in `projects/<id>/project.yaml` under `notes:` (never put `projects:` in note frontmatter).
    - Reverse links (backlinks, collection memberships) are computed automatically into `build/index.db`.
 3. **Stable IDs:** Notes, collections, and projects use unique lowercase kebab-case slugs (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). Canonical URNs are `note:<id>`, `collection:<id>`, `project:<id>`, and `ref:<citekey>`.

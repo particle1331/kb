@@ -1,0 +1,139 @@
+---
+id: foundations-week-36
+title: F36. Information Theory & Statistical Foundations for AI
+status: active
+source_path: foundations/week36.md
+---
+# F36. Information Theory & Statistical Foundations for AI
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** 0 — Mathematical & Statistical Floor
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Almost every loss function, regularization term, alignment objective, and confidence metric in modern AI is built from four objects: **entropy**, **cross-entropy**, **KL divergence**, and **calibration**. Teams routinely run cross-entropy training, tune temperature, add a KL penalty in RLHF/GRPO, distill soft targets, and threshold model confidence without realizing they are manipulating the exact same mathematical machinery. This week builds concrete, visual, code-verified intuition for information theory and probability calibration on tiny synthetic distributions and real softmax logits — turning equations that show up across 30+ later weeks from intimidating symbols into reflexes.
+
+## Prerequisites
+
+- Comfort with logarithms ($\ln$ vs. $\log_2$), discrete probability distributions, and basic NumPy/Python plotting.
+- No deep learning or GPU required; runs in seconds on CPU.
+
+## Concepts and theory
+
+### 1. Surprise, Entropy, and Cross-Entropy
+
+If an event happens with probability $p(x)$, its **information content (surprise)** is $-\log p(x)$. A guaranteed event ($p=1$) carries $0$ surprise; a rare event ($p=0.001$) carries high surprise.
+
+- **Entropy** is the *expected surprise* of a true distribution $p$:
+
+$$
+H(p) = -\sum_{x} p(x)\,\log p(x).
+$$
+
+It measures the irreducible uncertainty of the world — the shortest possible average message length needed to encode draws from $p$. A uniform distribution over $V$ tokens has maximum entropy $\log V$; a deterministic distribution has entropy $0$.
+
+- **Cross-entropy** is the average surprise when the world follows $p$, but you predict with model $q$:
+
+$$
+H(p, q) = -\sum_{x} p(x)\,\log q(x).
+$$
+
+When $p$ is a one-hot ground-truth token $y^\star$, cross-entropy collapses to **negative log-likelihood (NLL)**, $-\log q(y^\star)$ — the exact loss function used to pretrain and SFT every LLM. **Perplexity** is simply $\mathrm{PPL} = \exp(H(p, q))$ (using natural log): a perplexity of $12$ means the model is, on average, as uncertain as rolling a fair 12-sided die for each next token.
+
+### 2. KL Divergence — and Why Direction (Forward vs. Reverse) Changes Everything
+
+**Kullback-Leibler divergence** is the *excess* surprise you pay for using $q$ instead of the true $p$:
+
+$$
+D_{\text{KL}}(p \,\|\, q) = H(p, q) - H(p) = \sum_x p(x)\,\log\frac{p(x)}{q(x)} \ge 0.
+$$
+
+Because $H(p)$ does not depend on model parameters $\theta$, **minimizing cross-entropy $H(p, q_\theta)$ is identical to minimizing forward KL $D_{\text{KL}}(p \,\|\, q_\theta)$**.
+
+The single most important property of KL divergence in modern AI is that **it is asymmetric**: $D_{\text{KL}}(p \,\|\, q) \neq D_{\text{KL}}(q \,\|\, p)$. Suppose $p$ is bimodal (two valid answers) and $q_\theta$ is unimodal (limited capacity):
+
+- **Forward KL** $D_{\text{KL}}(p \,\|\, q_\theta)$ (mean-seeking / **mode-covering**): weighted by $p(x)$. Whenever $p(x) > 0$, if $q_\theta(x) \to 0$ the penalty explodes to $+\infty$. So $q_\theta$ stretches to cover *all* modes of $p$, even putting mass in low-probability valleys between them. This is why **MLE pretraining, SFT, and standard knowledge distillation** cover diverse outputs — and can hedge or hallucinate "average" answers.
+- **Reverse KL** $D_{\text{KL}}(q_\theta \,\|\, p)$ (mode-seeking / **zero-forcing**): weighted by $q_\theta(x)$. Whenever $p(x) \approx 0$, $q_\theta(x)$ is forced to $0$, so $q_\theta$ locks tightly onto *one* high-probability mode of $p$ and ignores the rest. This is why **RLHF / PPO / GRPO** (which penalize $D_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})$) sharpen a model onto crisp, high-reward modes — and shrink output diversity ("mode collapse").
+
+Understanding forward vs. reverse KL once explains pretraining, distillation, RLHF, DPO, and post-training diversity collapse for the rest of your career.
+
+### 3. Softmax Temperature & Entropy Control
+
+Given logits $\mathbf{z} \in \mathbb{R}^{|V|}$ and temperature $\tau > 0$:
+
+$$
+q_\tau(i) = \frac{\exp(z_i / \tau)}{\sum_j \exp(z_j / \tau)}.
+$$
+
+- $\tau \to 0$: entropy $\to 0$ (greedy argmax).
+- $\tau = 1$: unscaled model distribution.
+- $\tau > 1$: flattens differences, raising entropy and exposing "dark knowledge" in runner-up logits (why **knowledge distillation** uses $\tau > 1$).
+- **Crucial insight:** Temperature scaling is *monotonic* — it never changes the argmax ranking, only the **confidence sharpness**. That makes a single scalar $\tau$ fitted on a validation set the simplest, strongest post-hoc **calibration** method in deep learning.
+
+### 4. Calibration: Accuracy $\neq$ Trustworthiness
+
+A model that says "90% confident" on 100 predictions should be right ~90 times. Modern neural networks and LLMs are frequently **overconfident** (high accuracy, terrible calibration) — which destroys confidence-gated routing ([AI Apps Week 8](../ai-apps/week08.md)), selective abstention, and uncertainty estimation.
+
+Two standard metrics quantify calibration:
+- **Brier Score** (proper scoring rule — rewards both accuracy and honest probabilities): $\frac{1}{N}\sum_{i=1}^N (q_i - y_i)^2$.
+- **Expected Calibration Error (ECE):** bin predictions into $M$ confidence buckets and measure the weighted gap between bin accuracy and bin confidence:
+
+$$
+\text{ECE} = \sum_{m=1}^{M} \frac{|B_m|}{N}\,\big|\mathrm{acc}(B_m) - \mathrm{conf}(B_m)\big|.
+$$
+
+A **reliability diagram** plots $\mathrm{acc}(B_m)$ against $\mathrm{conf}(B_m)$; perfect calibration sits on the diagonal $y = x$.
+
+## What you will build & measure
+
+A lightweight, pure-NumPy/PyTorch experiment suite with three visual, checkable ablations:
+
+1. **Forward vs. Reverse KL on a 1D Mixture of Gaussians:** Fit a single Gaussian $q_\theta = \mathcal{N}(\mu, \sigma^2)$ to a bimodal $p$ by minimizing (a) $D_{\text{KL}}(p \,\|\, q_\theta)$ and (b) $D_{\text{KL}}(q_\theta \,\|\, p)$. Plot both fitted curves over $p$ so mode-covering vs. mode-seeking is permanently burned into memory.
+2. **Per-Token KL Estimator Stability Check:** Implement three Monte-Carlo estimators of $D_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})$ from sampled tokens — naive $k_1 = -\log r$, quadratic $k_2 = \frac{1}{2}(\log r)^2$, and Schulman's unbiased non-negative $k_3 = (r - 1) - \log r$ where $r = \pi_{\text{ref}}/\pi_\theta$ — and compare their bias and variance across sample sizes. (You will recognize $k_3$ verbatim in [Deep Learning Week 19](../deep-learning/week19.md) GRPO!)
+3. **Post-Hoc Temperature Scaling & Calibration Curve:** Take an overconfident classifier's logits, compute raw accuracy, NLL, Brier score, and ECE, plot its reliability diagram, then fit a single scalar temperature $\tau^\star$ on a validation split (minimizing NLL) and re-evaluate on a held-out test set.
+
+### Project shape
+
+```text
+week36-info-theory-calibration/
+├── src/
+│   ├── info_metrics.py      # entropy, cross_entropy, kl_div, perplexity, k1/k2/k3 estimators
+│   ├── kl_direction.py      # fit unimodal Gaussian to bimodal target (forward vs reverse KL)
+│   └── calibration.py       # ECE, Brier score, reliability diagram, temperature scaling
+├── experiments/
+│   └── run_all.py           # produces 3 plots + summary table
+└── tests/
+    └── test_metrics.py      # Gibbs' inequality (KL >= 0), asymmetry, exact calibration checks
+```
+
+## Checkable artifacts
+
+- **Plot 1 (`kl_direction.png`):** Bimodal $p$ overlaid with the forward-KL Gaussian (wide, spanning the valley) and reverse-KL Gaussian (tight on one peak).
+- **Plot 2 (`kl_estimators.png`):** Bias and variance of $k_1, k_2, k_3$ vs. exact analytical KL across 1,000 trials.
+- **Table & Plot 3 (`calibration.png`):** Before/after temperature scaling showing identical accuracy, lower NLL/Brier, and ECE dropping substantially.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Data generation (bimodal mixture, synthetic overconfident logits), plotting code, CLI runner, and pytest boilerplate.
+- **Inspect or write yourself (~40 lines):** `kl_divergence`, the $k_1/k_2/k_3$ estimators, `expected_calibration_error`, and the 5-line temperature-scaling NLL optimization loop.
+- **Break on purpose:**
+  1. Swap `p` and `q` in the Gaussian fit and confirm the learned $\mu, \sigma$ jump from mode-covering to mode-seeking.
+  2. Fit $\tau^\star$ on the *test* set instead of the validation set, or with only 20 samples, to observe calibration overfitting.
+  3. Feed $k_1$ samples with large policy drift and observe negative single-batch KL estimates (why $k_3$ is used in RLHF/GRPO).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Chris Olah, [*Visual Information Theory*](https://colah.github.io/posts/2015-09-Visual-Information-Theory/) — the clearest 15-minute visual explanation of entropy, cross-entropy, and KL divergence ever written.
+- John Schulman, [*Approximating KL Divergence*](http://joschu.net/blog/kl-approx.html) — short, practical derivation of the $k_1, k_2, k_3$ estimators used in PPO/GRPO.
+- 3Blue1Brown, *Information Theory / Cross-Entropy* (Wordle video) — builds rock-solid intuition for bits and surprise.
+
+**Canonical paper (optional 10-min check):**
+- Guo et al., [*On Calibration of Modern Neural Networks*](https://arxiv.org/abs/1706.04599) — skim Figure 1 (LeNet vs. ResNet reliability diagrams) and Section 4.2 (Temperature Scaling).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only (~5 seconds runtime).
+- **Cost:** $0.

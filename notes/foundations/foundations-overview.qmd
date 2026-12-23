@@ -1,0 +1,621 @@
+---
+id: foundations-overview
+title: Foundations of AI Engineering — 36 Core Builds
+status: active
+source_path: foundations/README.md
+---
+# Foundations of AI Engineering — 36 Core Builds
+
+**Course 1 of the [AI Engineering in 100 Weeks](../README.md) series — see [STUDY_PROTOCOL.md](../STUDY_PROTOCOL.md) for the 3–5 hr/week Agent-Era workflow.**
+
+## Overview
+
+This course takes you from "I know classical/deep ML" to "I can build, debug, and
+ship real LLM-based systems." It assumes you already know how backprop, training
+loops, and PyTorch tensors work — it does **not** assume you know how attention,
+transformers, tokenizers, KV caches, agents, retrieval, or LLM serving work. By Week
+31 you will have built (in miniature but honestly) every layer of the modern LLM
+application stack at least once: the model's own mechanics, how it's served
+efficiently, how it's wrapped into agents and tools, how it's grounded with
+retrieval, how it's shipped and observed in production, and how it's fine-tuned and
+evaluated.
+
+The course is deliberately *practical-first*: you build attention and a transformer
+block by hand once (so you understand the object you're operating on), then spend
+the rest of the course treating the model mostly as a component you engineer around
+— because that is what the job of "AI engineer" actually is. The from-scratch,
+build-*everything*-including-pretraining-and-RLHF depth lives in
+[Course 4](../deep-learning/README.md), for when you want to go deeper.
+
+## Prerequisites
+
+- **Math**: linear algebra (matrix products, eigenvalues informally), basic
+  probability, single-variable calculus and the chain rule (you'll rederive it once,
+  in Week 1, then never need to re-derive it).
+- **ML background**: comfortable training a model in PyTorch from a tutorial (CNN or
+  RNN is enough), know what a loss function, optimizer, and train/val split are.
+- **Software engineering**: comfortable with the command line, git, Python
+  packaging/virtualenvs, and reading library source when docs run out. Docker basics
+  are used from Week 4 onward — taught inline where needed, not assumed upfront.
+- **No prior exposure needed to**: attention, transformers, tokenizers, LLM APIs,
+  agents, vector databases, or RLHF/DPO. That's the point of this course.
+
+## Hardware requirements
+
+- A laptop (CPU-only is fine) covers Weeks 1, 3, and 8–22, 25–30 — the weeks that don't
+  train, quantize, or locally serve a model (agents, retrieval, productionization, and
+  the on-device/long-context deployment weeks lean on a hosted API or plain CPU
+  instead).
+- A single consumer GPU (8 GB VRAM+) or a free/cheap cloud GPU covers the rest
+  (2, 4, 5, 6, 7, 23, 24, 31) — the transformer-training step, the full inference-
+  internals arc, and the fine-tuning/capstone weeks. Google Colab's free tier or a
+  RunPod spot instance (~\$0.20–\$0.40/hr for a single A4000/3090-class GPU) is
+  sufficient for every one of them — nothing here needs a multi-GPU node. Models
+  used are small (≤1–2B params, often distilled or quantized) by design.
+
+## Cost & subscriptions
+
+- **Target total cost for the whole course: under \$50.** Most weeks cost \$0
+  (local CPU/GPU only). The handful of weeks that need rented GPU hours or hosted
+  LLM API calls are scoped to a few dollars each.
+- **Docker Engine** (or Docker Desktop) — required from Week 4 onward for anything
+  that runs as a service (inference server, agent harness, RAG API, guardrails
+  pipeline). Docker Compose is used for local multi-container setups (e.g. Redis for
+  Week 10) instead of standing up real cloud infra where the infra itself isn't the
+  point.
+- **One hosted LLM API key** (any of: OpenAI, Anthropic, Azure OpenAI/Azure AI
+  Foundry, AWS Bedrock, or a free-tier provider like Groq/Together) — needed for
+  weeks that use a "big" model as a reference, judge, or agent brain (roughly Weeks
+  8–12, 15–16, 18–19, 20–21, 24–31). Small-context, small-model calls throughout keep this
+  to a few dollars across the whole course.
+- **Optional**: a RunPod (or Lambda/Vast.ai) account for GPU-heavy weeks if you don't
+  have local GPU access. Azure and AWS are both used elsewhere in the series
+  (Enterprise course leans on them more directly); this course stays cloud-agnostic
+  and defaults to local/Docker Compose wherever the cloud provider isn't the point of
+  the week.
+
+## Active core guides
+
+The table follows this course's recommended learning order. Guide IDs remain stable, so
+they are not consecutive.
+
+| Guide | Topic | Prerequisites |
+|------|-------|---------------|
+| 36 | [Information Theory & Statistical Foundations for AI](week36.md) | Basic probability & Python |
+| 42 | [Linear Algebra, Low-Rank Geometry & Floating-Point Numerics](week42.md) | Basic Python & NumPy |
+| 37 | [Classical ML, Representation Geometry & When NOT to Use an LLM](week37.md) | 36, 42 |
+| 32 | [Python Execution, Concurrency, and Debugging](week32.md) | Entry-level Python |
+| 33 | [Networking and HTTP Services](week33.md) | 32 |
+| 34 | [Relational Data Modeling and SQL](week34.md) | 32 |
+| 35 | [Authentication and Document Permissions](week35.md) | 33–34 |
+| 1 | [Attention and Multi-Head Attention, From Scratch](week01.md) *(notebook: [notebook.ipynb](week01/notebook.ipynb))* | 42 |
+| 2 | [The Full Transformer Block and a Tiny Decoder-Only LM](week02.md) | 1 |
+| 3 | [Tokenization: BPE From Scratch vs. Production Tokenizers](week03.md) | — |
+| 4 | [Naive vs. KV-Cached Decoding](week04.md) | 1–2 |
+| 38 | [GPU Architecture, the Roofline Model & IO-Aware Attention (FlashAttention)](week38.md) | 1, 4 |
+| 39 | [Modern Transformer Anatomy (GQA, RMSNorm, SwiGLU, RoPE Scaling & SSMs)](week39.md) | 1–2, 38 |
+| 6 | [Weight-Only Quantization (INT8/NF4)](week06.md) | (1), 2, 4, 38, 42 |
+| 7 | [Speculative Decoding](week07.md) | 4, 38 |
+| 26 | [On-Device Inference (GGUF/ONNX)](week26.md) | 4, 6 |
+| 19 | [Streaming Chat With Real Cancellation](week19.md) | 32–33 |
+| 22 | [Instrumenting an LLM Request Path](week22.md) | 32 |
+| 13 | [BM25 From Scratch](week13.md) | 3 |
+| 14 | [ANN Vector Search From Scratch (HNSW or IVF)](week14.md) | 37 |
+| 15 | [Hybrid Search + Reranking](week15.md) | (3), 13–14 |
+| 16 | [RAG With an Eval Suite](week16.md) | 13–15, 37 |
+| 8 | [A ReAct Loop From Raw API Calls](week08.md) | — |
+| 9 | [A Minimal Agent Harness](week09.md) | 3, 8, 32–33 |
+| 10 | [Multi-Agent Task Delegation](week10.md) | 8–9 |
+| 41 | [Context Engineering & Spec-Driven Verification for Coding Agents](week41.md) | 8–10 |
+| 27 | [Long-Context Management](week27.md) | 3; 32 or equivalent concepts |
+| 28 | [Long-Term Agent Memory](week28.md) | 9, 14, 16 |
+| 29 | [Reasoning and Test-Time Compute](week29.md) | 6, 8 |
+| 30 | [Agentic, Iterative RAG](week30.md) | 8, 15–16 |
+| 12 | [Agent Trajectory Evals](week12.md) | 8–9 |
+| 40 | [Qualitative Error Analysis, Rubric Design & Judge Calibration](week40.md) | 12 or 16 |
+| 25 | [An LLM Evaluation & Benchmarking Suite](week25.md) | 12, 16, 40 |
+| 31 | [Capstone: Improve and Evaluate a Small LLM Service](week31.md) | 16, 25 |
+| 23 | [Parameter-Efficient Fine-Tuning in Practice (LoRA/QLoRA)](week23.md) | (1), (4), 2–3, 6, 42 |
+| 24 | [Preference Alignment in Practice (DPO)](week24.md) | 12, 16, 23 |
+
+### Electives
+
+- [Guide 5 — Continuous Batching Scheduler](../optional_electives/week101.md)
+- [Guide 11 — An MCP Server From Scratch](../optional_electives/week102.md)
+- [Guide 17 — Building a User Interface with Flet](../optional_electives/week131.md) *(stack-specific UI elective)*
+- [Guide 18 — A Full-Stack App: UI, API, and Database Migrations](../optional_electives/week132.md) *(stack-specific Flet full-stack elective)*
+- [Guide 20 — Prompt Versioning + A/B Testing](../optional_electives/week133.md) *(superseded in core by [AI Apps Guide 14 — Sequential Testing](../ai-apps/week14.md))*
+- [Guide 21 — A Guardrails Pipeline](../optional_electives/week111.md) *(deduplicated from core; covered by [AI Apps Guide 1](../ai-apps/week01.md), [AI Apps Guide 21](../ai-apps/week21.md), and [Enterprise Guide 2](../enterprise-ai/week02.md))*
+
+---
+
+### Software foundation guides
+
+#### Guide 32. Python Execution, Concurrency, and Debugging
+
+Process the same synthetic documents sequentially, with threads, with processes, and with
+asynchronous tasks. Measure which form helps waiting work and which helps computation,
+then reproduce a blocked event loop and an incorrect shared counter. The artifact is a
+small batch processor plus evidence that explains the behavior rather than naming a
+concurrency tool by habit.
+
+#### Guide 33. Networking and HTTP Services
+
+Send a document through a local reverse proxy to a small HTTP service, then break name
+resolution, the listening port, certificate trust, request validation, and response timing
+one at a time. The resulting request log connects each visible failure to the network or
+application step that produced it.
+
+#### Guide 34. Relational Data Modeling and SQL
+
+Store synthetic users, organizations, documents, and conversations in PostgreSQL. Add data,
+inspect a slow query, and measure how an index changes both reads and writes. Constraints,
+transactions, query plans, and pagination arise from specific questions the application
+must answer.
+
+#### Guide 35. Authentication and Document Permissions
+
+Build a local document-search service for two fictional organizations. Ask the same question
+as users with different roles and verify that inaccessible documents never enter retrieval
+results or generation context. The artifact combines login smoke checks, a permission
+matrix, application checks, and database row-policy tests.
+
+### Arc A — Transformer Mechanics (Weeks 1–4)
+
+#### Week 1. Attention and Multi-Head Attention, From Scratch
+
+Attention is the mechanism at the center of every transformer, yet it is usually
+consumed as a single opaque library call. This week implements scaled dot-product
+and multi-head attention by hand — no `nn.MultiheadAttention` — on a toy
+sequence-alignment task such as copying or reversing a sequence. You then apply
+rotary position encoding (RoPE) to the projected queries and keys so attention can
+use token order and relative offsets. The resulting attention-weight visualizations
+recover the task's true alignment structure, and an accuracy-vs-length sweep shows
+how the trained model behaves beyond its training length. The payoff is a mechanistic, not metaphorical,
+understanding of attention as a learned differentiable lookup table — the
+foundation every later week, from KV caching to retrieval-conditioned generation,
+builds on directly.
+
+#### Week 2. The Full Transformer Block and a Tiny Decoder-Only LM
+
+A transformer is more than its attention sublayer: the residual stream it reads
+from and writes to, and where normalization sits relative to it, measurably affect
+trainability. This week builds both an encoder-only and a causal decoder-only
+transformer block from the Week 1 attention primitive, then trains the
+decoder-only version as a tiny character-level language model on a small corpus.
+Loss curves show pre-norm training more stably than post-norm at matched learning
+rates, and the trained model produces coherent short character sequences. The
+residual stream established here is the backbone that every later architectural
+variant — mixture-of-experts, adapters, LoRA — modifies rather than replaces.
+
+#### Week 3. Tokenization: BPE From Scratch vs. Production Tokenizers
+
+Tokenization is usually treated as a fixed preprocessing step, but it silently
+determines what a model can represent, how much a request costs, and why models
+mangle arithmetic and spelling. This week implements Byte-Pair Encoding training
+and encoding from scratch on a small corpus and compares the resulting vocabulary
+and compression ratio against a production tokenizer such as `tiktoken` on
+identical text. The comparison surfaces a concrete tokens-per-document table
+alongside specific inputs — numbers, whitespace, unicode — where the two
+tokenizers diverge in ways that explain otherwise-mysterious model failures.
+Tokenization emerges as a design lever with measurable downstream consequences,
+not an implementation detail to ignore.
+
+#### Week 4. Naive vs. KV-Cached Decoding
+
+Autoregressive decoding is quadratic in sequence length if every step recomputes
+the key/value projections for all prior tokens — and knowing where the fix lives
+in memory, not just its name, is the entry point to every later inference
+optimization. This week implements both a naive recompute-everything decoding
+loop and a KV-cached loop for a small open model, benchmarking latency and peak
+memory as sequence length grows. The resulting plots make the O(n²)-versus-O(n)
+divergence directly visible, including the crossover length at which caching
+starts to matter. Everything in the inference-internals arc that follows assumes
+hands-on familiarity with this cache, not just the term.
+
+---
+
+### Arc B — Inference Internals (Weeks 5–7)
+
+#### Elective Guide 5. Continuous Batching Scheduler
+
+Continuous batching is the single largest throughput lever in production LLM
+serving, and it is invisible if the only interface you've ever used is a hosted
+API. This week extends the Week 4 cached-decoding loop into a mini inference
+server that batches concurrent requests of different lengths into one forward
+pass per step, admitting new requests as others complete rather than waiting for
+a batch boundary, and reuses the KV entries of a shared prompt prefix across
+requests (prefix caching) so a common system prompt is encoded once rather than
+re-prefilled per call. A throughput benchmark under a synthetic mixed-length request
+load shows continuous batching's throughput advantage over static batching
+directly. The result demystifies the core trick behind serving frameworks like
+vLLM, TGI, and SGLang — after this week, their benchmark numbers are no longer a
+black box.
+
+#### Week 6. Weight-Only Quantization (INT8/NF4)
+
+Quantization is the default lever for fitting a larger model onto smaller
+hardware, but its accuracy cost is easy to get wrong without measuring it
+yourself. This week implements INT8 (or NF4) weight-only quantization of a small
+model's linear layers by hand, including calibration, and compares perplexity and
+latency against fp16 on a held-out set. The resulting perplexity-versus-latency
+table identifies which layers, if any, are most sensitive to quantization error.
+The accuracy/latency/memory tradeoff is quantified from first-hand numbers rather
+than taken on faith from a model card.
+
+#### Elective Guide 7. Speculative Decoding
+
+Speculative decoding trades extra compute for wall-clock latency, a pattern that
+recurs throughout inference engineering and is worth understanding once in its
+cleanest form. This week pairs a small draft model with a larger target model and
+implements draft-then-verify decoding with acceptance/rejection sampling on top of
+the Week 4/5 serving loop. Measured speedup is plotted against draft-model
+acceptance rate across at least three draft/target pairings, showing precisely
+where the technique pays off and where it doesn't. This closes the
+inference-internals arc: caching, batching, quantization, and speculation have
+all been implemented by hand rather than imported.
+
+---
+
+### Arc C — Agents & Harnesses (Weeks 8–12)
+
+#### Week 8. A ReAct Loop From Raw API Calls
+
+Every agent framework wraps the same primitive loop, and building it without a
+framework is the fastest way to demystify all of them at once. This week
+implements a tool-calling loop by hand against a raw chat-completion API —
+prompt, parse action, execute a tool such as a calculator or search, feed the
+observation back — with no agent library involved. A transcript-based evaluation
+over a small task set reports success rate and average steps to completion. The
+action-observation cycle built here is the primitive underneath every agent
+framework encountered afterward.
+
+#### Week 9. A Minimal Agent Harness
+
+Turn a small tool-calling loop into an agent that stops predictably. Give it fixed
+step and token budgets, limit repeated actions, keep its working context within a stated
+window, and connect one read-only note tool through the maintained Model Context Protocol
+(MCP) Python library. Run a scripted task that succeeds, one that loops, and one that
+runs out of budget so each ending is visible in a trace.
+
+The central artifact is a deterministic comparison between a bare loop and the harnessed
+loop. Planning, reflection, multi-agent delegation, and implementing MCP itself are
+optional studies; they are not additional core mechanisms this week.
+
+#### Elective Guide 10. Multi-Agent Task Delegation
+
+Non-trivial tasks decompose better than they solve in one shot, but delegating
+them introduces its own coordination failures. This week builds a coordinator
+agent that decomposes a task and dispatches subtasks to worker agents over a
+simple message queue, in-process or via Redis under Docker Compose, exploring
+both shared and isolated context between workers. A task that the single-agent
+Week 9 harness fails or times out on is completed successfully by the multi-agent
+version, with a full delegation trace to show why. The exercise exposes
+delegation protocols and the shared-versus-isolated-context tradeoff as the
+central design axis every multi-agent framework is implicitly choosing a position
+on.
+
+#### Elective Guide 11. An MCP Server From Scratch
+
+Standardized tool-calling is infrastructure now, and implementing the Model
+Context Protocol directly against the spec — no SDK — is the fastest way to see
+what an SDK is actually doing on your behalf. This week builds an MCP server
+exposing two or three tools with proper schema definitions and discovery, then
+connects a client (the Week 8/9 agent) to it over the protocol. The result is a
+working client-server exchange: tool discovery, schema validation, and at least
+one multi-step tool-use task completed end-to-end. Every MCP-based integration
+encountered afterward is demystified by having built the protocol layer once by
+hand.
+
+#### Week 12. Agent Trajectory Evals
+
+Build a small evaluator for recorded agent runs. Score whether an agent used the required
+tools, stayed within its limits, avoided repeated calls, and produced the expected answer.
+Then compare those deterministic rules with a model-based judge on the same labeled runs
+and inspect every disagreement.
+
+The lesson supplies a precise fixture specification for 30 serialized trajectories, so
+you evaluate fixed records rather than rebuilding agents from other weeks. The artifact
+is a scorer-comparison report with accuracy, precision, recall, abstentions, cost, and a
+gallery explaining where each scorer disagreed with the handwritten labels.
+
+---
+
+### Arc D — Search & Retrieval (Weeks 13–16)
+
+#### Week 13. BM25 From Scratch
+
+Sparse lexical retrieval is the baseline every fancier retrieval method is
+measured against, and it is cheap enough that there's no excuse not to know it
+cold. This week builds an inverted index and BM25 ranking with no retrieval
+libraries, evaluated on a small document set with known relevant answers.
+Recall@k and mean reciprocal rank against the labeled set establish exactly how
+strong this floor already is. The result is the baseline every later retrieval
+technique in this arc has to beat to justify its added complexity.
+
+#### Week 14. ANN Vector Search From Scratch (HNSW or IVF)
+
+Every vector database runs an approximate nearest-neighbor algorithm under the
+hood, and building one removes the mystery from all of them. This week
+implements HNSW (or IVF) by hand over a dense embedding index and compares recall
+and latency against brute-force cosine search across a sweep of index-size and
+search-parameter settings (`ef` or `nprobe`). The resulting recall-versus-latency
+curves make the approximate-nearest-neighbor tradeoff explicit at every setting
+in the sweep, and compressing the vectors themselves — int8/binary quantization
+and Matryoshka truncation to a shorter prefix — adds a second recall-versus-memory
+axis measured on the same index. This is the same tradeoff every vector database
+product page is quietly making a default choice about on your behalf.
+
+#### Week 15. Hybrid Search + Reranking
+
+Sparse and dense retrieval fail on different queries, and combining them — then
+reranking — is the actual production pattern, not either technique alone. This
+week fuses the Week 13 BM25 and Week 14 ANN retrievers via reciprocal rank
+fusion, then reranks the merged candidate list with a cross-encoder. Recall@k and
+nDCG are measured for BM25-only, ANN-only, hybrid, and hybrid-plus-rerank on the
+same query set, isolating each stage's individual contribution. The results show
+precisely why hybrid retrieval beats either method alone, and what a reranker
+buys on top of fusion by itself.
+
+#### Week 16. RAG With an Eval Suite
+
+Build a small retrieval-augmented generation (RAG) pipeline and an evaluation suite that
+shows where each failed answer went wrong. The report separates missing evidence, claims
+unsupported by the retrieved text, irrelevant answers, and permission leaks. You will run
+the same question as two users and observe that each receives only the documents they may
+read.
+
+The permission exercise uses supplied users, groups, documents, and access lists. You do
+not need to build login or reproduce Guide 35. The main artifact is a per-case report plus
+an aggregate table that measures retrieval, generation, abstention, and access control
+without hiding them in one score.
+
+---
+
+### Arc E — Full-Stack & Productionization (Weeks 17–22)
+
+#### Week 17. Building a User Interface with Flet
+
+Designing a whole system means owning the surface it is used through, and the
+fastest way for a Python-first engineer to build that surface is a framework that
+renders real UI without a separate JavaScript stack. This week builds a multi-view
+**declarative** Flet application — the `@ft.component` + observable model that
+became production-ready in 0.85 and that we target at Flet 0.86 — a data browser or
+chat-style client with the parts that actually make an interface work:
+`@ft.component` functions that return UI as a function of state, `@ft.observable`
+state objects as the single source of truth, `ft.use_state` hooks for transient
+view state, asynchronous event handling that keeps the UI responsive while a slow
+operation runs, and honest loading, empty, and error states rather than a frozen
+window. The interface talks only to a mock or local data source this week, cleanly
+separated behind a data-access layer so next week's real backend can drop in
+without touching the UI. The declarative model is near-optimal by default — Flet
+re-renders only the components subscribed to a changed observable and patches only
+what the reconciler finds different — but it is not automatically optimal, because
+subscription is object-level: a coarse-grained design re-renders the whole list on
+a single-item change. The benchmarks make exactly that story measurable —
+a case where the declarative default is suboptimal, how to profile it
+(renders-per-interaction), and the fix (fine-grained observables and per-item
+components), compared as the dataset grows — alongside UI responsiveness measured
+under a deliberately slowed data source with and without async handling. The result
+is a reusable declarative-UI skill and a concrete mental model of client state
+versus server state — the frontend half that the next week completes into a full
+stack.
+
+#### Week 18. A Full-Stack App: UI, API, and Database Migrations
+
+Build a small notes application with a Flet interface, a FastAPI service, and a PostgreSQL
+database accessed through SQLModel. Create a note through the interface, restart the
+service, and read the same note back. Then add a starred flag through a versioned database
+migration and check that existing notes and the older request shape still work.
+
+The result is a complete request path, a tested data change, and a short record of what
+happens when saving fails. Database query plans and index tradeoffs belong in Foundations
+34; this week focuses on connecting components and changing an application with existing data.
+
+#### Week 19. Streaming Chat With Real Cancellation
+
+Backpressure and cancellation are harder than they look once tokens are
+streaming, and a stop button that only halts the UI while generation continues
+server-side is a bug, not a minor gap. This week builds a chat backend that
+streams tokens over SSE or WebSockets and correctly cancels the underlying
+generation, not just its rendering, when the user stops it. Simulated stop events
+at random points in generation measure the compute saved by correct cancellation
+compared to letting generation run to completion. Cancellation turns out to be a
+resource-cost and API-design problem, not a frontend nicety.
+
+#### Week 20. Prompt Versioning + A/B Testing
+
+Build a local experiment that compares two immutable prompt versions on the same fixed
+task dataset. Assign each case to one version before looking at outcomes, replay supplied
+model responses, and produce a report with success rates, the difference between versions,
+an uncertainty interval, and the sample size you planned to collect.
+
+The exercise separates prompt experimentation from application deployment. It needs no web
+service, traffic router, Docker setup, or live users. The artifact is a reproducible local
+experiment whose prompt text, dataset, assignment, responses, metric, and analysis can all
+be inspected after the run.
+
+#### Week 21. A Guardrails Pipeline
+
+Safety implemented as a pluggable, testable pipeline beats safety implemented as
+a paragraph in the system prompt. This week builds an input/output moderation
+pipeline — PII detection, jailbreak-pattern detection, output-schema validation —
+as independent stages placed in front of and behind a model call. Precision and
+recall of the pipeline are measured against a labeled set of benign,
+PII-containing, and jailbreak-attempt inputs. Guardrails come out the other side
+as a measurable, versioned pipeline component rather than a vibe-based prompt
+instruction.
+
+#### Week 22. Instrumenting an LLM Request Path
+
+Instrument a supplied document-question application so one request can be followed through
+validation, permission filtering, retrieval, prompt assembly, and a model call. Run four
+known workloads and use their traces, metrics, and correlated logs to explain where time,
+tokens, errors, and estimated model cost appear.
+
+The exercise teaches how telemetry represents behavior you already know. You will compare
+a healthy request with a deliberately slow retrieval, an oversized context, and a model
+error whose locations are disclosed in advance. Diagnosing an unfamiliar production
+failure is a later Systems exercise.
+
+---
+
+### Arc F — Fine-Tuning and Evaluation (Weeks 23–25)
+
+#### Week 23. Parameter-Efficient Fine-Tuning in Practice (LoRA/QLoRA)
+
+LoRA is the default way real teams adapt a model to a narrow task, and knowing
+how to use it well — not just derive it — is the practical skill this week
+targets. Using a standard PEFT library, a small open model is fine-tuned on a
+narrow task while sweeping rank and target-module choices, then compared against
+full fine-tuning on compute, memory, and quality under the same hardware budget.
+The resulting rank/quality/memory sweep table, paired with a before/after
+task-metric comparison, shows exactly when LoRA is enough and when it isn't.
+This is the practitioner's view of parameter-efficient fine-tuning; the
+from-scratch derivation of LoRA itself lives in
+[Course 4](../deep-learning/README.md).
+
+#### Week 24. Preference Alignment in Practice (DPO)
+
+Preference optimization is how a trained model becomes a model aligned to what
+you actually want, and it is now a library call away if you understand what that
+call is doing. This week builds or adapts a small preference dataset and runs
+DPO on the Week 23 model using a standard library such as TRL, measuring one
+specific, chosen behavioral shift before and after training. A
+paired-comparison win rate between the base and DPO'd model on held-out prompts,
+judged by a rubric or an LLM-as-judge, quantifies the shift. Alignment here is a
+measurable, reproducible pipeline step, not a black box a vendor applied to a
+model you downloaded.
+
+#### Week 25. An LLM Evaluation & Benchmarking Suite
+
+Every scattered evaluation built since Week 12 — agent trajectories, RAG
+faithfulness, DPO win rate — is an instance of the same underlying discipline,
+and this week generalizes it into one reusable harness. The harness scores
+generation quality, tool-use trajectories, and retrieval-grounded answers
+through a common interface, then is run against outputs from at least three
+earlier weeks' systems. A deliberately introduced quality regression in one of
+those systems is successfully caught by the harness, demonstrating it as a real
+regression-detection tool rather than a one-off script. This reusable
+evaluation muscle is the thing most "it works on my prompt" projects skip
+entirely.
+
+---
+
+### Arc G — Deployment and Long Context (Weeks 26–27)
+
+#### Week 26. On-Device Inference (GGUF/ONNX)
+
+Quantization makes a model small enough to fit on consumer hardware, but getting
+it to actually run there — fast, in bounded memory, with no server in the loop —
+is a distinct deployment skill this week builds directly. A small open model is
+exported to an on-device runtime format (GGUF for llama.cpp, or ONNX for ONNX
+Runtime), run on CPU with memory-mapped weights, and benchmarked for latency,
+throughput, and peak memory across quantization levels and thread counts. The
+resulting latency-versus-quality curve, measured against a hosted-API baseline on
+the same prompts, locates the on-device operating point where the model is fast
+and small enough to ship while still answering acceptably. On-device inference
+emerges as the concrete deployment target that quantization exists to serve —
+after this week, "run it locally" is a measured engineering choice with known
+latency, memory, and quality costs rather than an aspiration.
+
+#### Week 27. Long-Context Management
+
+Build two context selectors for an oversized code-change fixture. One keeps items in file
+order until the token budget is full. The other uses a supplied structural manifest to
+prefer the changed function, its direct callers, and its direct callees. Compare what each
+selector preserves at three equal budgets and inspect the cases where either one loses.
+
+The fixture already contains function boundaries and relationships. You will implement
+selection, packing, measurement, and reporting rather than a source-code parser or a
+repository-analysis product. The artifact is a small context-selection report showing
+which required evidence survived, what consumed the budget, and whether either strategy
+cut an item in the middle.
+
+---
+
+### Arc H — Advanced Agents, Reasoning, and Retrieval (Weeks 28–30)
+
+#### Week 28. Long-Term Agent Memory
+
+Short-term context management keeps a single agent run inside its token budget,
+but an agent that helps the same user across many sessions needs memory that
+survives after the transcript is gone — a distinct mechanism from stuffing more
+history into the window. This week builds a read/write memory store: salient
+facts and episodes are written after each session, relevant memories are
+retrieved by embedding similarity and injected at the start of a later task, and
+a reflection pass periodically consolidates raw episodes into durable semantic
+facts while a scoring/eviction policy keeps the store bounded. Task success and
+memory precision/recall are measured on a multi-session benchmark whose later
+tasks depend on information introduced in an earlier session, compared against
+both a no-memory baseline and a naive stuff-all-history baseline, with the memory
+budget swept to expose the recall-versus-cost tradeoff. Agent memory emerges as a
+scored, evictable, consolidatable store — related to retrieval but distinct from
+RAG-over-history and from context compaction — with its own measurable failure
+modes: stale facts, contradictory memories, and unbounded growth.
+
+#### Week 29. Reasoning and Test-Time Compute
+
+For problems that decompose into intermediate steps, a single greedy decode
+leaves accuracy on the table that additional inference-time compute can recover —
+a lever entirely separate from making the model bigger. This week implements and
+compares test-time strategies on a reasoning benchmark: plain chain-of-thought
+prompting, self-consistency by majority vote over independently sampled chains,
+best-of-N selection scored by a verifier or reward signal, and a simple
+budget-controlled search over reasoning steps. Accuracy is plotted against
+compute spent (tokens or samples), producing a curve that shows where each
+strategy overtakes greedy decoding and where its returns flatten — the budget at
+which self-consistency beats a single chain, and where a verifier-scored best-of-N
+beats majority vote. Test-time compute emerges as a tunable accuracy lever with a
+measured cost curve rather than a mystery, making concrete the mechanism that
+"reasoning models" internalize and giving a principled way to choose how much to
+spend per query.
+
+#### Week 30. Agentic, Iterative RAG
+
+Single-shot retrieve-then-generate answers a well-posed lookup, but it fails on
+multi-hop questions whose answer requires chaining facts from different documents
+and on underspecified queries whose right search terms aren't in the question as
+asked. This week makes retrieval an agent-driven loop: the query is rewritten and
+decomposed into sub-questions, retrieval runs per hop, the model judges whether
+the accumulated evidence is sufficient and issues follow-up retrievals when it
+isn't, and a corrective step re-retrieves when a drafted answer isn't grounded in
+the retrieved text. Answer accuracy and retrieval sufficiency are measured on a
+multi-hop QA set against the single-shot RAG baseline from Week 16, alongside the
+added latency and retrieval cost per query so the improvement is never free on
+paper. Iterative, agentic retrieval emerges as the pattern that earns its extra
+calls specifically on multi-hop and underspecified queries — with a measured
+boundary showing where one-shot RAG is still the right, cheaper choice.
+
+---
+
+### Arc I — Capstone (Week 31)
+
+#### Week 31. Capstone: Improve and Evaluate a Small LLM Service
+
+Complete a small document-question service with an intentionally weak baseline. The fixture
+already defines its API, synthetic documents, deterministic retriever, recorded model
+responses, and 30 evaluation cases. You will implement one evidence-selection and answer
+policy, then compare it with the baseline on answer correctness, supported citations,
+appropriate abstention, latency, and context size.
+
+This capstone does not require code from another week or a portfolio project. Its purpose is
+to practise reading an unfamiliar but bounded application, changing one behavior across
+component boundaries, and making a measured claim about the result. A candidate that
+trades fewer unsupported answers for more abstentions is a valid outcome when the report
+shows both effects.
+
+---
+
+### Notes on sequencing
+
+- Follow the active-guide table rather than numeric guide order. Guides 32–35 introduce
+  software, network, data, and permission concepts before the application and operations
+  work that uses them.
+- Guides 5, 7, 10, and 11 are optional specializations. Active guides do not require their
+  implementations or results.
+- Retrieval, agents, evaluation, and fine-tuning each build on the exact concepts named in
+  their prerequisite rows. Guide 31 supplies its own bounded application fixture, so the
+  capstone does not require earlier lesson repositories.
+- If you arrive already confident on attention/transformers/tokenizers specifically
+  (not just deep learning in general), you can compress Guides 1–3 to a fast review.

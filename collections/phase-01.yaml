@@ -1,0 +1,73 @@
+id: phase-01
+title: Phase 1 — Mathematical, Statistical & Software Floor (Weeks 1–9)
+description: Build the information-theory, linear-algebra/numerics, classical ML, concurrency, networking, SQL, auth, and
+  autograd floor that accelerates every later phase.
+status: active
+lessons:
+- id: week-001
+  title: Information Theory & Statistical Foundations
+  objective: Entropy, cross-entropy, **forward vs. reverse KL**, temperature & ECE calibration
+  abstract: Entropy, cross-entropy, **forward vs. reverse KL**, temperature & ECE calibration
+  resources: '`Deep Core`'
+- id: week-002
+  title: Linear Algebra, Low-Rank Geometry & Floating-Point Numerics
+  objective: SVD/low-rank (LoRA/MLA/whitening), orthogonality, **FP32/BF16/FP16/FP8** & log-sum-exp
+  abstract: SVD/low-rank (LoRA/MLA/whitening), orthogonality, **FP32/BF16/FP16/FP8** & log-sum-exp
+  resources: '`Deep Core`'
+- id: week-003
+  title: Classical ML, Representation Geometry & When NOT to Use an LLM
+  objective: Leakage traps, PR-AUC under imbalance, embedding anisotropy, GBDT vs. LLM ladder
+  abstract: Leakage traps, PR-AUC under imbalance, embedding anisotropy, GBDT vs. LLM ladder
+  resources: '`Deep Core`'
+- id: week-004
+  title: Python Execution, Concurrency & Debugging
+  objective: I/O vs. CPU work, GIL, cooperative `asyncio` blocking, shared-state races
+  abstract: I/O vs. CPU work, GIL, cooperative `asyncio` blocking, shared-state races
+  resources: '`Agent-Lab + Audit`'
+- id: week-005
+  title: Networking & HTTP Services
+  objective: DNS → TCP → TLS → reverse proxy → app layer fault isolation & timeouts
+  abstract: DNS → TCP → TLS → reverse proxy → app layer fault isolation & timeouts
+  resources: '`Agent-Lab + Audit`'
+- id: week-006
+  title: Relational Data Modeling & SQL
+  objective: Schema invariants, B-Tree indexes, `EXPLAIN ANALYZE`, keyset pagination
+  abstract: Schema invariants, B-Tree indexes, `EXPLAIN ANALYZE`, keyset pagination
+  resources: '`Agent-Lab + Audit`'
+- id: week-007
+  title: Authentication & Document Permissions
+  objective: AuthN vs. AuthZ, multi-tenant BOLA prevention, Postgres Row-Level Security
+  abstract: AuthN vs. AuthZ, multi-tenant BOLA prevention, Postgres Row-Level Security
+  resources: '`Agent-Lab + Audit`'
+- id: week-008
+  title: Autograd Engine From Scratch
+  objective: Reverse-mode AD as DAG traversal, matmul adjoints & broadcast summing
+  abstract: Reverse-mode AD as DAG traversal, matmul adjoints & broadcast summing
+  resources: '`Deep Core`'
+- id: week-009
+  title: MLP & the Optimizer Zoo
+  objective: SGD, momentum, Adam bias-correction & decoupled AdamW on loss landscapes
+  abstract: SGD, momentum, Adam bias-correction & decoupled AdamW on loss landscapes
+  resources: '`Deep Core`'
+items:
+- ref: note:foundations-week-36
+  lesson: week-001
+- ref: note:foundations-week-42
+  lesson: week-002
+- ref: note:foundations-week-37
+  lesson: week-003
+- ref: note:foundations-week-32
+  lesson: week-004
+- ref: note:foundations-week-33
+  lesson: week-005
+- ref: note:foundations-week-34
+  lesson: week-006
+- ref: note:foundations-week-35
+  lesson: week-007
+- ref: note:deep-learning-week-01
+  lesson: week-008
+- ref: note:deep-learning-week-02
+  lesson: week-009
+- ref: note:ai-engineering-roadmap
+- ref: note:study-protocol
+- ref: note:notation

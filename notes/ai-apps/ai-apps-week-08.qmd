@@ -1,0 +1,301 @@
+---
+id: ai-apps-week-08
+title: AI08. Cascaded Classification Under a Cost Budget
+status: active
+source_path: ai-apps/week08.md
+---
+# AI08. Cascaded Classification Under a Cost Budget
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build one two-stage ticket classifier from supplied predictions. A cheap classifier handles
+cases when its recorded confidence reaches a threshold; otherwise the request continues to
+a more expensive classifier. Sweep that single threshold on a development set, choose one
+operating point under a written quality constraint, and evaluate it once on a held-out test
+set.
+
+The artifact shows the tradeoff among classification quality, escalation rate, estimated
+cost, and sequential latency. A matched random-deferral reference checks whether the cheap
+model's confidence actually concentrates its mistakes. Model training, a second application,
+and a collection of routing schemes are outside the core exercise.
+
+## Prerequisites and scope
+
+- Python dataclasses, JSON Lines (JSONL), tests, and simple plotting.
+- Binary-classification counts and metrics: true/false positives, precision, recall, and
+  F1. This lesson defines macro-F1 and escalation rate before using them.
+- Basic probability notation and comfort reading an uncertainty interval.
+
+No previous course guide, hosted model, training run, GPU, or external dataset download is
+required. The supplied fixture contains labels and recorded outputs from both stages. Its
+costs and latencies are synthetic, so the exercise demonstrates routing mechanics rather
+than current provider economics.
+
+## Deep Mental Models & First Principles
+
+- **Why Model Cascading Works (Easy vs. Hard Tail Distribution):** Real production workloads are heavily skewed: 70–85% of user queries are routine and cleanly handled by a fast, cheap model (or classical classifier from [Foundations Week 37](../foundations/week37.md)), while 15–30% require frontier reasoning. Routing only the uncertain tail to the expensive model captures **~95–99% of frontier accuracy at ~20–35% of the cost**.
+- **Selective Classification & the Risk–Coverage Curve:** A cascade is mathematically a **selective classifier** with a deferral rule $g(x) = \mathbb{1}[s(x) \ge 	au]$. Sweeping threshold $	au$ traces a Pareto frontier of **coverage** (fraction handled cheaply) vs. **selective risk** (error rate on handled cases) and **total cost**.
+- **Why confidence calibration & ranking power matter:** A cascade only beats **random deferral** if the cheap model's confidence score $s(x)$ actually *concentrates errors below $	au$* (measured by AUROC of error detection / selective risk vs. random baseline). If the cheap model is confidently wrong (poor calibration — [Foundations Week 36](../foundations/week36.md)), cascading degrades to random routing!
+- **The sequential latency cost:** Escalated requests pay *both* the cheap model's latency and the expensive model's latency ($L_{	ext{cheap}} + L_{	ext{expensive}}$) — so the cheap stage must be genuinely fast (10–100 ms), or tail latency suffers.
+
+## Start with five decisions
+
+Inspect five fixture rows by hand. Each row contains the gold ticket label, the cheap
+classifier's prediction and confidence, the expensive classifier's recorded prediction,
+and the measured cost and latency for each stage.
+
+At threshold $\tau$, use the cheap prediction when its confidence $c$ satisfies
+$c\geq\tau$. Otherwise, use the expensive prediction:
+
+$$
+\widehat{y}(x;\tau)=
+\begin{cases}
+\widehat{y}_{\mathrm{cheap}}(x), & c(x)\geq\tau,\\
+\widehat{y}_{\mathrm{expensive}}(x), & c(x)<\tau.
+\end{cases}
+$$
+
+Print the chosen stage and final label for thresholds 0.50, 0.75, and 0.90. One case should
+stay cheap at all three thresholds, one should always escalate, and at least one should
+switch. This small walkthrough makes the router concrete before the aggregate sweep.
+
+A **cascade** is this ordered sequence of classifiers. **Escalation** means running the
+second stage after the first stage declines to decide. The expensive stage is another
+fallible classifier, not a gold-label oracle.
+
+## Use a fixed labeled fixture
+
+The fixture contains 600 synthetic support tickets with binary `urgent`/`routine` labels:
+
+- 200 development cases for inspecting behavior and choosing the threshold;
+- 400 test cases kept untouched until the threshold and selection rule are frozen.
+
+Each JSONL row contains:
+
+```json
+{
+  "case_id": "ticket-0042",
+  "split": "development",
+  "gold_label": "urgent",
+  "cheap": {"label": "routine", "confidence": 0.62, "latency_ms": 8.1, "cost_units": 1.0},
+  "expensive": {"label": "urgent", "latency_ms": 74.0, "cost_units": 18.0}
+}
+```
+
+Validate unique case IDs, known labels, confidence in $[0,1]$, nonnegative cost and latency,
+and exactly one row per expected case. Record a fixture hash. Never use the test labels to
+choose the threshold.
+
+The recorded output makes every threshold comparable without calling a model again. It is
+not evidence that either model retains this behavior after a model or prompt change.
+
+## Account for sequential work
+
+The cheap stage runs for every item. An escalated item then pays the expensive stage's cost
+and latency. If $e_i(\tau)$ is 1 when case $i$ escalates and 0 otherwise, its cascade cost
+is
+
+$$
+C_i(\tau)=C_{i,\mathrm{cheap}}+e_i(\tau)C_{i,\mathrm{expensive}}.
+$$
+
+Use the same addition for the fixture's sequential latency. In a deployed system, queueing,
+network overlap, batching, and concurrency could change observed latency; this local fixture
+does not model them.
+
+The escalation rate is the fraction of cases whose confidence is below the threshold:
+
+$$
+r(\tau)=\frac{1}{n}\sum_{i=1}^{n}\mathbb{1}[c_i<\tau].
+$$
+
+Report total and mean cost units, mean and 95th-percentile latency, and escalation rate.
+Keep the units named `cost_units`; do not label synthetic values as dollars.
+
+## Measure quality on both labels
+
+Ticket urgency is imbalanced, so report the confusion matrix and per-class precision,
+recall, and F1. **Macro-F1** is the unweighted mean of the two class F1 values, giving the
+minority class equal influence:
+
+$$
+\operatorname{macro\text{-}F1}=\frac{F1_{\mathrm{urgent}}+F1_{\mathrm{routine}}}{2}.
+$$
+
+Also report urgent-ticket recall because a high aggregate score can conceal missed urgent
+cases. Define behavior for zero denominators: report the relevant metric as undefined and
+show the underlying counts.
+
+Calculate reference rows for cheap-only and expensive-only classification. The expensive
+reference incurs only its own recorded cost and latency because a system choosing it for
+every item would not run the cheap stage first.
+
+## Sweep one threshold
+
+On the development split, sweep
+$\tau\in\{0.50,0.55,\ldots,0.95\}$. For every value, record the same quality, escalation,
+cost, and latency columns. Do not add separate rules based on ticket length, predicted
+class, keywords, or the expensive model's confidence.
+
+Before viewing the table, write the selection rule. A default is:
+
+> Among thresholds whose macro-F1 is no more than 0.02 below expensive-only macro-F1 and
+> whose urgent recall is at least 0.90, choose the one with the lowest mean cost. Break ties
+> by the lower threshold.
+
+If no threshold is feasible, report that result instead of weakening the constraint after
+seeing the data. Freeze the chosen threshold and rule in `artifacts/selection.json`, then
+run the test split once.
+
+Plot macro-F1 against mean cost and annotate each point with its threshold. A **Pareto
+frontier** contains points for which no other observed threshold has both equal-or-better
+quality and lower-or-equal cost, with at least one strict improvement. The frontier
+describes this fixture; it does not guarantee the same tradeoff under new traffic.
+
+## Add one simple confidence check
+
+At the selected test-set escalation count, create 500 seeded random assignments that defer
+the same number of cases without looking at confidence. For each assignment, combine the
+cheap and expensive recorded predictions exactly as the cascade does.
+
+Compare the selected cascade's macro-F1 with the distribution from random deferral. Report
+the random median and a central 95% simulation interval. If confidence-based routing does
+not outperform this reference, the confidence score is not useful for concentrating errors
+in this fixture, even if the cascade still saves cost.
+
+This random reference is a diagnostic, not another deployable router and not another
+threshold sweep. It answers one question: does the available confidence score select more
+useful escalations than chance at the same escalation volume?
+
+## Project shape and incomplete interfaces
+
+```text
+week08/
+├── pyproject.toml
+├── cascade_eval/
+│   ├── schema.py
+│   ├── fixtures.py
+│   ├── route.py
+│   ├── metrics.py
+│   ├── select.py
+│   ├── simulate.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   └── predictions.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Literal
+
+Label = Literal["urgent", "routine"]
+
+@dataclass(frozen=True)
+class StagePrediction:
+    label: Label
+    latency_ms: float
+    cost_units: float
+    confidence: float | None = None
+
+@dataclass(frozen=True)
+class Case:
+    case_id: str
+    split: Literal["development", "test"]
+    gold_label: Label
+    cheap: StagePrediction
+    expensive: StagePrediction
+
+@dataclass(frozen=True)
+class Decision:
+    case_id: str
+    label: Label
+    stage: Literal["cheap", "expensive"]
+    latency_ms: float
+    cost_units: float
+
+def route(case: Case, threshold: float) -> Decision: ...
+
+def evaluate(cases: list[Case], threshold: float) -> dict: ...
+
+def select_threshold(rows: list[dict], *, max_f1_gap: float, min_urgent_recall: float) -> float | None: ...
+
+def random_deferral_reference(cases: list[Case], n_deferred: int, *, seed: int, repeats: int) -> list[float]: ...
+```
+
+Loading, routing, metrics, selection, simulation, and reporting remain separate so tests can
+challenge them independently. The router must not read `gold_label`.
+
+## Failure-focused tests
+
+Test confidence exactly equal to the threshold, thresholds at 0 and 1, no escalations, all
+escalations, stage disagreement, invalid confidence, missing expensive output, and stable
+case alignment. Verify cost and latency arithmetic by hand on a three-case fixture.
+
+Test macro-F1 with one missing predicted class and preserve the confusion counts when a
+metric is undefined. Confirm that threshold selection returns `None` when no row satisfies
+the written constraints. Seed the random reference and test that it always defers exactly
+the selected number of cases.
+
+## Build sequence — 15 hours
+
+1. **Fixture and walkthrough, 2 hours.** Validate the 600 rows, hash the file, and trace five
+   decisions at three thresholds.
+2. **Router and accounting, 3 hours.** Implement the one threshold rule plus sequential
+   cost and latency calculations.
+3. **Quality metrics, 3 hours.** Add confusion counts, per-class metrics, macro-F1, urgent
+   recall, and explicit undefined results.
+4. **Development sweep, 3 hours.** Run the threshold grid, apply the prewritten selection
+   rule, and freeze one threshold or record that none is feasible.
+5. **Test and reference, 2 hours.** Evaluate the frozen configuration once and run matched
+   random deferral with fixed seeds.
+6. **Report, 2 hours.** Plot the tradeoff, inspect errors, and state limitations.
+
+## Commands and artifact
+
+Run the exercise locally:
+
+```bash
+uv sync
+uv run python -m cascade_eval.cli make-fixture --out data/predictions.jsonl
+uv run pytest tests -q
+uv run python -m cascade_eval.cli sweep --data data/predictions.jsonl --split development --out artifacts/development.csv
+uv run python -m cascade_eval.cli select --sweep artifacts/development.csv --out artifacts/selection.json
+uv run python -m cascade_eval.cli evaluate --data data/predictions.jsonl --split test --selection artifacts/selection.json --out artifacts/report.md
+```
+
+The report contains fixture and configuration hashes, development sweep, selection rule,
+held-out confusion matrices, macro-F1 and urgent recall, escalation rate, cost and latency,
+cheap-only and expensive-only references, the matched random-deferral interval, individual
+errors, and at least one limitation. A result with no feasible threshold or no advantage
+over random deferral is a valid completed experiment.
+
+## Hardware, cost, and optional depth
+
+The core exercise runs on a CPU, makes no network calls, and costs $0. An optional extension
+may regenerate both stages' predictions with pinned models, but keep model training and
+routing analysis as separate work.
+
+Calibration is also optional. If you add temperature scaling, replace the random-deferral
+section with a before/after comparison using the same threshold sweep; do not add calibration
+as a second application or stack several additional routing policies onto the core.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Supplied prediction fixture loader, dev/test split runner, and cost/latency/quality Pareto plotter.
+- **Inspect or write yourself:** Single-threshold dev sweep (`score >= tau`), quality-constrained operating-point selection, held-out test evaluation, and the **matched random-deferral baseline**.
+- **Break on purpose:** Scramble the cheap model's confidence scores (making them uncalibrated noise) and observe your cascade curve collapse onto the random-deferral diagonal.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Chip Huyen, *AI Engineering* (Model Routing & Cascading sections).
+- LMSYS Blog, [*RouteLLM: Learning to Route LLMs with Preference Data*](https://lmsys.org/blog/2024-07-01-routellm/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Chen et al. (2023), [*FrugalGPT*](https://arxiv.org/abs/2305.05176) — Figure 2 (cascade architecture & cost/accuracy curve).

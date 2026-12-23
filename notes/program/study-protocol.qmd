@@ -1,0 +1,91 @@
+---
+id: study-protocol
+title: The Agent-Era Study Protocol
+status: active
+source_path: STUDY_PROTOCOL.md
+---
+# The Agent-Era Study Protocol
+
+This curriculum was originally written as a ~15-hour/week, build-everything-from-scratch bootcamp (~1,500 hours over 2 years). **You don't need to run it that way.**
+
+When AI coding agents can scaffold FastAPI services, Docker Compose files, synthetic datasets, and plotting scripts in minutes, the bottleneck is no longer typing boilerplate — it is **building accurate mental models, spotting violated invariants, designing honest experiments, and knowing *why* a mechanism works**.
+
+Follow this **3–5 hour/week protocol** for every week in the curriculum.
+
+---
+
+## The Weekly 4-Stage Loop
+
+### Stage 1 — Read & Predict (45–60 min, *no agent code yet*)
+1. Read the week's guide thoroughly, especially the **Concepts / Deep Mental Models** section.
+2. **Explainer first, paper second:** Pick one **Start here (streamlined explainer)** resource (blog post, visual guide, lecture, or engineering doc) to build a clean mental model in 15–25 minutes. Do *not* start by grinding cover-to-cover through an academic paper — papers are written for peer reviewers, not learners.
+3. Before running a single line of code, write down **three predictions** in a scratch note:
+   - **Core mechanism:** What exact failure mode does this week's technique solve?
+   - **Load-bearing invariant:** What single assumption, constraint, or line of math makes it work?
+   - **Predicted ablation curve:** What happens quantitatively when we turn the mechanism *off* or sweep its key hyperparameter?
+
+> **How to use canonical papers without wasting hours (the 10-Minute Surgical Pass):**
+> Only open the canonical paper *after* Stage 1 or Stage 3, when the mental model already exists in your head. Skip the related work and proofs; read only four things: **(1) Abstract**, **(2) Figure 1 / architecture diagram**, **(3) the 1–2 core equations**, and **(4) the main ablation table**. If you still feel friction after 10 minutes, close the paper — you already have the durable knowledge.
+
+> **Why predicting matters:** Reading without predicting creates the *illusion of understanding*. Being surprised by an experiment is where permanent mental models form.
+
+---
+
+### Stage 2 — Delegate Scaffolding, Own the Core (60–90 min)
+Split every build into two zones:
+- **Zone A (Delegate to your AI agent):** CLI wrappers, dataset/fixture generators, HTTP servers, Docker Compose files, logging/CSV writers, matplotlib plotting scripts, test runners.
+- **Zone B (Read line-by-line, derive, or hand-write yourself):** The **20–60 lines of core mechanism** listed in each guide's **Agent-Era Study Lens** (e.g., the causal mask + RoPE rotation, the GRPO advantage & KL estimator, the mSPRT likelihood ratio, the pre-filter vs. post-filter SQL query, the authorization policy enforcement point, the `BEGIN IMMEDIATE` / `SELECT ... FOR UPDATE` transaction boundary).
+
+**Recommended prompt to give your coding agent:**
+```text
+Read <weekXX.md>. Build the fixture, scaffolding, CLI, tests, and plotting/reporting
+harness — EXCEPT leave the core mechanism function(s) (<list functions>) as clean stubs
+with type signatures, docstrings, and failing unit tests. Do not implement the core
+mechanism yet.
+```
+Once the scaffolding runs, either:
+- **Deep weeks (core math/algorithms):** Implement those 20–60 lines yourself until the unit tests pass.
+- **Exposure weeks (systems/applications):** Ask the agent to implement them, then **audit every line** and explain aloud (or in writing) what each line guarantees and what happens if you change it.
+
+---
+
+### Stage 3 — Break an Invariant on Purpose (45–60 min)
+Never stop at a green happy-path run. Execute the week's ablation **and** perform the deliberate failure experiment from the **Agent-Era Study Lens**:
+- Set $\beta = 0$ in RLHF/GRPO and watch the reward climb while true quality collapses.
+- Shift the causal mask by 1 index and watch validation loss hit ~0 while generation produces garbage.
+- Run a selective metadata filter with post-filtering on `pgvector` and watch recall plummet.
+- Drop the `FOR UPDATE` lock in a concurrent credit deduction test and watch double-spend appear.
+- Peek at a null-effect A/B test every 10 samples and watch false-positive rate jump from 5% to 30%+.
+
+Compare the actual output against your Stage 1 predictions. Reconcile every surprise.
+
+---
+
+### Stage 4 — Write a 1-Page Mental Model Card (15–20 min)
+Append a short entry to your personal notes (e.g., `notes/weekXX-card.md`) using this exact 5-bullet template:
+1. **What problem it solves** (1–2 sentences, plain English).
+2. **The load-bearing equation / invariant / diagram** (the smallest thing you'd draw on a whiteboard).
+3. **What broke when we violated it** (exact numbers from your ablation).
+4. **When to use it vs. when NOT to use it** (decision boundary & cheaper alternatives).
+5. **What other concepts this connects to** (links back to earlier weeks).
+
+---
+
+## Choosing Your Depth Mode Each Week
+
+Not every week deserves the same time investment. The master roadmap in [README.md](README.md) tags every week with one of three modes:
+
+| Mode | Target Time | What *You* Own |
+|---|---|---|
+| **Deep Core** | 4–6 hrs | Hand-implement or derive the 20–60 line core mechanism; run full ablations; read the primary paper. |
+| **Agent-Lab + Audit** | 2.5–4 hrs | Agent builds the full lab/fixture; you audit the core invariants, run the ablation, and trigger the deliberate failure mode. |
+| **Design / Reading** | 2–3 hrs | Write the decision memo, threat model, architecture diagram, or cost model yourself; use the agent as a hostile reviewer poking holes in your reasoning. |
+
+---
+
+## Anti-Patterns to Avoid
+
+- **"Agent completed the week, all tests pass, moving on."** If you can't predict what breaks when you remove one line of the mechanism, you didn't learn it.
+- **Getting stuck on environment/Docker/API yak-shaving.** Let your agent solve setup friction or generate a deterministic local fixture. Spend *your* attention on the concept, not dependency errors.
+- **Skipping the failure cases.** Happy-path demos teach almost nothing; failure modes teach everything.
+- **Treating 100 weeks as an unbreakable streak.** Weeks are modular. If work gets busy, pause and pick back up — that's why [Week 100](week100.md) exists as a retrospective rather than a 100th build.

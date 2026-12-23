@@ -67,8 +67,6 @@ def validate_learning_paths(repo: RepositoryData) -> list[Diagnostic]:
             if lesson.id in lesson_ids:
                 error(path, "duplicate-lesson", f"Duplicate lesson id '{lesson.id}'.")
             lesson_ids.add(lesson.id)
-        if collection.start is not None and collection.start not in lesson_ids:
-            error(path, "invalid-lesson-start", f"Start lesson '{collection.start}' does not exist in this collection.")
         placements: dict[str, str | None] = {}
         for item in collection.items:
             if item.lesson is not None and item.lesson not in lesson_ids:
@@ -94,6 +92,11 @@ def validate_learning_paths(repo: RepositoryData) -> list[Diagnostic]:
         authored_ids = {course.id for course in school.courses if not course.is_outline}
         if school.start is not None and school.start not in authored_ids:
             error(path, "invalid-course-start", f"School '{school.id}' start '{school.start}' must name an authored course in this school.")
+        if school.courses and school.courses[0].path:
+            main = school.paths[0][1]
+            first = next((c.id for c in main if not c.is_outline), None)
+            if first is None or (school.start is not None and school.start != first):
+                error(path, "invalid-course-start", f"School '{school.id}' must begin with an authored main path and start at its first course.")
         for course in school.courses:
             if not is_valid_slug(course.id):
                 error(path, "invalid-id", f"Course id '{course.id}' must be lowercase kebab-case.")
@@ -453,7 +456,12 @@ def validate_repository(repo: RepositoryData) -> list[Diagnostic]:
             seen_urns.add(item.urn)
 
         prose_parts = [
-            p for p in (col.overview, *(lesson.objective for lesson in col.lessons), *(it.note for it in col.items))
+            p for p in (
+                col.overview,
+                *(part for lesson in col.lessons for part in
+                  (lesson.body, lesson.objective, lesson.answer, lesson.resources)),
+                *(it.note for it in col.items),
+            )
             if p
         ]
         if prose_parts:
@@ -617,6 +625,11 @@ def validate_repository(repo: RepositoryData) -> list[Diagnostic]:
                     )
                 )
                 continue
+            if not proj_obj.featured:
+                diagnostics.append(Diagnostic(
+                    level="warning", code="hidden-featured-project", path=repo.site.file_path,
+                    message=f"Project '{proj_id}' has featured: false and will not appear on Home.",
+                ))
             if proj_obj.presentation is None:
                 diagnostics.append(
                     Diagnostic(

@@ -1,0 +1,193 @@
+---
+id: systems-security-overview
+title: Production AI Systems & Security — 15 Core Builds
+status: active
+source_path: systems-security/README.md
+---
+# Production AI Systems & Security — 15 Core Builds
+
+**Course 6 of the [AI Engineering in 100 Weeks](../README.md) program.**
+**Background: individual guides name the earlier concepts or entry knowledge they use.**
+
+## Overview
+
+A model-backed feature is not a production system until it can absorb concurrent
+load, survive retries and restarts, recover from bad releases, explain what happened,
+and limit what an adversarial input can reach. This course supplies the distributed-
+systems and security layer that the mechanism-focused courses intentionally keep
+small.
+
+Each guide defines a bounded fixture or a small interface that can be implemented without
+maintaining one application throughout the course. The optional portfolio projects can use
+the same techniques, but no guide requires a portfolio checkout or prior product feature.
+
+The normal weekly target is **Measured**, not flawless: one reproducible path, one
+baseline, relevant environment metadata, and a documented limitation. Guides 5, 8,
+and 9 require stronger evidence because capacity and security claims are unsafe when
+based on a happy-path demo.
+
+## Prerequisites
+
+Use each guide's prerequisite row rather than treating the entire Foundations course as a
+single gate. Across the course, you will need Python packaging and tests, Linux processes,
+SQL, HTTP, and local-container networking. The early software-foundation guides introduce
+those topics before the systems lessons that depend on them.
+
+Language Models Guide 10 or an equivalent training loop is needed for distributed training.
+The security guides name the specific agent, artifact, and authorization concepts they use.
+
+## Hardware, cost & subscriptions
+
+- Guides 1–2 and 5–9 run on a laptop using Docker Compose plus an optional local
+  Kubernetes distribution. A small cloud VM is useful but not mandatory.
+- Guide 3 should use two real accelerator processes when accessible. Two modest GPUs
+  on one rented node are enough; a CPU/Gloo run validates semantics but not meaningful
+  GPU scaling.
+- Guide 4 needs one consumer GPU for a small open model. Keep the hosted/rented compute
+  budget below \$30 by using short load windows and shutting resources down afterward.
+- Target total cost: under \$50. No proprietary platform is required.
+
+## Active core guides
+
+The table follows the recommended order for this course. Several guides also appear early
+in the program-wide sequence so operational skills arrive before the later AI specialisms.
+
+| Guide | Topic | Prerequisites |
+|---|---|---|
+| 10 | [Deploying an Application on One Cloud](week10.md) | Foundations 18–19, 33, 35 |
+| 1 | [Release Engineering and Returning to a Working Version](week01.md) | 10 |
+| 11 | [Transactions and Concurrent Updates](week11.md) | Foundations 18, 34 |
+| 2 | [Durable Distributed Workflows](week02.md) | 1, 11 |
+| 12 | [Migrations, Backups, and Restoration](week12.md) | 1, 10–11; Foundations 18, 34 |
+| 13 | [Caching and Consistency](week13.md) | 2, 11; Foundations 35 |
+| 14 | [Debugging a Running Application](week14.md) | 2, 10–11; Foundations 22, 32 |
+| 4 | [Production Inference Serving](week04.md) | Foundations 4, 6, 22 |
+| 5 | [Whole-Application Capacity and Load Testing](week05.md) | 1–2, 4, 11, 14 |
+| 3 | [Distributed Training and Recovery](week03.md) | Language Models 10 or equivalent loop |
+| 6 | [Data and Model Supply-Chain Security](week06.md) | 1, Language Models 9/20 |
+| 7 | [Threat Modeling and Least-Privilege Tool Use](week07.md) | Foundations 9, 35; Applications 21 |
+| 9 | [Reliability Game Day](week09.md) | 1–2, 12, 14 |
+| 16 | [AI Economics, Unit Cost Modeling & Capacity Planning](week16.md) | 4–5, 13; Foundations 38; Enterprise 7 |
+| 15 | [Operating a Complete Service](week15.md) | 1–2, 5, 9, 12–14, 16; Foundations 35; Enterprise 3 |
+
+### Electives
+
+- [Guide 8 — Adversarial Evaluation and Security Regression Testing](../optional_electives/week112.md) *(deduplicated from core; core ASR-vs-utility and capability enforcement are covered in [AI Apps Guide 21](../ai-apps/week21.md) and [Guide 7](week07.md))*
+
+---
+
+### Guide 1. Release Engineering and Returning to a Working Version
+
+Release three versions of a supplied small API: one healthy candidate, one that changes its
+response shape, and one that returns a behaviorally wrong answer. Start each candidate next
+to the current version, run the same supplied behavior checks, and either direct the local
+proxy to it or return the proxy to the previous working version.
+
+The artifact is a release transcript showing the exact code, configuration, prompt, model
+label, and schema associated with every decision. The exercise runs locally and does not
+require an application built in an earlier lesson.
+
+### Guide 2. Durable Distributed Workflows
+
+Store background jobs in Postgres, kill workers before and after they change data, and
+restart them. Measure which jobs finish, repeat, disappear, or end in a final failed
+state. The database rules should keep accepted jobs and prevent a repeated attempt
+from repeating its lasting effect.
+
+### Guide 3. Distributed Training and Recovery
+
+Train the same small model with one process, two cooperating processes, and two
+processes interrupted and restarted from a checkpoint. Check that the processes see
+different examples but apply the same update, then compare speed, memory, and loss.
+
+### Guide 4. Production Inference Serving
+
+Run one small open model with an established inference server and compare its request
+handling with a supplied bounded baseline scheduler. Send the same seeded requests through
+both, first one at a time and then concurrently. Measure queueing, time to first token,
+output rate, rejection when full, and what happens to generation after a client cancels.
+
+You will adapt and measure servers rather than implement a production scheduler. The
+handmade baseline is deliberately small and supplied as a fixture; continuous batching,
+memory paging, and device kernels remain the established server's responsibility.
+
+### Guide 5. Whole-Application Capacity and Load Testing
+
+Send scheduled traffic through a supplied API, PostgreSQL database, job worker, and fake
+model service. Increase offered work until one component limits completed requests. Make
+one repair aimed at the measured bottleneck, then separately add a second API process and
+see which change actually improves responses completed within the stated time goal.
+
+The artifact answers a bounded question such as “Can this exact deployment support 300
+active sessions following this workload?” It does not convert an account count into a
+capacity claim without defining request frequency, duration, concurrency, and user behavior.
+
+### Guide 6. Data and Model Supply-Chain Security
+
+Record the path from one source dataset through filtering and training to a released
+checkpoint. Check each file's bytes and source before loading it. Try changed weights,
+the wrong tokenizer, an unapproved dataset, and an unsafe file type, then show where
+each is rejected.
+
+### Guide 7. Threat Modeling and Least-Privilege Tool Use
+
+Give a test agent read, write, and network tools, then hide malicious instructions in
+its documents. Put every tool call through ordinary code that checks the user, action,
+resource, time limit, and remaining uses. Compare broad tool access with those narrow
+permissions on six attacks and six harmless tasks.
+
+### Guide 8. Adversarial Evaluation and Security Regression Testing
+
+Save 24–40 malicious and harmless cases, run them against the unprotected agent, add
+one defense, and run the same cases again. Report which attacks still cause forbidden
+actions and which harmless tasks are blocked. Preserve every successful attack as a
+future test.
+
+### Guide 9. Reliability Game Day
+
+Run a supplied disposable application and deliberately cause three known failures: stop a
+worker during a job, make a dependency too slow, and release an incompatible API response.
+Use short recovery instructions written before the exercise, verify application behavior
+and stored data after each repair, then improve one weak instruction or control and repeat
+one failure.
+
+The fixture contains an API, PostgreSQL database, job worker, and fake model service. It
+uses synthetic data and local Docker Compose, so the exercise does not depend on a portfolio
+application or a system assembled across previous labs.
+
+### Guide 10. Deploying an Application on One Cloud
+
+Deploy a small document-processing service to one Linux virtual machine, submit a synthetic
+document through HTTPS, restart the services, and recreate the host from recorded
+configuration. The exercise separates code, configuration, secrets, and persistent data and
+includes explicit teardown steps and a spending cap.
+
+### Guide 11. Transactions and Concurrent Updates
+
+Give a synthetic organization ten processing credits and submit two seven-credit jobs at
+the same time. Reproduce the incorrect result, then use database transactions and idempotency
+rules to keep the balance and accepted jobs consistent under concurrency and retries.
+
+### Guide 12. Migrations, Backups, and Restoration
+
+Change a populated document database while an older client still reads it, interrupt a
+backfill, and restore a backup into a clean database. Record which data returns, how long
+restoration takes, and the maximum data-loss window implied by the backup schedule.
+
+### Guide 13. Caching and Consistency
+
+Cache a synthetic document answer, edit the source, revoke access, and request the same
+uncached answer concurrently. Compare cache designs by whether they respect document
+revisions, permissions, concurrent fills, and dependency failures.
+
+### Guide 14. Debugging a Running Application
+
+Run a small service with one unknown fault and use logs, traces, and resource measurements
+to distinguish competing explanations. Make one repair and repeat the same workload so the
+before-and-after evidence can support or reject the diagnosis.
+
+### Guide 15. Operating a Complete Service
+
+Run a disposable document service, identify one capacity bottleneck, and practise recovery
+from one failure. Make at most two targeted repairs, repeat the same workload and access
+checks, and explain what improved, what survived, and which conclusions remain unsupported.

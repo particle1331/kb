@@ -1,0 +1,158 @@
+---
+id: systems-security-week-06
+title: SS06. Data and Model Supply-Chain Security
+status: active
+source_path: systems-security/week06.md
+---
+# SS06. Data and Model Supply-Chain Security
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+This week you make a paper trail for one tiny trained model. Starting from a source
+dataset, record how it was filtered, which code and settings trained the model, and
+which checkpoint became the release. Before loading any file, verify that its bytes and
+source match the record. Test the check with changed weights, the wrong tokenizer, an
+unapproved dataset, and an unsafe file type.
+
+## Prerequisites
+
+- Guide 1's immutable release manifest.
+- Language Models data-pipeline and synthetic-data concepts.
+- Hashes, dependency locks, licenses, and safe-versus-pickle serialization awareness.
+
+## Deep Mental Models & First Principles
+
+- **Model weights are untrusted code when serialized carelessly:** PyTorch's legacy `.pt`/`.bin` format uses Python `pickle`, which executes arbitrary code upon `torch.load()` — loading a tampered checkpoint is instant Remote Code Execution (RCE)! Production pipelines require **data-only formats** (`safetensors`, GGUF) and verify SHA-256 content digests *before* loading.
+- **The AI Supply Chain is three artifacts, not one:** A released model's behavior depends on **(1) training/fine-tuning data provenance**, **(2) exact tokenizer + chat template** (a mismatched tokenizer silently corrupts special tokens and safety boundaries), and **(3) weight bytes**.
+- **Data poisoning & backdoors:** Injecting even a tiny fraction (<0.1%) of poisoned examples during fine-tuning or RAG ingestion can implant trigger phrases that hijack outputs while leaving standard validation accuracy untouched. Cryptographic hashes, dataset lineage manifests, and allowlisted sources create a verifiable chain of custody from raw data to deployed artifact.
+
+## The concrete chain
+
+Trace one tiny chain:
+
+```text
+raw sources -> filtered dataset -> training run -> checkpoint -> release
+```
+
+For every box, store a cryptographic hash of the file plus where it came from and what
+created it. A hash is a short value that changes when the file's bytes change. The
+record of boxes and arrows is **provenance**: evidence of an artifact's origin and
+history.
+
+Before the application loads a dataset or model, compare it with the expected hash and
+a small list of allowed sources, licenses, and file types. A rejected file goes to a
+separate directory called **quarantine** and is never deserialized by the application.
+A matching hash proves that the bytes are the expected bytes; it does not prove that
+the source itself is trustworthy.
+
+Each record contains the hash, file type, source, license category, creator, timestamp,
+configuration, and parent artifacts. The core covers the one chain above and four bad
+fixtures. Software bills of materials (SBOMs), signing services, vulnerability feeds,
+and key rotation are optional later work.
+
+## What to build
+
+```text
+supply_chain/
+├── schema.py              # artifact, derivation, policy, and verdict records
+├── hash.py                # streaming content digests and canonical manifests
+├── provenance.py          # append nodes/edges and traverse parents
+├── policy.py              # approved sources, media types, licenses, serializers
+├── quarantine.py          # move/reject before any load or import
+├── verify.py              # CLI-safe verification boundary
+├── fixtures/              # tiny data, weights, tokenizer, and tampered copies
+└── tests/
+```
+
+```python
+@dataclass(frozen=True)
+class ArtifactRecord:
+    digest: str
+    media_type: str
+    source: str
+    license_id: str | None
+    parents: tuple[str, ...]
+    code_revision: str | None
+
+def verify_artifact(path: Path, expected: ArtifactRecord,
+                    policy: Policy) -> Verdict:
+    """Verify identity and policy before any artifact is loaded."""
+    ...
+```
+
+Verification must inspect bytes and metadata without importing a Python module or
+deserializing an unsafe checkpoint. Quarantine is a separate path unavailable to the
+production loader.
+
+## Build path — about 14–17 hours
+
+1. **Schema and canonical digest, 3 hours.** Define records and prove stable manifest
+   hashing independent of key order.
+2. **One provenance chain, 3 hours.** Record source, transformation, training config,
+   checkpoint, and release edges for tiny fixtures.
+3. **Policy and safe loader boundary, 3 hours.** Allow approved media/source/license
+   combinations and reject before load.
+4. **Quarantine, 2 hours.** Preserve verdict and evidence without executing the file.
+5. **Four adversarial fixtures, 2–3 hours.** Tampered weights, mismatched tokenizer,
+   unapproved data source, and unsafe serialization/media type.
+6. **Report, 1–2 hours.** Trace the release backward and show where each attack stops.
+
+Stop at one chain. Dataset/model cards and dependency/container inventories are useful
+next steps, not parallel core deliverables.
+
+## How to run and test
+
+```bash
+uv sync
+uv run pytest courses/systems-security/week06/tests -q
+uv run python -m supply_chain.provenance build --config fixtures/chain.toml \
+  --out artifacts/provenance.json
+uv run python -m supply_chain.verify exercise --policy policy.toml \
+  --fixtures fixtures/attacks --report artifacts/supply-chain-report.md
+uv run python -m supply_chain.provenance trace --release demo-release
+```
+
+Tests cover digest stability, byte modification, parent traversal, policy denial,
+wrong tokenizer identity, unsafe media types, quarantine isolation, and a guarantee
+that verification never calls the loader on a rejected artifact.
+
+## Adversarial artifact exercise
+
+Compare an unprotected loader with the verified path on where each bad file is noticed
+and what could happen if it were loaded. The report contains the provenance graph, four verdicts, quarantine
+locations, and a backward trace from release to raw sources. Record schema/policy
+version, hashes, serializers, source classifications, code revision, and environment.
+
+The important result is seeing where trust was assumed. A missed attack still counts
+when preserved as a regression fixture and named as the next policy improvement.
+
+## Security boundaries
+
+- Never execute or deserialize an unverified artifact to inspect it.
+- Use tiny dummy weights and synthetic data; no production artifacts are needed.
+- Treat quarantine as non-executable storage with no production loader access.
+- Keep signing keys out of scope rather than simulating unsafe key management.
+
+## Hardware, cost & subscriptions
+
+- CPU and local files are sufficient.
+- Cost target: $0; no hosted service or signing account is required.
+- Time budget: 14–17 hours for one provenance chain.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Artifact manifest CLI, synthetic tampered checkpoint generator, and verification report.
+- **Inspect or write yourself:** SHA-256 content-digest verification before load, strict `safetensors`-only loader rejecting `pickle`/`.pt` files, and dataset/tokenizer/checkpoint lineage validation.
+- **Break on purpose:** Flip a single byte in the weights, swap the tokenizer config, or supply a `.pt` pickle file — verify every single one is rejected *before* deserialization executes.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face Docs, [*Safetensors: Why Pickle Is Unsafe for Model Weights*](https://huggingface.co/docs/safetensors/index).
+- SLSA Framework, [*Supply-Chain Levels for Software Artifacts Overview*](https://slsa.dev/).
+
+**Canonical paper / spec (optional 10-min check):**
+- OWASP LLM03 (*Supply Chain Vulnerabilities*) — concise checklist of model, dataset, and plugin provenance risks.

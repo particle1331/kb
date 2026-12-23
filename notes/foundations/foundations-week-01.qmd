@@ -1,0 +1,291 @@
+---
+id: foundations-week-01
+title: F01. Attention Mechanism
+status: active
+source_path: foundations/week01.md
+---
+# F01. Attention Mechanism
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** A — Transformer Mechanics
+- **Program:** [Learn AI engineering in 100 weeks](../README.md)
+- **Main lesson:** [`week01.ipynb`](week01/notebook.ipynb)
+- **Notation:** Use the repository [notation guide](../NOTATION.md) for this
+  week's equations and explanations.
+
+## What you will build
+
+The notebook turns attention from a library call into code you can inspect. You
+implement:
+
+- scaled dot-product attention (SDPA), including stable softmax, additive masks,
+  and attention-weight dropout;
+- multi-head attention (MHA), including projections, head reshaping, concatenation,
+  and the output projection; and
+- rotary position encoding (RoPE), including pairwise rotations of queries and keys
+  and the relative-position property.
+
+The final section trains a small attention model on a circular left shift of random
+lowercase strings. For example, `chair` maps to `hairc`. Comparing models with and
+without RoPE makes the role of relative position visible in both accuracy and
+attention heatmaps.
+
+This week does not build the older copy/reverse pipeline, a checkpointing workflow,
+or a general length-sweep benchmark. The concrete experiment is the circular-left-
+shift ablation in the notebook.
+
+## Prerequisites and setup
+
+You need Python 3.11 or newer, PyTorch, Jupyter, and a package manager such as `uv`
+or `pip`. The work runs on a laptop CPU and uses no API keys, cloud service, Docker,
+or GPU. Familiarity with PyTorch tensors, matrix multiplication, broadcasting, and
+`autograd` is enough; no prior knowledge of attention or transformers is required.
+
+From the repository root, install the notebook helpers:
+
+```bash
+make init
+```
+
+The notebook uses `%%wf` to write source and test cells into files and `%run_python`
+to run commands with the notebook kernel's Python interpreter. Read the notebook
+from top to bottom so each implementation is written before the following tests
+use it.
+
+## Scaled dot-product attention
+
+For query positions and source positions with
+
+$$
+\textbf{\textsf{Q}}\in\mathbb{R}^{T\times d},\qquad
+\textbf{\textsf{K}}\in\mathbb{R}^{S\times d},\qquad
+\textbf{\textsf{V}}\in\mathbb{R}^{S\times d_v},
+$$
+
+the notebook implements
+
+$$
+\operatorname{Attention}(\textbf{\textsf{Q}},\textbf{\textsf{K}},\textbf{\textsf{V}})
+=\operatorname{Softmax}\!\left(
+\frac{\textbf{\textsf{Q}}\textbf{\textsf{K}}^\top}{\sqrt{d}}
++\textbf{\textsf{M}}\right)\textbf{\textsf{V}}.
+$$
+
+The code interface is:
+
+```python
+sdpa(q, k, v, mask=None, return_attn=False, dropout=0.0)
+```
+
+With `return_attn=True`, it returns `(out, attn_weights)`. The returned weights are
+the pre-dropout softmax weights. They have shape `(..., T, S)` and sum to one along
+the source-position axis when the mask leaves at least one source position open.
+Setting `v = I_S` recovers the attention-weight matrix directly.
+
+The tests begin with a hand-computed 2 × 2 example, then check shape, numerical
+stability for large scores, agreement with PyTorch's reference implementation, and
+`torch.autograd.gradcheck`. The notebook also explains the `1 / \sqrt{d}` scale:
+the dot product contains `d` independent terms, so its variance grows with `d` and
+unscaled logits can make softmax nearly one-hot.
+
+### Masks and dropout
+
+The mask is additive: allowed pairs receive `0`, while forbidden pairs receive
+`-inf` before softmax. A causal mask therefore allows query position `i` to attend
+only to source positions `j \leq i`. A rank-2 mask broadcasts across batch and head
+dimensions.
+
+Dropout is applied after softmax to the weights used to mix values. During training,
+the surviving weights are rescaled and an individual row need not sum to one. The
+reported `attn_weights` remain the un-dropped weights so they can be inspected. In
+evaluation mode, dropout is disabled.
+
+## Queries, keys, values, and multi-head attention
+
+The notebook uses these roles consistently:
+
+- a **query** describes what the current position is looking for;
+- a **key** describes how a source position can be matched; and
+- a **value** carries the information mixed into the output after matching.
+
+For self-attention, one sequence matrix supplies all three projections:
+
+$$
+\textbf{\textsf{Q}}=\textbf{\textsf{X}}\textbf{\textsf{W}}_Q,\qquad
+\textbf{\textsf{K}}=\textbf{\textsf{X}}\textbf{\textsf{W}}_K,\qquad
+\textbf{\textsf{V}}=\textbf{\textsf{X}}\textbf{\textsf{W}}_V.
+$$
+
+`MultiheadAttention(d_model, num_heads, dropout=0.0)` projects the inputs, reshapes
+them from `(B, seq, d_model)` to `(B, num_heads, seq, d_head)`, runs SDPA in each
+head, concatenates the results, and applies the output projection. Here
+`d_head = d_model / num_heads`. The output has shape `(B, T, d_model)` and returned
+weights have shape `(B, num_heads, T, S)`.
+
+The tests check the single-head reduction, masked values, expected shapes, dropout
+behavior, and agreement with `torch.nn.MultiheadAttention` when the reference module
+is given matching weights. PyTorch is used as a test reference; the implementation
+in `src/attention.py` performs the projections and attention explicitly.
+
+## Rotary position encoding
+
+Without positional information, unmasked attention is insensitive to a common
+reordering of the source key/value pairs. That is enough for copying a value, but
+not for a task such as “return the next item,” where relative order matters.
+
+RoPE rotates projected queries and keys after they have been split into heads. Values
+are not rotated. For coordinate pair `r` at position `t`, the rotation angle is
+`t * omega_r`, where
+
+$$
+\omega_r=\theta^{-2r/d_h},\qquad \theta=10{,}000,
+\qquad r=0,\ldots,d_h/2-1.
+$$
+
+`RotaryEmbedding(head_dim, base=10_000.0)` supports omitted positions, explicit
+position arrays of shape `(T,)`, batches, and multiple heads. Its tests check norm
+preservation, position zero, known rotations, negative positions, broadcasting,
+invalid inputs, and gradient flow.
+
+For fixed pre-RoPE query and key vectors, the rotated dot product depends on the
+relative offset because
+
+$$
+\textbf{\textsf{R}}_i^\top\textbf{\textsf{R}}_j
+=\textbf{\textsf{R}}_{j-i}.
+$$
+
+`MultiheadAttentionRope` applies RoPE between the head projections and SDPA. It
+accepts `q_pos` and `k_pos`; during one-step decoding, a new query must use its
+position in the complete sequence rather than position zero.
+
+## Circular-left-shift ablation
+
+The experiment trains an embedding, one attention layer, and a classifier on random
+lowercase strings. Its target is
+
+$$
+y_i=x_{(i+1)\bmod T},
+$$
+
+so the final position wraps around to the first. Every source character is visible;
+this is retrieval from the input, not next-token prediction. For `T = 5`, the first
+four outputs need offset `j - i = 1`, while the final output needs offset `j - i = -4`.
+
+`run_ablation` lives in [`src/model.py`](week01/src/model.py). The notebook compares
+RoPE on/off at length 5, transfer from length 5 to 7, and standard versus balanced
+loss at matched lengths 15 and 18. One dropout comparison at length 18 provides
+a secondary check. Each configuration uses 300 updates and seeds 0, 1, and 2,
+with shared validation strings. The compact table reports mean ± sample standard
+deviation across seeds for ordinary-position, wraparound, token, and
+exact-sequence accuracy.
+
+The central lesson is that longer sequences can hide an unlearned wraparound.
+Perfect ordinary outputs plus a random last-letter guess yield 94.66% token
+accuracy at length 18, but only 3.85% exact-sequence accuracy. The last position
+contributes just $1/T$ of the token score and of the standard mean loss.
+
+The `balanced_loss=True` flag gives the ordinary and wraparound mean losses equal
+weight; the default is standard cross-entropy over all positions. The notebook
+presents this as an exercise in defining task-dependent losses. At length 18,
+balancing raises mean wraparound accuracy from 24.69% to 99.80% and exact accuracy
+from 20.29% to 91.30%. At length 15 it also helps wraparound, with a small decrease
+in ordinary-position accuracy. Dropout's benefit varies substantially across seeds.
+
+Numeric means and standard deviations are saved in
+[`results/ablation-summary.json`](week01/results/ablation-summary.json); individual seeds
+are retained in [`results/ablation-runs.json`](week01/results/ablation-runs.json).
+The report [`results/shift-rope-t5-t7.json`](week01/results/shift-rope-t5-t7.json)
+contains one standard-loss, seed-0 length-transfer run.
+
+## Run one ablation from the terminal
+
+The notebook writes [`src/train.py`](week01/src/train.py), which contains only the Typer CLI.
+The option defaults and help text are kept together in `CLI_OPTIONS`, while the
+training implementation remains in `src/model.py`.
+
+After running the notebook cells that write `src/model.py` and `src/train.py`, run:
+
+```bash
+cd courses/foundations/week01
+uv run python src/train.py \
+  --use-rope \
+  --train-length 5 \
+  --valid-length 7 \
+  --steps 300 \
+  --output results/shift-rope-t5-t7.json
+```
+
+The command prints a JSON report and optionally saves it. Add `--balanced-loss`
+to use the task-dependent loss. Use
+`uv run python src/train.py --help` to inspect all options, including seed, batch
+size, model width, dropout, and `--quiet`.
+
+The script includes a small import-path bootstrap so this direct `src/train.py`
+invocation works from the week directory. The same generated file can also be run
+from another working directory by passing its path.
+
+## Repository layout
+
+```text
+week01/
+├── README.md
+├── week01.ipynb              # lesson, implementations, plots, and test runs
+├── conftest.py
+├── src/
+│   ├── attention.py          # SDPA, MHA, and MHA with RoPE
+│   ├── positional.py         # rotate_half and RotaryEmbedding
+│   ├── model.py              # CircularLeftShiftModel and run_ablation
+│   └── train.py              # Typer command-line wrapper
+├── results/                  # generated JSON reports and notebook artifacts
+└── tests/
+    ├── test_attention.py
+    └── test_positional.py
+```
+
+The notebook is the authoritative build sequence. The `%%wf` cells create or extend
+the source and test files shown above.
+
+## Run the tests
+
+From the repository root, or after changing into this week directory:
+
+```bash
+cd courses/foundations/week01
+uv run python -m pytest --color=no tests/
+```
+
+The final notebook cell runs the complete suite. The saved notebook reports 42
+passing tests covering SDPA, masks, dropout, MHA, RoPE, broadcasting, invalid
+inputs, and gradient checks.
+
+## References and resources
+
+- Vaswani et al., [“Attention Is All You Need”](https://arxiv.org/abs/1706.03762)
+  — scaled dot-product and multi-head attention.
+- Su et al., [“RoFormer: Enhanced Transformer with Rotary Position Embedding”](https://arxiv.org/abs/2104.09864)
+  — rotary position encoding and relative-position behavior.
+- [PyTorch `MultiheadAttention` documentation](https://docs.pytorch.org/docs/stable/generated/torch.nn.MultiheadAttention.html)
+  — the reference implementation used in the tests.
+
+## Hardware and cost
+
+- **Hardware:** CPU-only; the tensors and synthetic task are small.
+- **Cost:** $0; no hosted APIs, cloud resources, Docker, or rented GPU hours.
+- **Secrets:** none.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Typer CLI, heatmap plotting, multi-seed JSON aggregation, and pytest harness.
+- **Inspect or write yourself:** `sdpa` (scaling by $1/\sqrt{d}$, additive mask, stable softmax), head reshape/concat in `MultiheadAttention`, and `rotate_half` + frequency angles in `RotaryEmbedding`.
+- **Break on purpose:** Drop the $1/\sqrt{d}$ factor at large $d$ (watch softmax saturate and gradients vanish), or turn off RoPE on circular-left-shift (watch wraparound/order accuracy collapse).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- 3Blue1Brown, *Attention in Transformers, Visually Explained* (YouTube) — 20-min geometric intuition for Q/K/V.
+- Jay Alammar, [*The Illustrated Transformer*](https://jalammar.github.io/illustrated-transformer/) & EleutherAI, [*Rotary Embeddings: A Relative Revolution*](https://blog.eleuther.ai/rotary-embeddings/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Vaswani et al. (2017), [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762) — Equation 1 & Figure 2.
+- Su et al. (2021), [*RoFormer (RoPE)*](https://arxiv.org/abs/2104.09864) — Figure 1 & Section 3.2.

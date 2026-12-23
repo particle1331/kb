@@ -1,0 +1,259 @@
+---
+id: optional-electives-week-133
+title: MISC33. Prompt Versioning + A/B Testing
+status: active
+source_path: optional_electives/week133.md
+---
+# MISC33. Prompt Versioning + A/B Testing
+
+- **Course:** [Foundations of AI Engineering](../foundations/README.md)
+- **Arc:** E — Full-Stack & Productionization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a local experiment that compares two immutable prompt versions on the same fixed
+task dataset. Assign each case to one version before looking at outcomes, replay supplied
+model responses, and produce a report with success rates, the difference between versions,
+an uncertainty interval, and the sample size you planned to collect.
+
+The exercise separates prompt experimentation from application deployment. It needs no web
+service, traffic router, Docker setup, or live users. The artifact is a reproducible local
+experiment whose prompt text, dataset, assignment, responses, metric, and analysis can all
+be inspected after the run.
+
+## Prerequisites and scope
+
+- The idea of comparing scorers with fixed labeled data from
+  [Guide 12](../foundations/week12.md), or equivalent experience.
+- Basic Python, JSON Lines (JSONL), hashing, and binary outcomes.
+- Familiarity with a confidence interval and a null-hypothesis test is helpful, but the
+  lesson introduces the specific quantities it uses.
+
+The core exercise uses recorded model responses and costs $0. Calling a hosted model is an
+optional extension. Continuous delivery, traffic shifting, feature flags, monitoring a
+release, and returning to a previous application version belong in Systems Guide 1. This
+week studies whether a prompt change appears to alter a defined outcome under a controlled
+local comparison.
+
+## Begin with a concrete prompt change
+
+Use a supplied set of 240 short support tickets. The task is to return JSON containing a
+`category` and a one-sentence `summary`. The control prompt asks for those fields. The
+treatment adds an explicit JSON schema, an allowed-category list, and a 30-word summary
+limit.
+
+Before running the comparison, write down:
+
+- the primary outcome: `1` only when the response parses, uses an allowed category, and
+  keeps the summary within 30 words;
+- the minimum effect worth detecting, such as an eight-percentage-point improvement;
+- the planned number of cases per variant;
+- the assignment unit, which is one ticket;
+- the rule for handling missing or invalid responses;
+- the analysis you will run once, after all assigned cases are scored.
+
+This short record is the experiment plan. Writing it first prevents you from changing the
+metric or stopping rule after seeing a favorable partial result.
+
+## Preserve every experimental input
+
+A prompt tag such as `v2` is convenient but does not identify exact content. Hash the UTF-8
+prompt bytes and store the digest with every outcome:
+
+$$
+v=\operatorname{SHA256}(\text{prompt bytes}).
+$$
+
+Editing a prompt creates a new digest. Never overwrite a stored prompt while retaining its
+old identifier. The experiment manifest also records the dataset hash, response-fixture
+hash, metric version, assignment seed, model label, and analysis version.
+
+Use a deterministic assignment based on the experiment ID, seed, and case ID. Convert the
+first 64 bits of the digest to a value in $[0,1)$ and assign values below $0.5$ to the
+treatment. Hash assignment is reproducible, but its small realized split will rarely be
+exactly 50/50. Report the actual counts.
+
+Do not include outcome fields, response text, or labels in the assignment key. If one user
+could contribute several correlated cases, the user would become the assignment unit. The
+supplied fixture has one independent synthetic ticket per case, so ticket-level assignment
+is acceptable for this exercise.
+
+## Use a fixed response fixture
+
+`responses.jsonl` contains one recorded response for every `(case_id, prompt_digest)` pair.
+After assignment, select only the response produced by the assigned prompt. This lets the
+entire experiment run offline while preserving the shape of a two-arm comparison.
+
+Validate that every assigned case has exactly one selected response, no unknown cases or
+prompt digests exist, and all expected cases are accounted for. A missing or malformed
+response receives outcome `0` under the rule declared in the experiment plan. Keep a
+separate reason such as `missing`, `invalid_json`, `unknown_category`, or `too_long` so the
+aggregate score does not erase the failure mode.
+
+Recorded responses demonstrate experiment mechanics; they are not evidence about the
+current behavior of a provider model. Label the fixture with its source and creation date.
+
+## Project shape and incomplete interfaces
+
+```text
+week20/
+├── pyproject.toml
+├── prompts/
+│   ├── classify.v1.txt
+│   └── classify.v2.txt
+├── experiments/
+│   └── ticket-format.json
+├── prompt_experiment/
+│   ├── schema.py
+│   ├── registry.py
+│   ├── assign.py
+│   ├── fixtures.py
+│   ├── score.py
+│   ├── analyze.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   ├── cases.jsonl
+│   └── responses.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from pathlib import Path
+
+@dataclass(frozen=True)
+class PromptVersion:
+    name: str
+    digest: str
+    content: str
+
+@dataclass(frozen=True)
+class Assignment:
+    experiment_id: str
+    case_id: str
+    variant: str
+    prompt_digest: str
+
+@dataclass(frozen=True)
+class Outcome:
+    case_id: str
+    variant: str
+    prompt_digest: str
+    value: int
+    reason: str
+
+def load_prompts(directory: Path) -> dict[str, PromptVersion]: ...
+
+def assign(
+    experiment_id: str,
+    seed: str,
+    case_id: str,
+    treatment_share: float,
+) -> str: ...
+
+def score_response(response: str, *, metric_version: str) -> tuple[int, str]: ...
+
+def analyze(outcomes: list[Outcome], *, min_effect: float) -> dict: ...
+```
+
+The signatures leave implementation choices open. Keep loading, assignment, selection,
+scoring, and analysis as separate functions so a test can challenge each boundary.
+
+## Analyze a binary outcome
+
+For variant $j$, let $x_j$ be successful cases and $n_j$ be assigned cases. Its observed
+success rate is
+
+$$
+\widehat{p}_j=\frac{x_j}{n_j}.
+$$
+
+The primary estimate is the absolute difference
+
+$$
+\widehat{\Delta}=\widehat{p}_{\mathrm{treatment}}-
+\widehat{p}_{\mathrm{control}}.
+$$
+
+Use a maintained statistics library to calculate a 95% confidence interval for the
+difference and a two-sided two-proportion test. The interval describes effect sizes
+compatible with this experiment under the method's assumptions. The p-value measures how
+surprising the observed difference would be under the test's null model; it is not the
+probability that the treatment is better.
+
+Choose the minimum effect and planned sample size before reading outcomes. A library power
+calculation may use the baseline rate estimated from a separate pilot fixture. In the
+report, distinguish these statements:
+
+- the observed point estimate and interval;
+- whether the interval includes zero;
+- whether the planned sample size was reached;
+- whether the interval rules out effects smaller than the minimum worthwhile effect.
+
+Do not turn those facts into a universal `ship` or `do not ship` decision. A local synthetic
+experiment cannot establish effects on production users, latency, cost, safety, or future
+model versions.
+
+## Add tests that can catch a persuasive wrong report
+
+Test assignment stability, approximate balance over many synthetic IDs, changed assignment
+under a changed seed, and rejection of treatment shares outside $[0,1]$. Test that changing
+one byte of a prompt changes its digest. Test malformed response handling and ensure that
+case IDs are unique and aligned across cases, assignments, and outcomes.
+
+For the analysis, construct tiny tables with known counts and compare the result with the
+statistics library. Include zero successes, all successes, an empty arm, missing outcomes,
+and an interval that crosses zero. The program should reject an empty arm or incomplete run
+rather than produce a polished number from invalid input.
+
+Run a negative control by comparing two differently named variants that point to the same
+prompt digest and equivalent response generation. The measured difference should be
+compatible with noise. A surprising difference is a reason to inspect assignment,
+selection, or scoring.
+
+## Build sequence — 16 hours
+
+1. **Plan and fixture validation, 3 hours.** Write the outcome and stopping rule, inspect
+   the 240 cases, hash all inputs, and validate the recorded response matrix.
+2. **Registry and assignment, 3 hours.** Load immutable prompts, create deterministic
+   assignments, and test stability and balance.
+3. **Scoring and audit rows, 3 hours.** Implement the primary metric, preserve failure
+   reasons, and create one outcome row per assigned case.
+4. **Analysis, 4 hours.** Compute counts, rates, difference, interval, test result, and the
+   planned-versus-observed sample-size statement.
+5. **Interpretation, 3 hours.** Run the negative control, inspect failures by reason, and
+   write the report's limitations.
+
+## Commands and artifact
+
+Run the complete core exercise locally:
+
+```bash
+uv sync
+uv run python -m prompt_experiment.cli make-fixtures --out data
+uv run pytest tests -q
+uv run python -m prompt_experiment.cli assign --experiment experiments/ticket-format.json --cases data/cases.jsonl --out artifacts/assignments.jsonl
+uv run python -m prompt_experiment.cli score --assignments artifacts/assignments.jsonl --responses data/responses.jsonl --out artifacts/outcomes.jsonl
+uv run python -m prompt_experiment.cli report --experiment experiments/ticket-format.json --outcomes artifacts/outcomes.jsonl --out artifacts/report.md
+```
+
+The final report contains all input hashes, planned and actual sample counts, successes and
+failures per arm, the absolute difference, confidence interval, two-sided test result,
+failure-reason counts, the negative control, and limitations. Include counts beside rates
+and show incomplete or invalid runs as errors rather than silently dropping rows.
+
+## Hardware, cost, and optional depth
+
+The core exercise runs on a CPU, requires no Docker or network access, and costs $0. A live
+extension may call one pinned model for both prompt versions on at most 40 cases with a $3
+cap. Record the model identifier, parameters, request failures, latency, token counts, and
+actual cost; describe that run as a smoke test because it is too small for the planned
+effect-size claim.
+
+Sequential tests, variance reduction, multiple outcomes, user-level clustering, and online
+traffic allocation are optional topics. A production experiment also needs privacy review,
+guardrails, monitoring, rollback, and operational ownership; those concerns should not be
+inferred from this bounded local result.

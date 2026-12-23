@@ -1,0 +1,344 @@
+---
+id: ai-apps-week-06
+title: AI06. Candidate Generation vs. Re-ranking Split
+status: active
+source_path: ai-apps/week06.md
+---
+# AI06. Candidate Generation vs. Re-ranking Split
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Classical ML should do the heavy lifting at scale; the LLM should only handle
+the last mile — and there is a catalog size at which asking the LLM to
+recommend directly simply breaks. This week builds a recommendation assistant
+where a two-tower embedding model generates candidates and the LLM only
+reranks and explains a short list, compared against asking the LLM to
+recommend directly from the full catalog while sweeping catalog size. Accuracy
+and cost are measured for both approaches at every size in the sweep,
+identifying the exact point where direct prompting breaks down. The result is
+a measured answer to where classical retrieval must take over from raw LLM
+context.
+
+## Prerequisites
+
+- **Retrieval and embeddings.** You should already be comfortable embedding text,
+  storing vectors, and doing nearest-neighbor lookup (Foundations retrieval and
+  ANN weeks). Here the embeddings feed a *ranking* problem, not a Q&A one, but the
+  mechanics of "embed once, search many" carry over unchanged.
+- **Calling a hosted LLM with structured output.** You will ask the model to return
+  a ranked list with reasons; a JSON-shaped response (function calling or a schema)
+  is assumed knowledge from Foundations, not taught here.
+- **Basic offline evaluation.** You need to be at ease with train/test splits,
+  ranking metrics (recall@k, NDCG), and reading a metric-vs-parameter curve.
+- No prior week in this course — the Applications weeks are independent.
+
+## The core idea: retrieve then rerank
+
+Recommendation at scale is a *funnel*. A catalog of $N$ items is too large to score
+each one carefully, so production systems split the work in two:
+
+1. **Candidate generation (retrieval).** A cheap model narrows $N$ items down to a
+   small candidate set of size $k \ll N$ (say $k = 50$). It must be fast and have
+   high *recall* — the right items need to survive this stage — but it does not need
+   to get the fine-grained order right.
+2. **Re-ranking.** An expensive, high-quality model scores only those $k$ candidates
+   and produces the final short ordered list of size $m$ (say $m = 5$). It optimizes
+   *precision at the top* and, in our case, also writes a short natural-language
+   explanation per pick.
+
+The whole point of the split is asymmetric cost. Let $c_\text{gen}$ be the per-item
+cost of candidate generation and $c_\text{rank}$ the per-item cost of re-ranking.
+The two-stage pipeline costs roughly
+
+$$
+C_\text{split}(N) \;=\; \underbrace{c_\text{gen} \cdot N}_{\text{cheap, over all items}} \;+\; \underbrace{c_\text{rank} \cdot k}_{\text{expensive, over }k\text{ only}},
+$$
+
+and with an ANN index the retrieval term is sublinear in practice ($\approx c_\text{gen}\cdot\log N$ per query after a one-time index build), so the expensive term is *constant in $N$*. Contrast that with asking the LLM to recommend directly from the whole catalog:
+
+$$
+C_\text{direct}(N) \;=\; c_\text{rank} \cdot N,
+$$
+
+which grows linearly with the catalog and, well before it gets expensive, hits a
+hard wall: the catalog stops fitting in the context window at all.
+
+### Why the direct baseline breaks (not just gets pricey)
+
+There are three distinct failure modes, and your benchmark should be able to
+attribute the collapse to them:
+
+- **Context overflow.** At some $N$ the serialized catalog exceeds the model's
+  context window and the request is impossible without truncation — and truncation
+  silently deletes candidates.
+- **Lost-in-the-middle.** Even below the limit, LLMs attend unevenly across a long
+  context; relevant items buried in the middle of a huge list get systematically
+  under-ranked. Accuracy degrades *before* you hit the token ceiling.
+- **Cost and latency blowup.** $C_\text{direct}(N)$ is linear and paid *on every
+  query*, while the split pays the big cost once at index-build time.
+
+The crossover catalog size $N^\*$ — where the split's accuracy pulls decisively
+ahead of direct prompting (or where direct becomes infeasible) — is the number this
+week exists to measure.
+
+### The two-tower retriever
+
+Candidate generation uses a **two-tower** (dual-encoder) model: one tower embeds the
+*query* (a user profile, a "more like this" seed item, or a free-text request), a
+separate tower embeds each *item*, and relevance is the similarity of the two
+embeddings — typically cosine or dot product:
+
+$$
+s(u, i) \;=\; \frac{f_u(u) \cdot f_i(i)}{\lVert f_u(u)\rVert \, \lVert f_i(i)\rVert}.
+$$
+
+The critical property is that $f_i$ is **query-independent**: every item embedding is
+computed *once*, offline, and stored in an ANN index. At query time you embed only
+the query and do an approximate nearest-neighbor search. That is what makes the
+retrieval term sublinear and what the direct baseline cannot do — the LLM must
+re-read every item on every request.
+
+You do not need to *train* the two towers this week. Use a hosted or local
+sentence-embedding model as both towers (a shared encoder is a valid degenerate
+two-tower), embedding a text rendering of each item. The mechanism under test is the
+*architectural split*, not embedding training (that is Week 13's subject).
+
+## What you're building
+
+A recommendation assistant over a real item catalog (books, movies, products —
+anything with a title, a short description, and a few categorical fields, plus a
+user-interaction dataset you can derive ground-truth "relevant" items from).
+Two request paths share one interface:
+
+- **`split`** — two-tower retrieval → ANN candidate set → LLM rerank+explain.
+- **`direct`** — dump (a slice of) the catalog into the LLM and ask it to recommend.
+
+A sweep harness runs both across catalog sizes and emits the crossover report.
+
+### File structure
+
+```
+week06-candidate-generation-split/
+├── README.md
+├── pyproject.toml
+├── .env.example              # EMBEDDING_API_KEY=..., LLM_API_KEY=...   (never commit .env)
+├── data/
+│   ├── catalog.jsonl         # items: id, title, description, fields
+│   └── interactions.csv      # user_id, item_id, rating/label  → ground truth
+├── src/
+│   ├── schema.py             # Item, Query, Recommendation, Explanation dataclasses
+│   ├── catalog.py            # load + render items to text; sample sub-catalogs of size N
+│   ├── embed.py              # query/item towers → vectors (hosted or local model)
+│   ├── index.py              # build/query the ANN index over item vectors
+│   ├── retrieve.py           # candidate generation: query → top-k item ids
+│   ├── rerank.py             # LLM reranks + explains k candidates → ordered m
+│   ├── direct.py             # baseline: whole (sub-)catalog → LLM → ordered m
+│   ├── pipeline.py           # Recommender protocol; SplitRecommender, DirectRecommender
+│   └── metrics.py            # recall@k, NDCG@m, hit-rate; cost & latency accounting
+├── bench/
+│   ├── sweep.py              # run both recommenders across a catalog-size grid
+│   └── report.py             # crossover tables + plots from sweep output
+└── tests/
+    ├── test_retrieve.py      # recall floor of candidate generation
+    ├── test_rerank.py        # rerank returns valid, in-candidate ids only
+    └── test_metrics.py       # metric correctness on tiny hand-checked cases
+```
+
+### Key interfaces (stubs — you fill the bodies)
+
+```python
+# schema.py
+from dataclasses import dataclass, field
+
+@dataclass(frozen=True)
+class Item:
+    id: str
+    title: str
+    description: str
+    fields: dict[str, str] = field(default_factory=dict)
+
+    def to_text(self) -> str:
+        """Render the item to the single string both towers and the LLM see.
+        Keep this identical across split and direct so the comparison is fair."""
+        ...
+
+@dataclass(frozen=True)
+class Query:
+    id: str
+    text: str                     # user profile / seed / free-text request
+    relevant_ids: frozenset[str]  # ground-truth relevant items for eval
+
+@dataclass(frozen=True)
+class Recommendation:
+    item_id: str
+    rank: int
+    reason: str | None            # LLM explanation; None for the retrieval-only stage
+```
+
+```python
+# pipeline.py
+from typing import Protocol
+from .schema import Query, Recommendation
+
+class Recommender(Protocol):
+    """Both the split pipeline and the direct baseline satisfy this."""
+    def recommend(self, query: Query, catalog_ids: list[str], m: int) -> list[Recommendation]:
+        ...
+    @property
+    def cost(self) -> "CostLedger":  # tokens, $ , wall-clock accumulated over calls
+        ...
+
+class SplitRecommender:
+    def __init__(self, index: "AnnIndex", reranker: "Reranker", k: int) -> None:
+        # k = candidate-set size handed to the LLM
+        ...
+    def recommend(self, query, catalog_ids, m):
+        # TODO 1: embed query, ANN search restricted to catalog_ids → k candidate ids
+        # TODO 2: hand the k candidates (text) to the reranker → ordered m with reasons
+        ...
+
+class DirectRecommender:
+    def __init__(self, llm: "LLMClient") -> None:
+        ...
+    def recommend(self, query, catalog_ids, m):
+        # TODO: serialize the WHOLE catalog slice into the prompt, ask for ranked m.
+        # Record whether the slice fit the context window (overflow → mark infeasible).
+        ...
+```
+
+```python
+# retrieve.py
+def generate_candidates(query_vec, index, catalog_ids: list[str], k: int) -> list[str]:
+    """ANN search for the k nearest item ids, restricted to the active sub-catalog.
+    Must be high-recall: this stage's job is to not lose the right item, not to order."""
+    ...  # TODO: query index; filter to catalog_ids; return top-k ids
+
+# rerank.py
+def rerank_and_explain(query: "Query", candidates: list["Item"], m: int) -> list["Recommendation"]:
+    """Single LLM call: rank the k candidates, return top-m with a one-line reason each.
+    Constrain output to a schema; reject any id not in `candidates` (see security note)."""
+    ...  # TODO: build prompt from candidate texts; parse structured response; validate ids
+```
+
+```python
+# metrics.py
+def recall_at_k(retrieved_ids: list[str], relevant: frozenset[str]) -> float: ...
+def ndcg_at_m(ranked_ids: list[str], relevant: frozenset[str]) -> float: ...
+def hit_rate(ranked_ids: list[str], relevant: frozenset[str]) -> float: ...
+```
+
+## Build path
+
+Work outside-in: get a fair comparison harness running on a tiny catalog before you
+scale anything.
+
+1. **Data + ground truth.** Load the catalog and interactions. From the interactions,
+   construct queries with held-out `relevant_ids` (e.g. leave-one-out per user, or a
+   temporal split). Freeze this — every run uses the same queries so the sweep is
+   apples-to-apples.
+2. **Item rendering.** Implement `Item.to_text` once and use it *everywhere*. If the
+   split and direct paths see different item text, your benchmark measures prompt
+   wording, not architecture.
+3. **Embeddings + index.** Embed all items once, build the ANN index. Add a
+   correctness check: for small $N$, ANN top-k should match brute-force top-k.
+4. **Candidate generation.** Implement `generate_candidates`. Before touching the
+   LLM, measure **retrieval recall@k** alone — if the right item isn't in the
+   candidate set, no reranker can recover it. This is the split's accuracy ceiling.
+5. **Reranker.** One structured LLM call over the $k$ candidates returning ordered $m$
+   plus reasons. Validate that every returned id is one you actually sent.
+6. **Direct baseline.** Serialize a catalog slice into the prompt and ask for a ranked
+   list. Detect and record context overflow explicitly rather than silently truncating.
+7. **Sweep + report.** Wrap both in the `Recommender` protocol and run the size sweep.
+
+### Choosing $k$ and $m$
+
+$k$ (candidate-set size) is the split's main knob: too small and recall@k caps your
+accuracy; too large and the rerank prompt bloats toward the direct baseline's cost.
+Sweeping $k$ at a fixed $N$ (a mini-ablation) is a worthwhile stretch — it shows the
+split degrades *gracefully* into the baseline as $k \to N$, which is a satisfying
+sanity check that both paths are implemented consistently.
+
+## Benchmark: finding the crossover $N^\*$
+
+The deliverable is a benchmark that holds the query set, item text, embedding model,
+LLM, and metric definitions constant, and varies **only** the catalog size $N$ and
+which recommender runs.
+
+**Methodology.**
+
+- Fix a query set $Q$ with ground-truth `relevant_ids`.
+- Choose a size grid, e.g. $N \in \{100, 300, 1000, 3000, 10000, \dots\}$, geometric
+  so the crossover is visible on a log axis. For each $N$, sample a sub-catalog that
+  **always contains each query's relevant items** (otherwise accuracy is unmeasurable)
+  plus $N-|\text{relevant}|$ distractors, using a fixed seed.
+- For each $N$, run **both** recommenders over all of $Q$ and record, per query:
+  accuracy (recall@$k$ for the candidate stage; NDCG@$m$ and hit-rate for the final
+  list), token cost in dollars, and latency. Aggregate to means with error bars.
+- Mark the $N$ at which `direct` first becomes **infeasible** (catalog no longer fits
+  the context window) distinctly from where it becomes merely *worse*.
+
+**Expected shape of the result.** Two families of curves over $N$:
+
+| $N$ (catalog size) | split NDCG@m | direct NDCG@m | split \$/query | direct \$/query | direct feasible? |
+| --- | --- | --- | --- | --- | --- |
+| 100  | ~high | ~high (ties)   | low | low  | yes |
+| 1000 | ~high (flat)  | starting to sag | low (flat) | rising | yes |
+| 10000| ~high (flat)  | degraded / n.a. | low (flat) | high | overflow |
+
+Plotted, you should see: **split accuracy roughly flat in $N$** (it only ever reranks
+$k$ items), **direct accuracy flat then falling** as lost-in-the-middle bites, and
+**cost diverging** — split near-constant per query, direct climbing linearly until it
+hits the context wall. The crossover $N^\*$ is where the accuracy curves cross (or
+where direct goes infeasible). Report $N^\*$ as a single headline number with its
+curves; that number *is* the week's claim, and it must be visible in your own output,
+not asserted.
+
+## How to run and test
+
+- **Setup.** `uv sync` (or `pip install -e .`), then `cp .env.example .env` and fill
+  in your embedding and LLM API keys. Never commit `.env`.
+- **Build the index once:** `python -m src.index build`.
+- **Smoke a single query both ways:** `python -m src.pipeline demo --mode split` and
+  `--mode direct` on a small $N$ to eyeball that outputs look sane.
+- **Run the sweep:** `python -m bench.sweep --sizes 100,300,1000,3000,10000` writing
+  per-query results to disk, then `python -m bench.report` to emit the tables/plots.
+- **Tests:** `pytest`. Cover (1) retrieval recall floor on a fixture where you know the
+  answer, (2) the reranker never emits an id it wasn't given, (3) metric functions on
+  hand-checked tiny cases, and (4) the direct path correctly flags overflow instead of
+  silently truncating.
+
+**Security & hygiene.** The reranker consumes catalog text that may be attacker- or
+user-controlled; treat item descriptions as untrusted input to the LLM prompt and
+**reject any recommended id not in the candidate set you sent** rather than trusting
+the model's output verbatim. Keep API keys in `.env` (ship only `.env.example`), and
+don't log full prompts containing keys.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** No GPU required. The two-tower embedding model runs locally on CPU or
+  via a hosted embedding API; candidate generation and re-ranking are ANN lookups plus
+  hosted LLM calls.
+- **A few dollars total.** Budget a small embedding spend (one-time to embed the
+  catalog) plus hosted LLM calls for reranking and for the direct baseline. The direct
+  baseline is the cost driver — its per-query price grows with $N$, so cap the top of
+  your size sweep to keep the whole week comfortably within the course's
+  under-\$50 total. One embedding API key and one LLM API key
+  (OpenAI/Anthropic/Azure OpenAI/Bedrock) are sufficient.
+- **No Docker, no paid GPU, no subscriptions** beyond those two API keys.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Catalog dataset generator, two-tower PyTorch/embedding retriever, and catalog-size sweep plots.
+- **Inspect or write yourself:** Two-tower bi-encoder candidate retrieval (`user_emb @ item_embs.T`) + short-list LLM rerank/explanation prompt, compared against stuffing the growing catalog directly into context.
+- **Break on purpose:** Sweep catalog size from 20 → 200 → 2,000 items with direct LLM prompting — observe the exact cliff where cost explodes and recall collapses due to context overload.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Eugene Yan, [*System Design for Recommendations and Search*](https://eugeneyan.com/writing/system-design-for-discovery/) — clearest practitioner breakdown of candidate generation → ranking → reranking.
+
+**Canonical paper / spec (optional 10-min check):**
+- Covington et al. (2016), [*Deep Neural Networks for YouTube Recommendations*](https://research.google/pubs/deep-neural-networks-for-youtube-recommendations/) — Figure 2 (the canonical 2-stage funnel).

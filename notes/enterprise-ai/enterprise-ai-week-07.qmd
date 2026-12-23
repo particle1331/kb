@@ -1,0 +1,399 @@
+---
+id: enterprise-ai-week-07
+title: EAI07. Cost Attribution and Chargeback
+status: active
+source_path: enterprise-ai/week07.md
+---
+# EAI07. Cost Attribution and Chargeback
+
+- **Course:** [Enterprise AI Engineering](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Turning an engineering metric into a business metric is a distinct skill, and
+it's the one that actually gets budget approved. This week builds token/cost
+attribution per user, team, or feature, producing a report that translates raw
+usage into dollars saved or spent, written for a non-technical stakeholder. The
+chargeback report is reviewed for whether a non-engineer could act on it without
+further clarification. Cost attribution emerges as a business-facing deliverable
+rather than just a usage-logs query.
+
+## The shift this week asks of you
+
+Every other week ends in a system. This one ends in a *sentence a finance person
+can act on*: "The support team spent \$1,240 on the summarization feature last
+month, up 3× from October, driven by longer transcripts." Getting there is a
+pipeline — meter every LLM call, tag it with who/what it was for, price it, and
+aggregate — but the pipeline is the easy half. The hard half is that the same
+number ("14.2 million completion tokens") is invisible to the person who signs
+the budget and obvious to you, and closing that gap is the actual skill being
+rehearsed.
+
+Two failure modes bookend the week. Build only the metering and you have a
+usage-logs query nobody outside engineering reads. Write only the narrative and
+you have a memo with numbers you can't defend when someone asks "attributed
+*how*?". The deliverable has to be both: a defensible attribution *and* a report
+a non-engineer can act on without a follow-up meeting.
+
+## Key concepts & definitions
+
+- **Usage metering.** Recording, for every model call, the token counts and
+  metadata needed to price and attribute it — *at the moment of the call*, not
+  reconstructed later from vendor invoices you can't break down per user.
+- **Attribution key.** The tuple you group costs by. This week: `user`, `team`,
+  and `feature` (e.g. `summarize`, `chat`, `rag_answer`). A call carries all
+  three so you can roll up along any of them.
+- **Token → dollar pricing.** Providers bill prompt (input) and completion
+  (output) tokens at *different* per-token rates, per model. The unit cost of a
+  call is a function of both counts and the model's rate card.
+- **Chargeback vs. showback.** *Showback* tells a team what they spent
+  (visibility, no money moves). *Chargeback* actually moves the cost onto their
+  budget (accountability, real incentives). Same data, very different
+  organizational weight — and different reporting requirements. You build the data
+  once and produce both framings.
+- **Unit economics.** Cost expressed *per unit of business value* — per ticket
+  resolved, per document summarized, per active user — not per token. This is the
+  number that survives contact with a budget conversation, because it's comparable
+  to the thing it's replacing (a human hour, a SaaS seat).
+- **Cost driver.** The variable that actually moves a bill: usually input length,
+  request volume, or model choice. A good report names the driver, not just the
+  total.
+- **Amortized / shared cost.** Spend that isn't cleanly attributable to one key (a
+  shared embedding index, an always-on service). You need an explicit, defensible
+  allocation rule rather than silently dropping it.
+
+## The math you'll implement
+
+**Per-call cost.** For a single call to model $m$ with $p$ prompt tokens and $c$
+completion tokens, given the model's per-token rates $r^{\text{in}}_m$ and
+$r^{\text{out}}_m$ (dollars per token):
+
+$$
+\text{cost} = p \cdot r^{\text{in}}_m + c \cdot r^{\text{out}}_m .
+$$
+
+Rate cards are almost always quoted per *million* tokens, so if $R^{\text{in}}_m$
+is the published "\$/1M input tokens" figure then $r^{\text{in}}_m = R^{\text{in}}_m / 10^6$.
+Keep the published figures in a config file, not in code, so a price change is a
+data edit.
+
+**Aggregation along an attribution key.** Let $\mathcal{C}$ be the set of metered
+calls in a period, and let $\text{key}(x)$ return the attribute you're grouping by
+(user, team, or feature) for call $x$. The attributed spend for group $g$ is:
+
+$$
+\text{Spend}(g) = \sum_{x \in \mathcal{C}} \mathbb{1}[\text{key}(x) = g] \cdot \text{cost}(x).
+$$
+
+The same $\mathcal{C}$ rolls up along any key by swapping $\text{key}$ — that's
+the whole point of tagging every call with all three.
+
+**Unit economics.** For a feature with attributed spend $\text{Spend}(f)$ that
+produced $N_f$ business units (tickets, summaries, answers):
+
+$$
+\text{cost per unit} = \frac{\text{Spend}(f)}{N_f}.
+$$
+
+**Shared-cost allocation.** For a shared cost $S$ split across groups by a chosen
+basis $w_g$ (e.g. each group's share of request volume, $\sum_g w_g = 1$):
+
+$$
+\text{allocated}(g) = w_g \cdot S .
+$$
+
+State the basis in the report; an unexplained allocation is the first thing a
+skeptical reviewer attacks.
+
+## What you're building & how it's organized
+
+A small metering-and-reporting pipeline plus a written report. The service under
+attribution can be a stub — a thin wrapper that makes real (cheap) LLM calls — or
+one of your earlier weeks' services if you have one. The point is the attribution
+layer and the report, not the app being metered.
+
+Nothing below is provided; build each file from the stubs and milestones.
+
+```
+week07/
+├── README.md
+├── pyproject.toml
+├── .env.example              # LLM_API_KEY=...  (never commit the real .env)
+├── docker-compose.yml        # optional: run the pipeline + a store as services
+├── config/
+│   └── pricing.yaml          # per-model $/1M input & output token rates
+├── src/
+│   └── chargeback/
+│       ├── __init__.py
+│       ├── meter.py          # middleware: wrap an LLM call, emit a UsageRecord
+│       ├── records.py        # UsageRecord dataclass + append-only sink
+│       ├── pricing.py        # load rate card; price a UsageRecord
+│       ├── attribute.py      # aggregate records along a key -> spend table
+│       ├── report.py         # spend tables -> narrative chargeback report
+│       └── access.py         # who may read whose usage (see security note)
+├── scripts/
+│   ├── seed_usage.py         # generate a month of realistic tagged traffic
+│   └── generate_report.py    # end-to-end: records -> report artifact
+├── reports/                  # generated report(s) (git-ignored)
+└── tests/
+    ├── test_pricing.py
+    ├── test_attribute.py
+    └── test_report.py
+```
+
+### Stub interfaces
+
+Signatures and docstrings only — bodies left as `...`/`# TODO`. Fill them in.
+
+```python
+from dataclasses import dataclass
+from datetime import datetime
+
+@dataclass(frozen=True)
+class UsageRecord:
+    """One metered LLM call. Captured at call time — this is your source of truth,
+    not the vendor invoice."""
+    timestamp: datetime
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    user: str
+    team: str
+    feature: str            # e.g. "summarize", "chat", "rag_answer"
+    request_id: str
+    # cost is derived, not stored raw — price it from the rate card at report time
+```
+
+```python
+from typing import Callable, Any
+
+def metered(
+    call_llm: Callable[..., Any],
+    *,
+    user: str,
+    team: str,
+    feature: str,
+    sink: "RecordSink",
+) -> Callable[..., Any]:
+    """Wrap an LLM call. On each invocation: run the call, read prompt/completion
+    token counts from the provider response usage, build a UsageRecord tagged with
+    (user, team, feature), append it to the sink, and return the original result.
+
+    Attribution keys are passed in by the caller — the model must never be trusted
+    to self-report who a request was for.
+    """
+    ...  # TODO: wrap, extract usage, emit UsageRecord, passthrough result
+```
+
+```python
+class RateCard:
+    def __init__(self, path: str) -> None:
+        """Load per-model $/1M input & output token rates from config/pricing.yaml."""
+        ...
+
+    def cost(self, record: "UsageRecord") -> float:
+        """Return dollar cost of one record: p*r_in + c*r_out for record.model.
+        Raise on an unknown model rather than silently costing it at 0."""
+        ...
+```
+
+```python
+def aggregate(records: list["UsageRecord"], *, by: str, rates: "RateCard") -> dict[str, float]:
+    """Roll up dollar spend along one attribution key.
+
+    by in {"user", "team", "feature"}. Return {group -> total_dollars}. Same
+    records, any key — that's why every record carries all three.
+    """
+    ...  # TODO: sum rates.cost(x) grouped by getattr(x, by)
+
+def unit_economics(
+    records: list["UsageRecord"], *, feature: str, units: int, rates: "RateCard"
+) -> float:
+    """Cost per business unit for a feature: Spend(feature) / units."""
+    ...
+```
+
+```python
+@dataclass
+class ReportSection:
+    heading: str
+    dollars: float
+    prior_dollars: float | None      # for trend, if a prior period is available
+    driver: str                      # the named cost driver, in plain language
+    note: str                        # one non-technical sentence
+
+def build_report(
+    records: list["UsageRecord"],
+    *,
+    rates: "RateCard",
+    period: str,
+    prior: list["UsageRecord"] | None = None,
+    mode: str = "showback",          # "showback" | "chargeback"
+) -> str:
+    """Produce the stakeholder-facing report (Markdown).
+
+    Must, for the top groups: state the dollar figure, the trend vs. prior period
+    if given, the named cost driver, and one plain-language sentence a non-engineer
+    can act on. NO raw token counts in the body — put those in an appendix.
+    """
+    ...  # TODO: aggregate -> rank -> narrate; keep tokens out of the headline
+```
+
+## How to build it — milestones
+
+1. **Meter one call.** Implement `UsageRecord`, `RecordSink` (append-only — treat
+   it like an audit log), and `metered`. Wrap a single real LLM call and confirm a
+   record lands with correct token counts pulled from the provider's `usage`
+   field. Don't estimate tokens if the provider returns them.
+2. **Price it.** Fill `config/pricing.yaml` with current published rates for the
+   model(s) you use, implement `RateCard.cost`, and unit-test it against a
+   hand-computed example. Confirm an unknown model *raises*.
+3. **Tag realistic traffic.** Write `seed_usage.py` to generate a month of calls
+   across several users, 2-3 teams, and 3-4 features, with deliberately uneven
+   distribution (one team on one feature dominates; one feature uses a pricier
+   model). You need a skew for the report to have something to *say*.
+4. **Aggregate.** Implement `aggregate` and `unit_economics`; verify the three
+   roll-ups (by user, team, feature) each sum to the same grand total.
+5. **Add trend + drivers.** Seed a prior period too, so the report can show change
+   over time and name *why* a number moved (volume up? longer inputs? model
+   switch?).
+6. **Write the report generator.** Implement `build_report` for both `showback`
+   and `chargeback` framings. The body speaks dollars and plain English; token
+   counts and the pricing methodology go in an appendix.
+7. **Review it as the reader, not the author.** This is the real milestone — see
+   the checkable artifact.
+
+## Checkable artifact — The chargeback report and its review
+
+The deliverable is `reports/chargeback-<period>.md`, and the check is a
+**structured non-engineer review**, because the abstract's claim is specifically
+that "a non-engineer could act on it without further clarification."
+
+**A. The report.** Generated by `scripts/generate_report.py` from the seeded
+usage. It must contain, at minimum:
+
+- A one-line headline total for the period and the trend vs. prior period.
+- A spend breakdown by team *and* by feature, in dollars, ranked.
+- For each top line, a **named cost driver** in plain language and one
+  **actionable** sentence (e.g. "Switching the `summarize` feature to a smaller
+  model would cut its \$1,240/month roughly in half at current volume").
+- At least one **unit-economics** figure that lets a non-engineer compare the cost
+  to something they already understand (per ticket, per active user, per
+  document).
+- A short **methodology appendix**: where the numbers come from, the rate card
+  used, and how any shared cost was allocated — so the report is defensible, not
+  magic.
+- **No raw token counts, model names, or code in the body.** Those belong in the
+  appendix. If the headline needs a glossary, it's not done.
+
+**B. The review (the actual check).** Hand the report — *not* the code, not
+yourself — to a reviewer standing in for a non-technical stakeholder, and score it
+against a written rubric. If no willing human is available, do the review in a
+fresh session with a persona explicitly instructed to ask about anything unclear
+and to refuse to infer. Rubric, each item pass/fail with a note:
+
+| # | Rubric item | Pass condition |
+| --- | --- | --- |
+| 1 | Headline is understood | Reviewer restates the total + trend correctly, unprompted |
+| 2 | No jargon blocks action | Reviewer needs no definition of a technical term to proceed |
+| 3 | Driver is clear | Reviewer can say *why* the biggest number is big |
+| 4 | An action is obvious | Reviewer names at least one decision the report supports |
+| 5 | Numbers are trusted | Reviewer can point to how a figure was derived (appendix) |
+| 6 | No follow-up needed | Reviewer has zero clarifying questions before acting |
+
+- *Expected shape of result:* the filled rubric (6 rows, pass/fail + note) plus a
+  short list of every clarifying question the reviewer *did* ask, and the specific
+  report edit that would have prevented each. **The pass bar is item 6: at least
+  one round where the reviewer asks nothing before naming an action.** Log the
+  questions from failing rounds — the delta between draft and passing version is
+  the week's real evidence, so keep both versions.
+
+Optionally record a tiny quantitative sanity check alongside it: the three
+attribution roll-ups reconcile to the same grand total (a reconciliation the
+appendix can cite), so "the numbers are trusted" has a mechanical backstop.
+
+## How to run & test
+
+```bash
+# from within courses/enterprise-ai/week07/
+cp .env.example .env                       # add your LLM_API_KEY
+uv sync                                     # or: pip install -e .
+
+uv run python -m scripts.seed_usage        # generate tagged traffic (+ a prior period)
+uv run python -m scripts.generate_report   # writes reports/chargeback-<period>.md
+uv run pytest
+
+# optional, if you containerize the pipeline:
+docker compose up --build
+```
+
+What the tests assert (mechanism, not just "it ran"):
+
+- `test_pricing.py`: `RateCard.cost` matches a hand-computed `p*r_in + c*r_out`
+  example to the cent; an unknown model raises rather than costing at zero; a rate
+  change in `pricing.yaml` changes the cost with no code change.
+- `test_attribute.py`: the by-user, by-team, and by-feature roll-ups of the same
+  records each sum to the identical grand total; an empty period totals zero;
+  shared-cost allocations across groups sum back to the shared amount.
+- `test_report.py`: the report body contains no raw token counts or model names
+  (they live in the appendix), includes a trend figure when a prior period is
+  supplied, and every top spend line has a driver sentence.
+
+## Security & privacy note
+
+Usage logs are sensitive by nature: per-user, per-feature call records reveal *who
+is doing what*, which is exactly the kind of activity data that shouldn't be
+broadly readable. Treat it accordingly.
+
+- **Access control on reads.** `access.py` should gate who can see whose usage — a
+  team lead sees their team's roll-up, not another team's per-user detail; only a
+  finance/admin role sees everything. Don't ship a report endpoint that returns
+  all users' activity to anyone.
+- **Attribution keys come from the caller, never the model.** The model output is
+  never trusted to say who a request was for.
+- **No secrets committed.** The LLM API key lives in `.env` (git-ignored); commit
+  only `.env.example`. The append-only record sink should never contain prompt or
+  completion *text* — token counts and tags are enough to price and attribute, and
+  storing the content turns a cost log into a data-exposure liability.
+
+## Prerequisites
+
+- **Tools and writing:** Docker, a hosted LLM API key, and comfort writing
+  structured prose for a non-technical reader. This week's deliverable is judged
+  on exactly that.
+- Comfortable reading a provider's response `usage` object (prompt/completion
+  token counts) and knowing that input and output tokens are priced differently.
+- No prior week is required. If you built an earlier week's service (e.g. the
+  Week 1 RBAC agent or Week 3 permission-aware RAG), you can meter *it* instead of
+  the stub service for more realistic traffic — but a seeded synthetic month is
+  fully sufficient and keeps cost at a few dollars.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. This week is usage-log aggregation and report writing;
+  there is no model training or GPU-bound work.
+- **Cost:** a few dollars at most — one small hosted LLM API allowance to generate
+  the real calls you meter, and nothing else. The seeded month is deliberately
+  small; you're metering *that* you can price calls, not running production
+  traffic.
+- **Subscriptions / secrets:** one hosted LLM API key (OpenAI / Anthropic / Azure
+  OpenAI / Bedrock all work). Docker is optional — useful if you want to stand the
+  metering pipeline and its record store up as services via `docker-compose.yml`,
+  but a local run is fine. Keep the key in `.env`, commit only `.env.example`, and
+  never commit real usage logs.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Token-usage ingestion pipeline, pricing table, and executive chargeback report generator.
+- **Inspect or write yourself:** Attribution tagging (`tenant_id`, `team_id`, `feature_id`, `model_id`, `cache_hit`) on every model call + translation from raw tokens to **unit dollars per business outcome** (paired with [Systems Week 16](../systems-security/week16.md)).
+- **Break on purpose:** Leave 15% of background/retry calls untagged — observe how 'unallocated spend' immediately undermines finance trust in a chargeback report.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- FinOps Foundation, [*FinOps for AI Overview*](https://www.finops.org/) — practical cloud/AI cost allocation & showback/chargeback concepts.
+- OpenAI / Anthropic Usage & Cost Tracking API guides.
+
+**Canonical paper / spec (optional 10-min check):**
+- FinOps Framework *Allocation & Unit Economics* capability summary (5-min read).

@@ -6,21 +6,24 @@ A personal local-first knowledge base built for efficient reading, writing, and 
 
 ## Start learning
 
-Pick any of the four paths in [`curriculum.yaml`](curriculum.yaml). They run in parallel:
+Build with `kb build` and open [`build/site/index.html`](build/site/index.html).
+Pick any of the four schools in [`curriculum.yaml`](curriculum.yaml). They run in parallel:
 
 | Topic | First question |
 |---|---|
-| Computer Systems | [Where did the elapsed time go?](notes/systems/wall-and-cpu-time.qmd) |
-| Machine Intelligence | [What happens in one language-model training step?](notes/ml/one-language-model-update.qmd) |
-| Agentic Systems | [Can a harness change outcomes with the same policy?](notes/agents/agent-policy-and-harness.qmd) |
-| Game AI & RL | [How does a creature slow down for food?](notes/game-ai/seek-and-arrive.qmd) |
+| Computer Systems | [Where did the elapsed time go?](build/site/curriculum/performance-engineering/lesson-wall-and-cpu-time.html) |
+| Machine Intelligence | [What happens in one language-model training step?](build/site/curriculum/neural-computation/lesson-one-training-step.html) |
+| Agentic Systems | [Can a harness change outcomes with the same policy?](build/site/curriculum/agent-execution-and-evaluation/lesson-agent-policy-and-harness.html) |
+| Deep Reinforcement Learning | [Why does one update change an unvisited state's value?](build/site/curriculum/deep-rl/lesson-neural-value-estimates.html) |
 
-Build with `kb build` and open [`build/site/index.html`](build/site/index.html).
 **Continue learning** remembers a place for each topic. Open [**curriculum**](build/site/curriculum/index.html) to
 browse the full paths and [**learning board**](build/site/curriculum/board.html) to see lessons by state.
-**Up next** mixes courses; drag a lesson by its grip or use its arrow buttons
-to reorder it. The board saves your order in this browser when storage is
-available. The reset icon beside **Up next** restores the default mix across all courses.
+Each school has a main path. Skim the abstracts on a course page, then open
+a **Lesson** to read the walkthrough and try its **Exercise**. Use **Resources**
+only for further reading. **Up next** keeps each path
+together, with unchosen options last. Log work in an optional path to follow
+it; when it's finished, resume the main one. Drag a lesson or use its arrow
+buttons to reorder it locally in this browser. Reset restores path order.
 The **?** next to the theme toggle opens a one-page guide.
 
 In a chat with this repo open, try: **“ML101, Guide mode. I have 20 minutes.
@@ -30,20 +33,27 @@ give the assistant context. Afterwards, ask it to record what you worked out
 and one concrete next question. Use `kb dump` for a thought you aren't
 ready to turn into a note.
 
-Stanford CS 312's Deep Learning Alchemy experiments are split across the
-existing courses. Start with a fast training-loop check in
-[ML101](collections/neural-computation.yaml), then follow the relevant thread:
-[decoder architecture](collections/transformer-architecture.yaml),
-[training dynamics](collections/training-dynamics.yaml),
-[capacity and architecture variants](collections/modern-llm-architectures.yaml),
-or [scaling and generalization](collections/small-scale-pretraining.yaml).
-A6 is a local CPU adaptation. A7 is optional
-[policy-gradient work](collections/deep-rl.yaml) in Game AI & RL.
+### Choosing an experiment
+
+| Source | Where to start in Atlas |
+|---|---|
+| [ÚFAL NPFL129 · Machine Learning](https://ufal.mff.cuni.cz/courses/npfl129/2627-winter) | [ML100](collections/machine-learning-foundations.yaml) is a diagnostic. Choose a split, compare baselines and quantify uncertainty. |
+| [ÚFAL NPFL138 · Deep Learning](https://ufal.mff.cuni.cz/courses/npfl138/2526-summer) | Start in [ML101](collections/neural-computation.yaml), then choose vision, sequences and speech, or generative modeling. |
+| [Stanford CS336 · Language Modeling from Scratch](https://cs336.stanford.edu/) | The [assignment guide](notes/ml/cs336-assignment-guide.qmd) maps the five handouts and supplement to the decoder, GPU kernels, distributed training, scaling, data and post-training lessons. |
+| [ÚFAL NPFL139 · Deep RL](https://ufal.mff.cuni.cz/courses/npfl139/2526-summer) | Start with [RL101](collections/deep-rl.yaml), then try continuous control, world models or reasoning RL in ML204. |
+
+For inference, go directly from [ML103](collections/autoregressive-inference.yaml)
+to [ML206](collections/inference-engines.yaml). The [fixed CPU decoder](notes/ml/tiny-inference-engine.qmd)
+needs no checkpoint. CS 312 Alchemy remains a set of optional investigations.
+[Performance Engineering](collections/performance-engineering.yaml) and
+[Agentic Systems](collections/agent-execution-and-evaluation.yaml) each have
+standalone Python labs. No course requires a project checkout or API key.
 
 ### Record or resume from the terminal
 
 ```bash
 kb learn next machine-intelligence
+kb learn next reinforcement-learning
 kb learn log neural-computation/one-training-step \
   --outcome "Predicted the shifted targets and checked which rows changed." \
   --next "Compare one batch gradient against two accumulated microbatches." --minutes 20
@@ -74,13 +84,30 @@ actions free of private details if you share a build.
 
 ### Author a course or a gist
 
-`curriculum.yaml` orders schools and courses. For a planned course, keep its
+`curriculum.yaml` orders schools and their `paths`. Each path has a `title`,
+an `outcome` and ordered `courses`. The first path is the main one; `start`
+names its first authored course. A flat `courses` list is still supported.
+For a planned course, keep its
 `id`, `code`, `title` and `question` there. When ready to author it, create
-`collections/<id>.yaml` with the course title, objective and ordered `lessons`;
-remove the outline title and question from `curriculum.yaml`. Keep membership
-in `items` and use each item's optional `lesson` field to attach a note or
-project to a lesson. A lesson can have no material yet. Course and lesson IDs
-are stable because links and session records use them.
+`collections/<id>.yaml` with the course title, objective and ordered `lessons`
+(lesson 1 is the entry point);
+remove the outline title and question from `curriculum.yaml`. Give lessons
+a chapter-style `title`, a short `abstract` for the course contents, and a
+guiding `question` for the lesson subtitle. Write
+the teaching and a concrete example in `body` (Markdown) and an independent
+practice task in `objective`. Keep membership
+in `items` and use each item's optional `lesson` field to attach a note.
+The lesson title always points to the lesson itself. Attached notes appear
+under **Companion notes**, or **Lesson reading** for older note-based lessons.
+Keep courses self-contained. A milestone may point to `course-id/lesson-id`
+from its project's `roadmap.yaml`; course pages do not list those milestones.
+Standalone collections can still include projects. Use `status: paused` on a
+standalone collection to keep its page but omit it from **Other reading paths**.
+Use optional `lessons[].resources`
+for nonempty Markdown with external links, paper readings (`[@citekey]` from
+`references.bib`), or wikilinks to shared readings. A lesson can have no
+material yet. Course and lesson IDs are stable because links and session
+records use them.
 
 For a useful standalone snippet, `kb new note misc/<id> --qmd` and tag it
 `gist`. Topics still come from note folders; courses don't own the notes.
@@ -167,6 +194,13 @@ kb show --all
 kb show my-project --no-open
 kb build
 ```
+
+Project manifests support `featured: true | false`. New projects scaffold with
+`featured: false`; set this to true to show a project with a presentation on Home
+and the Projects page. Existing manifests without the flag retain their previous
+visibility. Non-featured projects remain directly accessible, including via their
+`source.html` viewer. For source-only labs, omit `presentation` and use
+`kb show <id> --no-open` to generate the viewer.
 
 Connect an AI agent via the read-only stdio MCP server (see [AGENTS.md](./AGENTS.md) for client config and `--json` workflows):
 

@@ -1,0 +1,382 @@
+---
+id: optional-electives-week-109
+title: MISC9. Face Clustering for a Photo Library
+status: active
+source_path: optional_electives/week109.md
+---
+# MISC9. Face Clustering for a Photo Library
+
+- **Course:** [AI Engineering Applications](../ai-apps/README.md)
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Grouping a photo library by who appears in each shot looks like classification
+but is actually unsupervised clustering: there are no labels, the number of
+people is unknown ahead of time, and most detected faces are near-duplicates of
+a few identities. This week builds the pipeline end to end — detect faces, embed
+each one with an ArcFace-style face-recognition model, then cluster the
+embeddings with HDBSCAN (or connected components over a similarity threshold),
+explicitly handling singletons and low-confidence "noise" faces rather than
+forcing every face into a group. Cluster purity, homogeneity/completeness, and
+pairwise F1 are measured against a hand-labeled identity set, and the similarity
+threshold is swept to expose the core tradeoff: a tight threshold splits one
+person across many albums, a loose one merges different people together. The
+result reframes person grouping as threshold-tuned clustering over embeddings,
+with the threshold as the tunable, measurable knob every photo app is quietly
+choosing for you.
+
+## Prerequisites
+
+- Course-level: see [Applications prerequisites](../ai-apps/README.md#prerequisites) —
+  comfort embedding items into a vector space and reasoning about nearest
+  neighbors.
+- Conceptually adjacent to this course's cross-modal retrieval week (embed once,
+  compare in a metric space), but applied to an **unlabeled grouping** problem
+  rather than query-to-item retrieval. No prior week's code is required — weeks
+  here are independent.
+- Working knowledge of cosine similarity, L2 distance, and the difference between
+  a *classifier* (fixed known labels) and a *clustering* (unknown number of
+  groups, no labels).
+
+## Why this is clustering, not classification
+
+The tempting framing is "recognize each face → assign it to a person." That is
+classification, and it fails on contact with a real library for three reasons:
+
+1. **No label set exists.** You are not told who the people are. A face-
+   recognition model gives you an embedding, not a name.
+2. **The number of identities $k$ is unknown** and differs per library — your
+   camera roll might have 12 recurring people or 200. Any method that needs $k$
+   up front (like k-means) is already wrong for the product.
+3. **The data is dominated by noise and singletons.** A crowd shot, a blurry
+   background face, a stranger who appears once — these must land in *no* group,
+   not be forced into the nearest one. Forcing them corrupts otherwise-clean
+   clusters.
+
+So the real task: partition an unlabeled set of embeddings into an *a priori
+unknown* number of groups, while letting some points belong to no group at all.
+That is density-based clustering, and it is why HDBSCAN — which discovers $k$ and
+has a first-class notion of noise — fits where k-means does not.
+
+### The embedding space you are clustering in
+
+An ArcFace-style recognition model is trained with an angular-margin objective so
+that same-identity embeddings are close in **angle** and different identities are
+pushed apart on a hypersphere. In practice you L2-normalize every embedding to
+unit length and then compare with cosine similarity:
+
+$$\text{sim}(a, b) = \frac{a \cdot b}{\lVert a \rVert \, \lVert b \rVert}, \qquad a, b \in \mathbb{R}^{d}$$
+
+Because the vectors are unit-norm, cosine similarity and squared Euclidean
+distance are two views of the same quantity:
+
+$$\lVert a - b \rVert^2 = 2\,\bigl(1 - \text{sim}(a, b)\bigr)$$
+
+This equivalence matters: it lets you set **one** threshold and reason about it
+either as "faces closer than distance $\tau_d$" or "faces more similar than
+$\tau_s = 1 - \tau_d^2 / 2$." The whole week hinges on where you put that
+threshold.
+
+## What you're building
+
+An end-to-end, CPU-only pipeline that turns a folder of images into "People"
+albums plus a benchmark that grades the grouping against hand labels and sweeps
+the threshold to draw the split-versus-merge tradeoff curve.
+
+```
+week17-face-clustering/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # only if you add optional config; no secrets needed
+├── data/
+│   ├── images/                  # your input photos (gitignored)
+│   └── labels.json              # hand-labeled ground truth: face_id -> identity
+├── src/
+│   └── faces/
+│       ├── __init__.py
+│       ├── detect.py            # face detection + alignment
+│       ├── embed.py             # ArcFace-style embedding of aligned crops
+│       ├── pipeline.py          # images -> FaceRecord[] (detect -> align -> embed)
+│       ├── cluster.py           # HDBSCAN + connected-components baseline
+│       ├── metrics.py           # purity, homogeneity/completeness, pairwise F1
+│       ├── sweep.py             # threshold sweep -> tradeoff table
+│       └── albums.py            # cluster_id -> exemplar + member crops (review UI/export)
+├── scripts/
+│   ├── build_index.py           # run the pipeline over data/images, cache embeddings
+│   ├── run_cluster.py           # cluster cached embeddings, write assignments
+│   └── evaluate.py              # score assignments vs labels.json; emit report
+└── tests/
+    ├── test_metrics.py          # metric correctness on tiny hand-checked cases
+    └── test_cluster.py          # noise handling, determinism, singleton routing
+```
+
+### Core data model (stub — you implement the bodies)
+
+```python
+from __future__ import annotations
+from dataclasses import dataclass
+import numpy as np
+
+@dataclass(frozen=True)
+class FaceRecord:
+    """One detected face: where it came from, its box, and its embedding."""
+    face_id: str          # stable id, e.g. f"{image_path}#{det_index}"
+    image_path: str
+    bbox: tuple[int, int, int, int]      # x, y, w, h in pixels
+    det_score: float                     # detector confidence
+    embedding: np.ndarray                # shape (d,), L2-normalized, dtype float32
+
+@dataclass(frozen=True)
+class ClusterResult:
+    """Output of a clustering run over a set of FaceRecords."""
+    labels: np.ndarray        # shape (n,), int; -1 means noise/no-group
+    threshold: float          # the distance/similarity knob used
+    algorithm: str            # "hdbscan" | "connected_components"
+    def n_clusters(self) -> int: ...      # count of labels >= 0
+    def noise_fraction(self) -> float: ... # share assigned -1
+```
+
+### Detection and embedding (stubs)
+
+```python
+def detect_faces(image_path: str, min_det_score: float = 0.5) -> list[dict]:
+    """Detect faces and return aligned crops + boxes.
+
+    Use a small open detector (e.g. an SCRFD/RetinaFace-class model, or the
+    detector bundled with an insightface-style package). Align each crop to the
+    canonical landmark template before embedding — misalignment is a top source
+    of false splits.
+    """
+    ...  # TODO: run detector, filter by min_det_score, similarity-transform to template
+
+def embed_faces(aligned_crops: list[np.ndarray]) -> np.ndarray:
+    """Embed aligned face crops with an ArcFace-style recognition model.
+
+    Returns an (n, d) array. MUST L2-normalize each row so downstream cosine /
+    Euclidean reasoning holds.
+    """
+    ...  # TODO: forward pass, then row-wise normalize
+```
+
+### Clustering (stubs — the heart of the week)
+
+```python
+import numpy as np
+from .pipeline import FaceRecord
+from .cluster import ClusterResult
+
+def cluster_hdbscan(
+    embeddings: np.ndarray,          # (n, d), L2-normalized
+    min_cluster_size: int = 3,
+    min_samples: int | None = None,
+    metric: str = "euclidean",       # valid on unit vectors; see distance/similarity identity
+) -> ClusterResult:
+    """Density-based clustering that discovers k and emits -1 for noise.
+
+    Do NOT post-process noise into the nearest cluster by default — noise is a
+    feature here. min_cluster_size controls how many faces make a 'person'.
+    """
+    ...  # TODO: fit HDBSCAN, wrap labels into ClusterResult
+
+def cluster_connected_components(
+    embeddings: np.ndarray,
+    sim_threshold: float,            # tau_s: edge if sim(a,b) >= tau_s
+) -> ClusterResult:
+    """Threshold baseline: build a similarity graph, take connected components.
+
+    This is the naive method the week measures HDBSCAN against. It exposes the
+    threshold knob most directly: a single tau_s decides every merge.
+    """
+    ...  # TODO: build kNN/threshold graph, union-find components, singletons -> keep or -1
+```
+
+### Metrics (stubs — define precisely, implement carefully)
+
+```python
+import numpy as np
+
+def purity(pred: np.ndarray, true: np.ndarray) -> float:
+    """Fraction of points whose predicted cluster's majority true label they match.
+    Ignore points predicted as noise (-1) OR account for them explicitly and
+    document which — the choice changes the number."""
+    ...
+
+def homogeneity_completeness(pred: np.ndarray, true: np.ndarray) -> tuple[float, float]:
+    """Entropy-based cluster quality (see formulas below)."""
+    ...
+
+def pairwise_f1(pred: np.ndarray, true: np.ndarray) -> tuple[float, float, float]:
+    """Return (precision, recall, f1) over same-cluster pairs (see formulas below)."""
+    ...
+```
+
+## The metrics, defined precisely
+
+You cannot tune a threshold you cannot score. Three complementary lenses — each
+catches a failure the others miss. Decide up front how each treats noise points
+(`-1`); the honest default is to **evaluate only on faces that have a ground-truth
+identity**, and report the noise fraction separately.
+
+### Cluster purity
+
+Assign each predicted cluster the true label of its majority members, then count
+how many points that gets right:
+
+$$\text{purity} = \frac{1}{N} \sum_{k} \max_{j} \, \lvert C_k \cap L_j \rvert$$
+
+where $C_k$ is the set of points in predicted cluster $k$, $L_j$ is the set with
+true identity $j$, and $N$ is the number of scored points. Purity is easy to game
+— put every point in its own singleton cluster and purity is 1.0. So it is never
+reported alone.
+
+### Homogeneity and completeness
+
+Two conditional-entropy measures that are hard to game in opposite directions.
+**Homogeneity** $h$: each cluster contains only one identity. **Completeness**
+$c$: each identity is confined to a single cluster.
+
+$$h = 1 - \frac{H(Y \mid \hat{Y})}{H(Y)}, \qquad c = 1 - \frac{H(\hat{Y} \mid Y)}{H(\hat{Y})}$$
+
+with $Y$ the true labels, $\hat{Y}$ the predicted clusters, and the conditional
+entropy
+
+$$H(Y \mid \hat{Y}) = -\sum_{k}\sum_{j} \frac{n_{kj}}{N} \log \frac{n_{kj}}{n_{k}}$$
+
+where $n_{kj} = \lvert C_k \cap L_j \rvert$ and $n_k = \lvert C_k \rvert$. Over-
+splitting an identity crushes completeness; merging identities crushes
+homogeneity. Their harmonic mean is the **V-measure** — a single number to sweep
+against if you want one.
+
+### Pairwise F1
+
+Reframe clustering as a binary decision over all $\binom{N}{2}$ pairs: does this
+pair belong to the same group? Count true positives $\text{TP}$ (same predicted
+cluster and same identity), false positives $\text{FP}$ (same predicted cluster,
+different identity), and false negatives $\text{FN}$ (different predicted cluster,
+same identity):
+
+$$P = \frac{\text{TP}}{\text{TP} + \text{FP}}, \qquad R = \frac{\text{TP}}{\text{TP} + \text{FN}}, \qquad F_1 = \frac{2 P R}{P + R}$$
+
+Pairwise **precision** falls when you merge different people (bad splits become
+bad merges); pairwise **recall** falls when you split one person across clusters.
+This is the metric that most directly mirrors the product complaint ("it put my
+sister in three albums" = low recall; "it mixed two people" = low precision).
+
+## Build path
+
+Work in milestones; each ends at something you can inspect.
+
+1. **Ground truth first.** Assemble ~200–800 faces spanning 10–30 identities
+   (public face datasets, or your own photos you are comfortable labeling
+   locally). Produce `data/labels.json` mapping each `face_id` to an identity
+   string, with an explicit `"noise"`/`null` for junk detections. Without labels
+   the rest of the week has nothing to check against.
+2. **Detect + align + embed.** Implement `detect_faces` and `embed_faces`; cache
+   `FaceRecord`s to disk so you never re-embed. Sanity check: pull the 5 nearest
+   neighbors of a few faces and eyeball that they are the same person.
+3. **Two clusterers.** Implement `cluster_connected_components` (the threshold
+   baseline) and `cluster_hdbscan`. Verify both emit `-1` for genuine singletons
+   and never crash on an all-noise input.
+4. **Metrics.** Implement `metrics.py` and lock it with `tests/test_metrics.py`
+   on tiny hand-verified cases (e.g. two clusters, one deliberate merge — compute
+   the expected purity/F1 by hand and assert it).
+5. **Sweep + report.** Implement `sweep.py` to run the baseline across a grid of
+   thresholds and HDBSCAN across `min_cluster_size`, scoring each, and emit the
+   tradeoff table.
+6. **Albums (optional but clarifying).** `albums.py` renders each cluster as an
+   exemplar (medoid) plus members so you can *see* the split/merge failures the
+   numbers report.
+
+## Checkable artifact — Evaluation & threshold sweep
+
+The week's claim ("grouping is threshold-tuned clustering; the threshold trades
+splitting against merging") is only proven if your own numbers show it.
+
+**Methodology.**
+- Hold detection, alignment, and embeddings **fixed**. The only variable is the
+  clustering method and its threshold — this is the course's isolate-your-
+  variables discipline applied to clustering.
+- **Baseline:** connected-components over the similarity graph, swept across a
+  grid of $\tau_s$ (e.g. 0.30 → 0.75 in steps of 0.05).
+- **Treatment:** HDBSCAN, swept across `min_cluster_size` (and optionally
+  `min_samples`), which selects density thresholds automatically instead of one
+  global cut.
+- Score every run with purity, homogeneity, completeness, V-measure, and pairwise
+  precision/recall/F1 against `labels.json`, and record `n_clusters` and
+  `noise_fraction`.
+
+**Expected shape of the result.** A table, one row per configuration:
+
+| method | knob | clusters | noise % | purity | homog. | compl. | pair-P | pair-R | pair-F1 |
+| ------ | ---- | -------- | ------- | ------ | ------ | ------ | ------ | ------ | ------- |
+| cc     | τ=0.35 | …      | …       | …      | …      | …      | high   | low    | …       |
+| cc     | τ=0.55 | …      | …       | …      | …      | …      | …      | …      | **peak**|
+| cc     | τ=0.70 | …      | …       | …      | …      | …      | low    | high   | …       |
+| hdbscan| mcs=3  | …      | …       | …      | …      | …      | …      | …      | …       |
+
+You are looking for — and should be able to point at — three things:
+
+1. **A monotone tradeoff in the baseline sweep:** as $\tau_s$ loosens, pairwise
+   recall rises while precision falls (fewer, larger clusters that start merging
+   identities). Plot precision vs recall across the sweep; it should trace a
+   clear curve, and pairwise F1 should peak at an intermediate threshold — the
+   "right" knob for this library.
+2. **HDBSCAN at or above the baseline's best F1** without you hand-picking a
+   single global threshold, and with a sensible noise fraction (it should refuse
+   to group genuine one-off faces).
+3. **A named failure at each extreme:** an identity your tight setting split into
+   ≥2 clusters, and two identities your loose setting merged into one — ideally
+   shown as album thumbnails via `albums.py`.
+
+If your curve is flat or F1 doesn't peak in the interior, something upstream is
+wrong (usually alignment or un-normalized embeddings) — fix that before trusting
+any number.
+
+## How to run and test
+
+```bash
+# 1. Build face records (detect -> align -> embed), cached to disk
+python scripts/build_index.py --images data/images --out data/faces.parquet
+
+# 2. Cluster the cached embeddings
+python scripts/run_cluster.py --faces data/faces.parquet --method hdbscan --min-cluster-size 3
+python scripts/run_cluster.py --faces data/faces.parquet --method cc --sim-threshold 0.55
+
+# 3. Score against ground truth and sweep the threshold
+python scripts/evaluate.py --faces data/faces.parquet --labels data/labels.json --sweep
+
+# 4. Unit tests: metrics correctness + noise/singleton handling + determinism
+pytest -q
+```
+
+Testing notes:
+- **Metric tests** are the load-bearing ones. Hand-construct 2–3 tiny labelings,
+  compute purity and pairwise F1 on paper, and assert your functions match.
+- **Determinism:** HDBSCAN results should be stable for fixed inputs and
+  parameters; assert the label *partition* is invariant to input row order (label
+  *ids* may permute — compare via pairwise agreement, not raw label equality).
+- **Noise handling:** feed an input where several faces are far from everything
+  and assert they receive `-1`, not a forced assignment.
+
+### Data & privacy note
+
+Face embeddings are biometric data. Keep `data/images/` and any labels
+**gitignored** and local; do not commit real people's faces or push them to a
+hosted service. No API keys are needed for this week — everything runs locally —
+so there are no secrets to leak; if you add optional config, ship a
+`.env.example` and never a populated `.env`.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only, $0.** Detection, ArcFace-style embedding, and clustering all run
+  locally on CPU with small open models — consistent with the course's Weeks
+  16–18 profile (local image/face models, effectively \$0 per week).
+- **No GPU required.** A GPU only speeds up bulk embedding of large libraries and
+  is never needed to complete or benchmark the week; keep test sets to a few
+  hundred–few thousand faces on CPU.
+- **No paid API or subscription.** There is no hosted-LLM call in this week, so
+  it draws nothing from the course's under-\$50 total budget.
+- **Storage only.** Budget disk for cached embeddings (`d`-dim float32 per face)
+  and aligned crops; both are small at library scale.

@@ -1,0 +1,187 @@
+---
+id: systems-security-week-12
+title: SS12. Migrations, Backups, and Restoration
+status: active
+source_path: systems-security/week12.md
+---
+# SS12. Migrations, Backups, and Restoration
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Change a populated document database while an older client still reads it. Then take
+a backup, add more data, damage the disposable source, and restore into a clean database.
+You will measure which data returns and how long it takes to become usable.
+
+The first exercise renames a field without immediately removing the old field. The
+second distinguishes a backup file that exists from a backup you have successfully
+restored. Neither exercise needs a live application or a cloud account.
+
+## Prerequisites and setup
+
+You understand schema design and migrations from Foundations
+[34](../foundations/week34.md) and [18](../optional_electives/week132.md),
+deployment from [Guide 10](week10.md), release versions from
+[Guide 1](week01.md), and transactions from [Guide 11](week11.md).
+Only these concepts carry over; this lab creates its own small fixture.
+
+Use Python 3.13, Psycopg, Alembic with SQLAlchemy for migration bookkeeping, pytest,
+and PostgreSQL 17 with matching-major client tools. Lock dependencies and record image
+digests. Create the files described below; commands are target interfaces after that work.
+
+## Deep Mental Models & First Principles
+
+- **Zero-downtime schema evolution (Expand–Migrate–Contract):** During a rolling deploy, old and new application code run *at the same time* against the *same* database. Never rename or drop a column in one step! Instead: **(1) Expand** (add nullable new column / dual-write), **(2) Backfill** in small resumable batches (so you don't lock tables or bloat WAL), **(3) Switch reads**, and **(4) Contract** (drop old column in a *later* release).
+- **PostgreSQL locking traps:** `ALTER TABLE ... ADD COLUMN ... DEFAULT ...` is instant in modern Postgres (metadata-only), whereas `CREATE INDEX` without `CONCURRENTLY` or rewriting a column type acquires an `ACCESS EXCLUSIVE` lock that stalls *every* read and write!
+- **A backup you haven't restored is not a backup:** Backups fail silently due to missing extensions (`pgvector`), schema permissions, corrupt archives, or uncaptured WAL segments. Measuring **RPO** (Recovery Point Objective = max data lost between backup and crash) and **RTO** (Recovery Time Objective = elapsed time to restore and pass verification) turns backup policy into hard engineering numbers.
+
+## A compatible data change
+
+Start with `documents(id, title, body, created_at)` containing 1,000 deterministic rows.
+The old client reads and writes `title`; the new client uses `display_title`. A direct
+rename immediately breaks the old query, even when returning to the old application
+image would otherwise be possible.
+
+A **migration** is a versioned database change. An **additive change** introduces new
+structure while preserving what existing callers need. A **backfill** populates the new
+structure for old records. Use three stages:
+
+1. Add nullable `display_title` while preserving `title`.
+2. Populate it in small batches and keep writes through either client synchronized.
+3. After the compatibility experiment, remove the old interface in a separately named
+   migration. Explain why the old client cannot be restored after that step unchanged.
+
+For this lab, implement a small database trigger as compatibility scaffolding: an
+old-client title update copies into `display_title`; a new-client update copies back
+into `title`; conflicting simultaneous values in one statement are rejected. On inserts,
+fill either missing counterpart before constraints run. Test this rule explicitly so
+the migration cannot silently overwrite a recent edit with a stale backfill value.
+
+Use `WHERE display_title IS NULL` for the backfill's eligible set, commit batches, and
+make rerunning a completed batch harmless. Keep durable checkpoints only if they add
+information beyond what the rows already say. An exception before commit rolls back
+that batch; prior committed batches remain.
+
+## Backup and restoration experiment
+
+Use a logical backup produced by `pg_dump` in custom format. It captures a consistent
+database snapshot and can be restored with `pg_restore`. Cluster-wide roles are separate
+from a single-database dump; provision the lab roles from versioned SQL on the new
+instance. [PostgreSQL pg_dump](https://www.postgresql.org/docs/17/app-pgdump.html)
+
+For a clear expected result, pause fixture writes while creating the core backup and
+its verification manifest. Save the manifest of IDs, content hashes, schema revision,
+and relevant constraints beside the backup, outside the source database volume. Then
+resume writes and add exactly 25 new records before damaging the source.
+
+Restore into a second fresh PostgreSQL instance with its own volume. Database restoration
+can succeed while the application still cannot connect or lacks needed privileges, so
+also run the client checks using the ordinary application role. Configure restored roles
+and grants explicitly if using `--no-owner` or omitting access privileges.
+[PostgreSQL pg_restore](https://www.postgresql.org/docs/17/app-pgrestore.html)
+
+The missing 25 later records represent this backup's observed data-loss window. Do not
+claim that all accepted writes can be recovered from a snapshot that predates them.
+Continuous log archiving and point-in-time restoration are optional follow-on work.
+
+## Project and incomplete interfaces
+
+```text
+week12/
+├── pyproject.toml
+├── compose.yaml          # source and restore database instances
+├── roles.sql
+├── migrations/           # additive, backfill, removal stages
+├── recovery_lab/
+│   ├── __init__.py
+│   ├── clients.py        # old and new request shapes
+│   ├── fixtures.py
+│   ├── verify.py
+│   └── cli.py
+├── tests/
+└── artifacts/            # dump, manifest, timeline, report
+```
+
+```python
+def backfill_batch(conn, batch_size: int) -> int: ...
+def verify_clients(conn) -> dict: ...
+def snapshot_manifest(conn) -> dict: ...
+def compare_restore(expected: dict, actual: dict) -> dict: ...
+def require_disposable_target(database_name: str, lab_marker: str) -> None: ...
+```
+
+## Build sequence — 18 hours
+
+1. **Fixture and two clients, 3 hours.** Seed the initial schema. Give the old/new
+   client helpers a few read/write operations, and make the direct-rename failure visible.
+2. **Compatible migration, 4 hours.** Add the new column and compatibility trigger;
+   backfill while alternating old/new writes. Verify equal logical values afterward.
+3. **Interrupted backfill, 3 hours.** Stop after a committed batch and again inside an
+   uncommitted batch. Resume and check all expected rows without losing concurrent edits.
+4. **Backup, 2 hours.** Pause fixture writers, produce the dump and manifest, then add
+   the 25 late records and record their IDs separately.
+5. **Restoration, 4 hours.** Damage only the marked source fixture, provision the fresh
+   destination, restore, and run schema/data/client/grant checks. Time from the start
+   of recovery through the first successful client read, including setup time.
+6. **Report, 2 hours.** Explain rollback limits before/after the removal migration,
+   recovered and missing data, measured duration, and one unresolved edge.
+
+## Commands and verification
+
+Implement the CLI from this directory; it may invoke native database tools using a
+subprocess argument list. Credentials come from a restricted password file or local
+secret mount, not arguments printed to the report.
+
+```bash
+uv sync
+docker compose up -d --wait source restore
+uv run python -m recovery_lab.cli init --target week12_source
+uv run python -m recovery_lab.cli migration-experiment --out artifacts/migration.json
+uv run pytest tests -q
+uv run python -m recovery_lab.cli backup --out artifacts/baseline.dump
+uv run python -m recovery_lab.cli add-late-records --count 25
+uv run python -m recovery_lab.cli damage --target week12_source --lab-marker week12-disposable
+uv run python -m recovery_lab.cli restore --from artifacts/baseline.dump --target week12_restore
+uv run python -m recovery_lab.cli verify --out artifacts/recovery-report.json
+docker compose down
+```
+
+`backup` also writes the matching manifest while writers remain paused. `damage` deletes
+fixture document rows only after checking both the exact target name and a marker table;
+it must refuse an arbitrary connection URL or an unmarked database. `restore` refuses a
+nonempty destination and runs the appropriate migrations only after checking the dump's
+schema revision. Never apply a destructive cleanup option against an unknown destination.
+
+Tests cover old/new writes, conflict rejection, backfill resumption, foreign keys,
+constraints, deterministic content hashes, application grants, and target refusal.
+Restoration checks compare individual IDs/content, not only row counts. Save failure
+messages as well as successes; an unusable backup is important evidence.
+
+## Results, hardware, and extensions
+
+Record dump/tool versions, schema revisions, manifest hashes, recovery timings, late-write
+IDs, and the exact verification boundary. A laptop with a few GB of disk and two small
+database containers suffices; target cost $0. Copy evidence outside the Compose volumes
+before removing them. Using the same disk for source and backup demonstrates logical
+restoration only, not survival of disk loss.
+
+Off-host encrypted backups, point-in-time recovery, and measuring lock time during a
+larger schema change are optional. Returning to old code and recovering old data remain
+different operations even when both are called rollback in casual conversation.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Populated Postgres fixture, old-client compatibility reader, and backup/restore timing script.
+- **Inspect or write yourself:** Expand-and-contract migration (nullable add → resumable chunked backfill → dual compatibility), `pg_dump` / `pg_restore` into a clean DB, and measuring exact **RTO** and **RPO**.
+- **Break on purpose:** Kill the backfill script halfway through and restart it (confirm idempotent resumption without corrupting rows), and run an incompatible column rename while the old client is still reading to watch the crash.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- PlanetScale / Stripe Engineering Blogs, *Online Schema Migrations (Expand and Contract)*.
+- PostgreSQL Docs, [*Backup and Restore (`pg_dump` / PITR)*](https://www.postgresql.org/docs/current/backup.html).
+
+**Canonical paper / spec (optional 10-min check):**
+- Braintree / GoCardless *Zero-Downtime Postgres Migrations Cheat Sheet* — essential lock-safety rules (`CREATE INDEX CONCURRENTLY`, avoiding `ACCESS EXCLUSIVE` locks).

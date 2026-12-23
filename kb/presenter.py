@@ -7,6 +7,7 @@ import datetime
 import html
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -35,14 +36,17 @@ from kb.runner import (
     inspect_project_cache,
     run_project,
 )
-from kb.schemas import Collection, Note, Project, extract_citations, parse_ref
+from kb.schemas import Collection, Lesson, Note, Project, School, extract_citations, parse_ref
 from kb.site_home import build_home_qmd
+from kb.site_routes import authored_course_codes, collection_page_path, lesson_anchor, lesson_filename, lesson_page_path
 from kb.site_theme import (
     BRAND_ICON_LIGHT_SVG,
     BRAND_ICON_SVG,
+    FAVICON_DARK_SVG,
     FAVICON_SVG,
     LOFI_DARK_THEME_SCSS,
     LOFI_LIGHT_THEME_SCSS,
+    NOTES_PAGINATION_SCRIPT_HTML,
     THEME_SYNC_SCRIPT_HTML,
     render_collection_card_html,
     render_collection_card_inner_html,
@@ -101,9 +105,14 @@ class RenderResult:
         }
 
 
-def _entity_href(target_kind: str, target_id: str, *, from_kind: str) -> str:
+def _entity_href(
+    target_kind: str, target_id: str, *, from_kind: str, courses: dict[str, str] | None = None,
+) -> str:
     """Compute a relative HTML href from a rendered page (depth 2) or root (depth 0)."""
-    folder_map = {"note": "notes", "project": "projects", "collection": "collections"}
+    if target_kind == "collection":
+        path = collection_page_path(target_id, courses or ())
+        return path if from_kind == "root" else f"../../{path}"
+    folder_map = {"note": "notes", "project": "projects"}
     target_folder = folder_map[target_kind]
     if from_kind == "root":
         return f"{target_folder}/{target_id}/index.html"
@@ -126,6 +135,7 @@ def resolve_wikilinks_for_presentation(
     notes_by_id = {n.id: n.title for n in repo.notes}
     projects_by_id = {p.id: p.title for p in repo.projects}
     collections_by_id = {c.id: c.title for c in repo.collections}
+    courses = authored_course_codes(repo.curriculum)
     origin_kind = from_kind or ("project" if current_project_id is not None else "root")
 
     def _replace(match: re.Match[str]) -> str:
@@ -145,11 +155,49 @@ def resolve_wikilinks_for_presentation(
 
         if kind == "collection" and target_id in collections_by_id:
             label = alias or collections_by_id[target_id]
-            return f"[{label}]({_entity_href('collection', target_id, from_kind=origin_kind)})"
+            href = _entity_href("collection", target_id, from_kind=origin_kind, courses=courses)
+            return f"[{label}]({href})"
 
         return alias or target_id
 
     return _CODE_OR_MATH_OR_WIKILINK_RE.sub(_replace, markdown_text)
+
+
+def resolve_imported_note_links(markdown: str, note: Note, repo: RepositoryData, root: Path) -> str:
+    """Relocate relative links from imported Markdown without changing authored bytes.
+
+    The source_path metadata identifies each document's original location, independent
+    of whether the import directory still exists.
+    """
+    source = note.raw_metadata.get("source_path")
+    if not isinstance(source, str):
+        return markdown
+    destinations = {}
+    for other in repo.notes:
+        path = other.raw_metadata.get("source_path")
+        if isinstance(path, str):
+            destinations[path] = _entity_href("note", other.id, from_kind="note")
+    for project in repo.projects:
+        prefix = project.raw_metadata.get("source_path")
+        if isinstance(prefix, str):
+            viewer = f"../../projects/{project.id}/source.html"
+            for public in collect_public_project_files(root, project):
+                destinations[posixpath.join(prefix, public.rel_path)] = f"{viewer}#{public.rel_path}"
+
+    def relocate(match: re.Match[str]) -> str:
+        href = match.group("href")
+        if not href or href.startswith(("#", "/")) or ":" in href:
+            return match.group(0)
+        path, sep, anchor = href.partition("#")
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
+        destination = destinations.get(target) or destinations.get(posixpath.join(target, "README.md"))
+        if destination:
+            if sep and "#" not in destination:
+                destination += "#" + anchor
+            return f"[{match.group('label')}]({destination})"
+        return match.group(0)
+
+    return _SOURCE_LINK_RE.sub(relocate, markdown)
 
 
 def link_public_project_files(
@@ -421,7 +469,6 @@ _NOTES_LIST_EJS = r"""```{=html}
 <div class="list kb-notes-list">
   <% for (const item of items) { %>
     <div class="kb-note-entry kb-entry-row" <%= metadataAttrs(item) %>>
-      <div class="kb-nt-date listing-date"><%= item.date || "—" %></div>
       <div>
         <a class="kb-row-title listing-title" href="<%- item.path %>"><%= item.title %></a>
         <% if (item.description) { %>
@@ -433,6 +480,7 @@ _NOTES_LIST_EJS = r"""```{=html}
           <% if (item.length) { %><span class="kb-nt-length"><%= item.length %> read</span><% } %>
         </div>
       </div>
+      <div class="kb-nt-date listing-date"><%= item.date || "" %></div>
     </div>
   <% } %>
 </div>
@@ -500,7 +548,9 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
     (assets_dir / "brand.svg").write_text(BRAND_ICON_SVG, encoding="utf-8")
     (assets_dir / "brand-light.svg").write_text(BRAND_ICON_LIGHT_SVG, encoding="utf-8")
     (assets_dir / "favicon.svg").write_text(FAVICON_SVG, encoding="utf-8")
+    (assets_dir / "favicon-dark.svg").write_text(FAVICON_DARK_SVG, encoding="utf-8")
     (assets_dir / "theme-sync.html").write_text(THEME_SYNC_SCRIPT_HTML, encoding="utf-8")
+    (assets_dir / "notes-pagination.html").write_text(NOTES_PAGINATION_SCRIPT_HTML, encoding="utf-8")
     (assets_dir / "guide.html").write_text(
         f"<style>\n{GUIDE_CSS}</style>\n{GUIDE_MARKUP}\n<script>\n{GUIDE_JS}</script>\n",
         encoding="utf-8",
@@ -551,8 +601,9 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
                 "projects/index.qmd",
                 "projects/*/index.qmd",
                 "collections/*/index.qmd",
+                "collections/*/lesson-*.qmd",
                 *(
-                    ["curriculum/index.qmd", "curriculum/board.qmd"]
+                    ["curriculum/index.qmd", "curriculum/board.qmd", "curriculum/*/index.qmd", "curriculum/*/lesson-*.qmd"]
                     if repo.curriculum is not None else ["collections/index.qmd"]
                 ),
             ],
@@ -604,6 +655,7 @@ def _write_site_scaffold(stage_dir: Path, paths: RepoPaths, repo: RepositoryData
                 **({"css": "assets/learning.css"} if repo.curriculum is not None else {}),
                 "include-after-body": [
                     {"file": "assets/theme-sync.html"},
+                    {"file": "assets/notes-pagination.html"},
                     {"file": "assets/guide.html"},
                 ],
             }
@@ -658,6 +710,7 @@ def _project_roadmap_qmd(
 
     progress = project_progress(repo, project, sessions)
     milestones = {item.id: item for item in roadmap.milestones}
+    courses = authored_course_codes(repo.curriculum)
     course_lessons = {
         f"{collection.id}/{lesson.id}": lesson
         for collection in repo.collections for lesson in collection.lessons
@@ -712,8 +765,8 @@ def _project_roadmap_qmd(
                 links.append(f"**Builds on:** {requirements}")
         if item.lesson and (lesson := course_lessons.get(item.lesson)):
             course_id = item.lesson.split("/", 1)[0]
-            href = _entity_href("collection", course_id, from_kind="project")
-            links.append(f"**Curriculum:** [{_md_inline_text(lesson.title)}]({href}#lesson-{lesson.id})")
+            href = lesson_page_path(course_id, lesson.id, courses)
+            links.append(f"**Curriculum:** [{_md_inline_text(lesson.title)}](../../{href})")
         sections.extend(links or ["—"])
 
         status = _plan_done_icon(label) if state["state"] == "done" else html.escape(label)
@@ -748,19 +801,112 @@ def _material_table(rows: list[str], label: str) -> str:
     )
 
 
+def _school_paths_html(
+    school: School, collections: dict[str, Collection], state: dict[str, Any] | None,
+) -> str:
+    """One visible sequence, with additional paths available on demand."""
+    progress = next((s for s in state["schools"] if s["id"] == school.id), None) if state else None
+    upcoming = progress["next"] if progress else None
+    parts = []
+    for index, (path, entries) in enumerate(school.paths):
+        assert path is not None
+        courses = [entry for entry in entries if not entry.is_outline]
+        count = len(courses)
+        pending = not count
+        current = upcoming and any(entry.id == upcoming["course_id"] for entry in courses)
+        title = html.escape(path.title)
+        if index:
+            label = "Planned" if pending else f"{count} course{'s' if count != 1 else ''}"
+            parts.append(
+                f'<details class="kb-path-option"{" open" if current else ""}>'
+                f'<summary>{title} <span>{label}</span></summary>'
+            )
+        else:
+            parts.append(f'<div class="kb-path-main"><h3>{title}</h3>')
+        parts.append(f'<p class="kb-path-outcome">{html.escape(path.outcome)}</p>')
+        if current:
+            action = "Resume" if progress["last_session_date"] else "Start"
+            parts.append(
+                f'<a class="kb-path-start" href="{upcoming["course_id"]}/{lesson_filename(upcoming["lesson_id"])}">'
+                f'{action}: {html.escape(upcoming["title"])} →</a>'
+            )
+        parts.append('<ol class="kb-path-steps">')
+        for entry in entries:
+            if entry.is_outline:
+                parts.append(f'<li><span>{html.escape(entry.code)} · {html.escape(entry.title)} (planned)'
+                             f'</span><p>{html.escape(entry.question)}</p></li>')
+                continue
+            course = collections[entry.id]
+            total = len(course.lessons)
+            done = state["courses"][entry.id]["done"] if state else 0
+            covered = f"{done} / {total} done" if done else f"{total} lesson{'s' if total != 1 else ''}"
+            parts.append(
+                f'<li><a href="{course.id}/index.html"><span class="kb-course-code">{html.escape(entry.code)}</span>'
+                f'<span>{html.escape(course.title)}</span><small>{covered}</small></a>'
+                f'<p>{html.escape(course.description)}</p></li>'
+            )
+        parts.append("</ol></details>" if index else "</ol></div>")
+        if index == 0 and len(school.paths) > 1:
+            label = "Optional paths" if any(not e.is_outline for _, g in school.paths[1:] for e in g) else "Planned paths"
+            parts.append(f'<h3 class="kb-path-more">{label}</h3>')
+    return "\n".join(parts)
+
+
+def _path_navigation(repo: RepositoryData) -> dict[str, tuple[str, str]]:
+    """Course position and adjacent links, derived solely from the catalog order."""
+    result = {}
+    collections = {col.id: col for col in repo.collections}
+    for school in repo.curriculum.schools if repo.curriculum else ():
+        for index, (path, group) in enumerate(school.paths):
+            if path is None:
+                continue
+            entries = [entry for entry in group if not entry.is_outline]
+            for pos, entry in enumerate(entries):
+                label = "Optional path" if index else "Main path"
+                back = f"../index.html#school-{school.id}"
+                header = (
+                    f'<p class="kb-path-position"><a href="{back}">← {html.escape(school.title)}</a>'
+                    f' · {label}: {html.escape(path.title)} · {pos + 1} of {len(entries)}</p>'
+                )
+                links = []
+                if pos:
+                    prev = entries[pos - 1]
+                    links.append(f'<a href="../{prev.id}/index.html">← {html.escape(collections[prev.id].title)}</a>')
+                if pos + 1 < len(entries):
+                    nxt = entries[pos + 1]
+                    links.append(f'<a href="../{nxt.id}/index.html">Next: {html.escape(collections[nxt.id].title)} →</a>')
+                else:
+                    links.append(f'<a href="{back}">End of path · Browse {html.escape(school.title)} →</a>')
+                footer = '<nav class="kb-path-nav" aria-label="Course sequence">' + "".join(links) + "</nav>"
+                result[entry.id] = (header, footer)
+    return result
+
+
 def _curriculum_index_qmd(
     repo: RepositoryData,
     note_titles: dict[str, str],
     project_titles: dict[str, str],
+    learning_state: dict[str, Any] | None = None,
 ) -> str:
     """Render the ordered school catalog at the Curriculum route."""
     assert repo.curriculum is not None
     collections = {col.id: col for col in repo.collections}
     sections: list[str] = []
     authored: set[str] = set()
+    if any(s.courses and s.courses[0].path for s in repo.curriculum.schools):
+        jumps = "".join(f'<a href="#school-{s.id}">{html.escape(s.title)}</a>' for s in repo.curriculum.schools)
+        sections.append(f'```{{=html}}\n<nav class="kb-path-nav" aria-label="Schools">{jumps}</nav>\n```')
 
     for school in repo.curriculum.schools:
         body = [f"<p>{html.escape(school.purpose)}</p>"] if school.purpose else []
+        if school.courses and school.courses[0].path:
+            authored.update(entry.id for entry in school.courses if not entry.is_outline)
+            body.append(_school_paths_html(school, collections, learning_state))
+            sections.append(
+                f"## {_md_inline_text(school.title)} {{#school-{school.id}}}\n\n"
+                "```{=html}\n" + "\n".join(body) + "\n```"
+            )
+            continue
         cards: list[str] = []
         for entry in school.courses:
             if entry.is_outline:
@@ -779,7 +925,7 @@ def _curriculum_index_qmd(
                         col,
                         note_titles,
                         project_titles,
-                        href=f"../collections/{col.id}/index.html",
+                        href=f"{col.id}/index.html",
                         course_code=entry.code,
                         show_importance=False,
                     )
@@ -803,7 +949,7 @@ def _curriculum_index_qmd(
             href=f"../collections/{col.id}/index.html", show_importance=False,
         )
         for col in repo.collections
-        if col.id not in authored
+        if col.id not in authored and col.status != "paused"
     ]
     if other_cards:
         sections.append(
@@ -816,7 +962,7 @@ def _curriculum_index_qmd(
     return (
         "---\n"
         "title: curriculum\n"
-        "subtitle: courses and planned outlines by school\n"
+        "subtitle: Study paths by school. Start with one question and follow it through.\n"
         "aliases: [/collections/index.html]\n"
         "page-layout: full\n"
         "body-classes: kb-section-index\n"
@@ -826,76 +972,123 @@ def _curriculum_index_qmd(
     )
 
 
-def _course_lesson_table(
+def _lesson_listing(col: Collection, learning_state: dict[str, Any] | None) -> str:
+    """Render abstracts only. Old fragments can still reach the matching lesson."""
+    progress = learning_state["lessons"] if learning_state is not None else {}
+    rows = []
+    for index, lesson in enumerate(col.lessons, 1):
+        abstract = lesson.abstract or lesson.question
+        description = f'<p>{html.escape(abstract)}</p>' if abstract else ""
+        minutes = f'<span>{lesson.minutes} min</span>' if lesson.minutes is not None else ""
+        done = (
+            '<span class="kb-lesson-list-done">Done</span>'
+            if progress.get(f"{col.id}/{lesson.id}", {}).get("phase") == "done" else ""
+        )
+        rows.append(
+            f'<li id="{lesson_anchor(lesson.id)}" class="kb-lesson-list-entry">'
+            f'<span class="kb-lesson-list-number" aria-hidden="true">{index:02}</span>'
+            f'<div><h3><a href="{lesson_filename(lesson.id)}">{html.escape(lesson.title)}</a></h3>{description}</div>'
+            f'<div class="kb-lesson-list-meta">{minutes}{done}</div></li>'
+        )
+    return (
+        '```{=html}\n<ol class="kb-lesson-list" role="list">\n' + "\n".join(rows) + "\n</ol>\n"
+        # Keep bookmarks and legacy collection aliases that added #lesson-… working.
+        '<script>\n'
+        '  const linkedLesson = document.getElementById(location.hash.slice(1));\n'
+        '  if (linkedLesson?.classList.contains("kb-lesson-list-entry")) {\n'
+        '    location.replace(linkedLesson.querySelector("h3 a").href);\n'
+        '  }\n'
+        '</script>\n```'
+    )
+
+
+def _lesson_page_qmd(
     col: Collection,
+    index: int,
     repo: RepositoryData,
-    materials: dict[str, list[tuple[str, str]]],
-    project_lessons: dict[str, list[str]],
+    notes: list[tuple[str, str, str]],
+    projects: list[tuple[str, str]],
+    *,
+    course_code: str | None,
+    has_bib: bool,
     learning_state: dict[str, Any] | None,
 ) -> str:
-    """Each row is the lesson itself. Markdown inside cells keeps citations, math, and lists."""
-    progress_rows = learning_state["lessons"] if learning_state is not None else {}
-    show_progress = any(f"{col.id}/{lesson.id}" in progress_rows for lesson in col.lessons)
-    show_resources = any(materials.get(lesson.id) or project_lessons.get(f"{col.id}/{lesson.id}")
-                         for lesson in col.lessons)
-    resources_heading = '<th class="kb-course-resources" scope="col">Resources</th>' if show_resources else ""
-    done_heading = '<th class="kb-course-done" scope="col">Done</th>' if show_progress else ""
-    blocks = [
-        '```{=html}\n'
-        '<div class="kb-course-table-scroll" role="region" aria-label="Lesson table" tabindex="0">\n'
-        '<table class="kb-course-table" aria-labelledby="lessons">\n'
-        '<thead><tr><th class="kb-course-lesson" scope="col">Lesson</th>'
-        f'<th scope="col">Task</th>{resources_heading}{done_heading}</tr></thead>\n'
-        '<tbody>\n```',
+    """Render one canonical lesson document, without the course overview around it."""
+    lesson = col.lessons[index]
+    state = learning_state["lessons"].get(f"{col.id}/{lesson.id}", {}) if learning_state else {}
+    label = html.escape(f"{course_code} · {col.title}" if course_code else col.title)
+    meta = [f"Lesson {index + 1} of {len(col.lessons)}"]
+    if lesson.minutes:
+        meta.append(f"{lesson.minutes} min")
+    if state.get("phase") == "done":
+        meta.append("Done")
+    doc = [
+        '```{=html}\n<nav class="kb-lesson-context" aria-label="Course">'
+        f'<a href="index.html">← {label}</a><span>{" · ".join(meta)}</span></nav>\n```'
     ]
-    any_done = False
-    for idx, lesson in enumerate(col.lessons, start=1):
-        key = f"{col.id}/{lesson.id}"
-        anchor = f"lesson-{html.escape(lesson.id)}"
-        title = html.escape(lesson.title)
-        meta = []
-        if lesson.id == col.start:
-            meta.append("Suggested start")
-        if lesson.minutes is not None:
-            meta.append(f"{lesson.minutes} min")
-        details = f'\n<p class="kb-course-lesson-meta">{" · ".join(meta)}</p>' if meta else ""
-        mastery = render_lesson_learning(learning_state, col.id, lesson.id) if learning_state is not None else ""
-        blocks.append(
-            '```{=html}\n<tr><td class="kb-course-lesson">\n'
-            f'<h3 id="{anchor}" class="kb-course-lesson-title">'
-            f'<span class="kb-course-lesson-number">{idx:02}</span> <a href="#{anchor}">{title}</a>'
-            f'</h3>{details}\n{mastery}\n</td><td class="kb-course-task">\n```'
-        )
-        blocks.append(resolve_wikilinks_for_presentation(lesson.objective.strip(), repo, from_kind="collection"))
-        if show_resources:
-            blocks.append('```{=html}\n</td><td class="kb-course-resources">\n```')
-            entries = materials.get(lesson.id, [])
-            project_links = project_lessons.get(key, [])
-            if entries:
-                items = [
-                    f"- {link}" + (f"\n\n{indent(summary.strip(), '    ')}" if summary.strip() else "")
-                    for link, summary in entries
-                ]
-                blocks.append("\n\n".join(items))
-            if project_links:
-                blocks.append("**Project applications (optional)**\n\n" + "\n".join(project_links))
-            if not entries and not project_links:
-                blocks.append("—")
+    if learning_state is not None:
+        if mastery := render_lesson_learning(learning_state, col.id, lesson.id):
+            doc.append(f"```{{=html}}\n{mastery}\n```")
 
-        done_cell = ""
-        if show_progress:
-            if progress_rows.get(key, {}).get("phase") == "done":
-                any_done = True
-                status = _plan_done_icon("Done")
-            else:
-                status = '<span class="visually-hidden">Not done</span>'
-            done_cell = f'<td class="kb-course-done">{status}</td>'
-        blocks.append(f'```{{=html}}\n</td>{done_cell}</tr>\n```')
+    def resolve(text: str) -> str:
+        return resolve_wikilinks_for_presentation(text, repo, from_kind="collection")
 
-    blocks.append('```{=html}\n</tbody></table>\n</div>\n```')
-    if any_done:
-        blocks.append(f"::: {{.kb-course-credits}}\n{_PLAN_DONE_CREDIT}\n:::")
-    return "\n\n".join(blocks)
+    if lesson.body:
+        doc.append(resolve(lesson.body))
+    if notes:
+        note_kind = "Companion notes" if lesson.body else "Lesson reading"
+        doc.append(f"## {note_kind}\n\n" + "\n".join(
+            f"- [{_md_inline_text(title)}]({href})" + (f" — {description}" if description else "")
+            for href, title, description in notes
+        ))
+    elif not lesson.body:
+        doc.append("_This lesson has an exercise but no walkthrough yet._")
+    doc.append("## Exercise\n\n" + resolve(lesson.objective))
+    if lesson.answer:
+        doc.extend([
+            '```{=html}\n<details class="kb-lesson-check"><summary>Check your answer</summary>\n```',
+            resolve(lesson.answer),
+            '```{=html}\n</details>\n```',
+        ])
+    if lesson.resources or projects:
+        doc.append("## Resources")
+        if lesson.resources:
+            doc.append(resolve(lesson.resources))
+        if projects:
+            doc.append("\n\n".join(
+                f"- {link}" + (f"\n\n{indent(summary.strip(), '    ')}" if summary.strip() else "")
+                for link, summary in projects
+            ))
+    meta_fields = {
+        "title": lesson.title, "body-classes": "kb-lesson-page", "page-layout": "full",
+        "toc": False, "html-math-method": "mathml",
+    }
+    if lesson.question:
+        meta_fields["subtitle"] = lesson.question
+    if has_bib and extract_citations("\n\n".join(doc)):
+        meta_fields["bibliography"] = "../../references.bib"
+        doc.append("## References\n\n::: {#refs}\n:::")
+    links = []
+    if index:
+        links.append(_lesson_sequence_link(col.lessons[index - 1], previous=True))
+    if index + 1 < len(col.lessons):
+        links.append(_lesson_sequence_link(col.lessons[index + 1], previous=False))
+    else:
+        links.append('<a rel="up" href="index.html">Return to course overview →</a>')
+    doc.append(
+        '```{=html}\n<nav class="kb-lesson-sequence" aria-label="Lesson sequence">'
+        + "".join(links) + "</nav>\n```"
+    )
+    fm = yaml.safe_dump(meta_fields, sort_keys=False, allow_unicode=True).strip()
+    return f"---\n{fm}\n---\n\n" + "\n\n".join(doc) + "\n"
+
+
+def _lesson_sequence_link(lesson: Lesson, *, previous: bool) -> str:
+    label, rel = ("← Previous", "prev") if previous else ("Next →", "next")
+    return (
+        f'<a rel="{rel}" href="{lesson_filename(lesson.id)}"><small>{label}</small>'
+        f'{html.escape(lesson.title)}</a>'
+    )
 
 
 def _file_mtime_date(path: Path) -> str | None:
@@ -939,28 +1132,29 @@ def _stage_notes_and_collections(
     """Stage all notes (.ipynb and .qmd/.md), collections, and their listing pages."""
     notes_by_id = {n.id: n for n in repo.notes}
     projects_by_id = {p.id: p for p in repo.projects}
-    project_lessons: dict[str, list[str]] = {}
-    for proj in repo.projects:
-        if proj.roadmap is None or proj.presentation is None:
-            continue
-        href = _entity_href("project", proj.id, from_kind="collection")
-        for item in proj.roadmap.milestones:
-            if item.lesson:
-                label = _md_inline_text(f"{proj.title}: {item.title}")
-                project_lessons.setdefault(item.lesson, []).append(
-                    f"- [{label}]({href}#milestone-{item.id})"
-                )
+    course_codes = authored_course_codes(repo.curriculum)
 
-    # Build reverse maps (collection memberships + project backlinks)
-    collections_for_note: dict[str, list[tuple[Collection, int]]] = {}
+    # Derive note backlinks from the course and reading-path manifests.
+    curriculum_for_note: dict[str, list[str]] = {}
+    lessons_for_note: dict[str, list[str]] = {}
+    reading_paths_for_note: dict[str, list[str]] = {}
     for col in repo.collections:
-        for pos, item in enumerate(col.items, start=1):
-            if item.kind == "note":
-                collections_for_note.setdefault(item.target_id, []).append((col, pos))
+        course_href = _entity_href("collection", col.id, from_kind="note", courses=course_codes)
+        lesson_titles = {lesson.id: lesson.title for lesson in col.lessons}
+        for item in col.items:
+            if item.kind != "note":
+                continue
+            label, href = col.title, course_href
+            links = curriculum_for_note if col.id in course_codes else reading_paths_for_note
+            if item.lesson and item.lesson in lesson_titles:
+                label += f" · {lesson_titles[item.lesson]}"
+                href = f"../../{lesson_page_path(col.id, item.lesson, course_codes)}"
+                links = lessons_for_note
+            links.setdefault(item.target_id, []).append(f"- [{_md_inline_text(label)}]({href})")
 
     projects_for_note: dict[str, list[Project]] = {}
     for proj in repo.projects:
-        if proj.presentation is None:
+        if proj.presentation is None and proj.featured:
             continue
         for nid in proj.notes:
             projects_for_note.setdefault(nid, []).append(proj)
@@ -1015,16 +1209,18 @@ def _stage_notes_and_collections(
             ]
             extra_sections.append("## Projects\n\n" + "\n".join(proj_links))
 
-        memberships = collections_for_note.get(note.id, [])
-        if memberships:
-            collection_links = [
-                f"- [{col.title}]({_entity_href('collection', col.id, from_kind='note')}) (item #{pos})"
-                for col, pos in memberships
-            ]
-            extra_sections.append("## Collections\n\n" + "\n".join(collection_links))
+        if curriculum_links := curriculum_for_note.get(note.id):
+            extra_sections.append("## Curriculum\n\n" + "\n".join(curriculum_links))
+        if reading_path_links := reading_paths_for_note.get(note.id):
+            extra_sections.append("## Reading paths\n\n" + "\n".join(reading_path_links))
 
         if has_bib and note.references and "{#refs}" not in note.body:
             extra_sections.append("## References\n\n::: {#refs}\n:::")
+
+        lesson_links = lessons_for_note.get(note.id, [])
+        lesson_nav = ""
+        if lesson_links:
+            lesson_nav = "**Used in lessons:**\n\n" + "\n".join(lesson_links) + "\n\n"
 
         if note.source_format == "ipynb":
             meta["execute"] = {"enabled": False}
@@ -1051,6 +1247,12 @@ def _stage_notes_and_collections(
                 md_text = resolve_wikilinks_for_presentation(md_text, repo, from_kind="note")
                 cell["source"] = _split_lines_keepends(md_text)
 
+            if lesson_nav:
+                cells.insert(1, {
+                    "cell_type": "markdown",
+                    "metadata": {},
+                    "source": _split_lines_keepends(lesson_nav),
+                })
             if extra_sections:
                 cells.append(
                     {
@@ -1067,6 +1269,8 @@ def _stage_notes_and_collections(
         else:
             body = _strip_leading_h1(note.body, note.title)
             body = resolve_wikilinks_for_presentation(body, repo, from_kind="note")
+            body = resolve_imported_note_links(body, note, repo, root)
+            body = lesson_nav + body
             if extra_sections:
                 body = body.rstrip() + "\n\n" + "\n\n".join(extra_sections) + "\n"
             fm = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).strip()
@@ -1112,6 +1316,7 @@ def _stage_notes_and_collections(
         "  id: notes-list\n"
         "  contents: notes.yaml\n"
         "  template: notes.ejs\n"
+        "  page-size: 8\n"
         "  categories: true\n"
         "  sort-ui: [date, title]\n"
         "  filter-ui: true\n"
@@ -1123,6 +1328,7 @@ def _stage_notes_and_collections(
     )
 
     # 2. Stage individual collections and the curriculum/collections index
+    navigation = _path_navigation(repo)
     project_cache_dates: dict[str, str | None] = {}
     for proj in repo.projects:
         _, _, latest_date = _check_required_stage_outputs(root, proj)
@@ -1130,25 +1336,19 @@ def _stage_notes_and_collections(
 
     note_titles = {n.id: n.title for n in repo.notes}
     project_titles = {p.id: p.title for p in repo.projects}
-    course_codes = {
-        entry.id: entry.code
-        for school in repo.curriculum.schools
-        for entry in school.courses
-        if not entry.is_outline
-    } if repo.curriculum is not None else {}
-
     collection_listings: list[dict[str, Any]] = []
     collection_cards_by_path: dict[str, str] = {}
     for col in repo.collections:
-        col_dir = stage_dir / "collections" / col.id
+        col_dir = (stage_dir / collection_page_path(col.id, course_codes)).parent
         col_dir.mkdir(parents=True, exist_ok=True)
+        for stale in col_dir.glob("lesson-*.qmd"):
+            stale.unlink()
 
         col_prose_for_cites = "\n\n".join(
             p
             for p in (
                 col.overview,
-                *(lesson.objective for lesson in col.lessons),
-                *(it.note for it in col.items),
+                *(it.note for it in col.items if it.lesson is None),
             )
             if p
         )
@@ -1161,18 +1361,30 @@ def _stage_notes_and_collections(
         }
         if col.tags:
             col_meta["categories"] = list(col.tags)
+        if course_code:
+            col_meta["aliases"] = [f"/collections/{col.id}/index.html"]
         if col.lessons:
-            col_meta.update({"body-classes": "kb-course-page", "page-layout": "full", "toc": False})
+            col_meta.update({
+                "body-classes": "kb-course-page",
+                "page-layout": "full",
+                "toc": False,
+                "html-math-method": "mathml",
+            })
         if col_has_citations:
             col_meta["bibliography"] = "../../references.bib"
         _attach_wikilink_meta(col_meta, _entry_wikilink_target("collection", col.id))
 
         further_rows: list[str] = []
-        materials: dict[str, list[tuple[str, str]]] = {}
+        lesson_notes: dict[str, list[tuple[str, str, str]]] = {}
+        project_materials: dict[str, list[tuple[str, str]]] = {}
         for idx, item in enumerate(col.items, start=1):
             if item.kind == "note" and item.target_id in notes_by_id:
                 target = notes_by_id[item.target_id]
                 href = _entity_href("note", item.target_id, from_kind="collection")
+                if item.lesson is not None:
+                    description = resolve_wikilinks_for_presentation(item.note, repo, from_kind="collection")
+                    lesson_notes.setdefault(item.lesson, []).append((href, target.title, description))
+                    continue
                 title_cell = f"[{_md_inline_text(target.title)}]({href})"
                 summary_raw = item.note or target.summary
                 last_mod = _note_last_modified(root, target)
@@ -1196,14 +1408,16 @@ def _stage_notes_and_collections(
                 summary_raw, repo, from_kind="collection"
             )
             if item.lesson is not None:
-                materials.setdefault(item.lesson, []).append((title_cell, summary_resolved))
+                project_materials.setdefault(item.lesson, []).append((title_cell, summary_resolved))
             else:
                 summary_cell = _escape_md_table_cell(summary_resolved) or "—"
                 further_rows.append(f"| {idx} | {_escape_md_table_cell(title_cell)} | {summary_cell} | {last_mod} |")
 
         body_sections: list[str] = []
-        if course_code:
-            body_sections.append("[← Curriculum](../../curriculum/index.html)")
+        if col.id in navigation:
+            body_sections.append(f"```{{=html}}\n{navigation[col.id][0]}\n```")
+        elif course_code:
+            body_sections.append("[← Curriculum](../index.html)")
         if col.overview:
             resolved_overview = resolve_wikilinks_for_presentation(
                 col.overview, repo, from_kind="collection"
@@ -1216,11 +1430,14 @@ def _stage_notes_and_collections(
                 if coverage := render_course_learning(learning_state, col.id):
                     body_sections.append(f"```{{=html}}\n{coverage}\n```")
             if col.lessons:
-                for idx, lesson in enumerate(col.lessons, start=1):
-                    if lesson.id == col.start and idx > 1:
-                        body_sections.append(f"[Suggested start: lesson {idx}](#lesson-{lesson.id}).")
-                        break
-                body_sections.append(_course_lesson_table(col, repo, materials, project_lessons, learning_state))
+                body_sections.append(_lesson_listing(col, learning_state))
+                for index, lesson in enumerate(col.lessons):
+                    source = col_dir / Path(lesson_filename(lesson.id)).with_suffix(".qmd")
+                    source.write_text(_lesson_page_qmd(
+                        col, index, repo, lesson_notes.get(lesson.id, []),
+                        project_materials.get(lesson.id, []), course_code=course_code,
+                        has_bib=has_bib, learning_state=learning_state,
+                    ), encoding="utf-8")
             else:
                 body_sections.append("_No lessons yet._")
             if further_rows:
@@ -1232,6 +1449,8 @@ def _stage_notes_and_collections(
         else:
             body_sections.append("## Content\n\n_No items yet._")
 
+        if col.id in navigation:
+            body_sections.append(f"```{{=html}}\n{navigation[col.id][1]}\n```")
         if col_has_citations and "{#refs}" not in col.overview:
             body_sections.append("## References\n\n::: {#refs}\n:::")
 
@@ -1262,7 +1481,7 @@ def _stage_notes_and_collections(
         curriculum_dir = stage_dir / "curriculum"
         curriculum_dir.mkdir(parents=True, exist_ok=True)
         (curriculum_dir / "index.qmd").write_text(
-            _curriculum_index_qmd(repo, note_titles, project_titles),
+            _curriculum_index_qmd(repo, note_titles, project_titles, learning_state),
             encoding="utf-8",
         )
         if learning_state is not None:
@@ -1480,6 +1699,12 @@ def render_project_showcase(
             f"Project '{project_id}' not found. Available projects: {available}."
         )
     if project.presentation is None:
+        if not project.featured:
+            output_html = paths.site_dir / "projects" / project.id / "source.html"
+            write_project_source_explorer(root, project, output_html)
+            if open_browser:
+                webbrowser.open(output_html.as_uri())
+            return RenderResult(mode="project", output_html=paths.rel(output_html), rendered_projects=[project.id])
         raise PresentationError(
             f"Project '{project_id}' does not define a 'presentation' section in project.yaml."
         )
@@ -1522,9 +1747,14 @@ def render_project_showcase(
 
     if project.roadmap is not None:
         related_courses = {item.lesson.split("/", 1)[0] for item in project.roadmap.milestones if item.lesson}
+        course_codes = authored_course_codes(repo.curriculum)
         for collection in repo.collections:
             if collection.id in related_courses:
-                _invoke_quarto(stage_dir, target=f"collections/{collection.id}/index.qmd", quiet=quiet)
+                target = Path(collection_page_path(collection.id, course_codes)).with_suffix(".qmd")
+                _invoke_quarto(stage_dir, target=target.as_posix(), quiet=quiet)
+                for lesson in collection.lessons:
+                    target = Path(lesson_page_path(collection.id, lesson.id, course_codes)).with_suffix(".qmd")
+                    _invoke_quarto(stage_dir, target=target.as_posix(), quiet=quiet)
     _invoke_quarto(stage_dir, target=f"projects/{project.id}/index.qmd", quiet=quiet)
 
     output_html = paths.site_dir / "projects" / project.id / "index.html"
@@ -1585,6 +1815,13 @@ def render_all_showcases(
 
     for project in repo.projects:
         if project.presentation is None:
+            if not project.featured:
+                project_dir = stage_dir / "projects" / project.id
+                project_dir.mkdir(parents=True, exist_ok=True)
+                fm = yaml.safe_dump({"title": project.title}, allow_unicode=True).strip()
+                (project_dir / "index.qmd").write_text(
+                    f"---\n{fm}\n---\n\n[Browse source files](source.html)\n", encoding="utf-8",
+                )
             continue
 
         missing, warnings, latest_date = _check_required_stage_outputs(root, project)
@@ -1633,10 +1870,13 @@ def render_all_showcases(
             entry["date"] = latest_date
         if thumb_rel:
             entry["image"] = f"../{thumb_rel}"
-        listing_entries.append(entry)
+        if project.featured:
+            listing_entries.append(entry)
 
     _stage_notes_and_collections(root, stage_dir, repo, has_bib=has_bib, learning_state=learning_state)
     _write_hub_files(stage_dir, repo, listing_entries, project_thumbnails, learning_state)
+    if paths.site_dir.exists():
+        shutil.rmtree(paths.site_dir)
     _invoke_quarto(stage_dir, target=None, quiet=quiet)
 
     hub_html = paths.site_dir / "index.html"
@@ -1646,7 +1886,7 @@ def render_all_showcases(
         )
 
     for project in repo.projects:
-        if project.presentation is not None:
+        if project.presentation is not None or not project.featured:
             write_project_source_explorer(
                 root,
                 project,

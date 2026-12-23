@@ -1,0 +1,375 @@
+---
+id: foundations-week-23
+title: F23. Parameter-Efficient Fine-Tuning in Practice (LoRA/QLoRA)
+status: active
+source_path: foundations/week23.md
+---
+# F23. Parameter-Efficient Fine-Tuning in Practice (LoRA/QLoRA)
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** F — Fine-Tuning and Evaluation
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+LoRA is the default way real teams adapt a model to a narrow task. This week
+starts Arc F by using it well in practice, via a standard library, rather than
+deriving it from scratch.
+
+## Abstract
+
+LoRA is the default way real teams adapt a model to a narrow task, and knowing
+how to use it well — not just derive it — is the practical skill this week
+targets. Using a standard PEFT library, a small open model is fine-tuned on a
+narrow task while sweeping rank and target-module choices, then compared against
+full fine-tuning on compute, memory, and quality under the same hardware budget.
+The resulting rank/quality/memory sweep table, paired with a before/after
+task-metric comparison, shows exactly when LoRA is enough and when it isn't.
+This is the practitioner's view of parameter-efficient fine-tuning; the
+from-scratch derivation of LoRA itself lives in
+[Course 4](../deep-learning/README.md).
+
+## Prerequisites
+
+- **Transformer internals** (Week 2): you need a working picture of the residual
+  stream and which linear projections live inside a decoder block — `q_proj`,
+  `k_proj`, `v_proj`, `o_proj` in attention, and `gate_proj`/`up_proj`/`down_proj`
+  in the MLP. LoRA is applied *to those specific matrices*, so "which target
+  modules" is a question you can only answer if you know what they are.
+- **Tokenization** (Week 3): you'll build a prompt/label mask for
+  instruction-style examples; knowing that tokens — not characters — are the unit
+  matters when you set `max_length` and mask the prompt out of the loss.
+- **Quantization** (Week 6): QLoRA loads the frozen base weights in 4-bit (NF4).
+  You implemented weight-only quantization by hand once; here you consume it
+  through a library, but the accuracy/memory intuition from that week is exactly
+  what tells you what to expect.
+- **General training-loop fluency**: you can already write a PyTorch train/val
+  loop, read a loss curve, and reason about optimizer state — that's assumed from
+  the course prerequisites, not re-taught here.
+- You do **not** need to have derived LoRA's update rule from first principles;
+  that's Course 2. This week you use a mature implementation (Hugging Face `peft`
+  + `transformers` + `bitsandbytes`) and spend your effort on *using it well*.
+
+## What LoRA actually does
+
+Full fine-tuning updates every weight matrix $W \in \mathbb{R}^{d \times k}$ by
+learning a dense update $\Delta W$ of the same shape, then serving $W + \Delta W$.
+That means you store gradients and optimizer state for *every* parameter — the
+part that blows up memory.
+
+LoRA freezes $W$ and constrains the update to be **low-rank**:
+
+$$
+W' = W + \Delta W = W + \frac{\alpha}{r}\, B A,
+\qquad
+B \in \mathbb{R}^{d \times r},\;
+A \in \mathbb{R}^{r \times k},\;
+r \ll \min(d, k)
+$$
+
+Only $A$ and $B$ are trainable. The number of trainable parameters per adapted
+matrix drops from $d \cdot k$ to $r\,(d + k)$. For a $d = k = 2048$ projection at
+rank $r = 8$ that is $\approx 4.2\text{M} \to 32.8\text{K}$ — a **~128×** reduction
+*for that matrix*. $A$ is typically initialized from a small random Gaussian and
+$B$ initialized to zero, so at step 0 $\Delta W = 0$ and the model is unchanged;
+training moves it away from the base smoothly.
+
+The scaling factor $\alpha/r$ decouples the *learning-rate-like* magnitude of the
+update from the *capacity* choice $r$. A useful mental rule: hold $\alpha / r$
+roughly constant as you sweep $r$, so a rank change is a capacity change, not a
+stealth learning-rate change. (Some libraries offer "rank-stabilized" LoRA which
+scales by $\alpha/\sqrt{r}$ instead — worth an ablation if you have budget.)
+
+Because $B A$ is just an additive term, after training you can **merge** it back:
+compute $W \leftarrow W + \frac{\alpha}{r} B A$ once and serve a plain model with
+*zero* inference overhead. Or keep adapters separate and hot-swap them — one base
+model, many task adapters. Both modes matter and you'll touch both.
+
+### Why the low-rank assumption is reasonable
+
+The empirical claim LoRA rests on is that the *update* needed to specialize a
+pretrained model to a narrow task has low "intrinsic rank" — even though the base
+weights are full-rank. You are not compressing the model; you are compressing the
+*delta*. This is exactly why LoRA works great for narrow adaptation and less well
+when you're trying to teach genuinely new broad capabilities — a tension your
+benchmark this week is designed to expose rather than assume.
+
+### QLoRA in one paragraph
+
+QLoRA = LoRA on top of a base model whose frozen weights are stored in **4-bit
+NormalFloat (NF4)** instead of fp16/bf16. The adapters $A, B$ stay in bf16 and
+receive gradients; the base weights are dequantized on the fly for each matmul but
+never updated. Add **double quantization** (quantize the quantization constants
+too) and **paged optimizer states** (spill optimizer memory to CPU on spikes), and
+a model that won't fit in 8 GB for full fine-tuning trains comfortably. The cost is
+some quality relative to fp16 LoRA — which, again, is a thing you'll *measure*, not
+take on faith.
+
+## What you're building
+
+A small, honest fine-tuning harness plus a sweep runner and an evaluator. The
+model is a ≤1–2B open decoder (e.g. a small instruct-tuned model in the
+0.5B–1.5B range); the task is one **narrow, checkable** task so that "quality" is a
+number, not a vibe. Good task choices:
+
+- **Structured extraction / formatting** — map free text to strict JSON; grade by
+  exact-match / schema-valid rate. Easy to score, clear failure signal.
+- **Classification-as-generation** — sentiment, intent, or topic; grade by label
+  accuracy against held-out labels.
+- **Constrained rewriting** — e.g. "convert to imperative style"; grade by a
+  cheap rule-based or embedding-similarity check.
+
+Pick one and commit — the point is a metric you trust, not task breadth.
+
+### File structure
+
+```
+week23-peft/
+├── README.md
+├── pyproject.toml               # deps: transformers, peft, bitsandbytes, datasets, accelerate, torch
+├── .env.example                 # only if you pull a gated model; NEVER commit .env
+├── configs/
+│   ├── base.yaml                # model id, task, seq len, eval settings
+│   ├── full_ft.yaml             # full fine-tuning baseline
+│   └── lora.yaml                # LoRA/QLoRA defaults (rank, alpha, targets, 4bit on/off)
+├── src/
+│   ├── data.py                  # load + format task into prompt/label pairs, mask prompt tokens
+│   ├── model.py                 # load base model (fp16 or NF4), attach LoRA, count params
+│   ├── train.py                 # one training run -> checkpoint + metrics.json
+│   ├── evaluate.py              # task metric on held-out set (before/after, any checkpoint)
+│   ├── sweep.py                 # orchestrate runs across rank x targets x method
+│   ├── profiling.py             # peak VRAM + wall-clock timing context managers
+│   └── report.py                # collect metrics.json -> sweep table (md/csv) + plots
+├── results/
+│   ├── runs/                    # one dir per run: config + metrics.json + logs
+│   └── report/                  # generated table + figures (the artifact)
+└── tests/
+    ├── test_data.py             # prompt masking + no label leakage
+    └── test_model.py            # trainable-param count matches the r(d+k) formula
+```
+
+### Key stub interfaces
+
+Signatures and shells only — you fill the bodies. Do not turn these into a
+finished implementation; the learning is in writing the `...`.
+
+```python
+# src/model.py
+from dataclasses import dataclass
+
+@dataclass
+class LoRASpec:
+    """A single point in the sweep."""
+    rank: int
+    alpha: int
+    target_modules: list[str]         # e.g. ["q_proj", "v_proj"] vs. attn+mlp
+    dropout: float = 0.0
+    use_4bit: bool = False            # False -> LoRA(fp16), True -> QLoRA(NF4)
+
+def load_base_model(model_id: str, *, use_4bit: bool):
+    """Load tokenizer + base model.
+
+    When use_4bit: configure NF4 + double quantization + compute dtype bf16,
+    then prepare the model for k-bit training. Otherwise load in fp16/bf16.
+    Return (model, tokenizer).
+    """
+    ...  # TODO: BitsAndBytesConfig branch, device_map, gradient checkpointing
+
+def attach_lora(model, spec: LoRASpec):
+    """Wrap `model` with a PEFT LoRA config built from `spec`. Return the
+    PEFT model. Must leave base weights frozen and only adapters trainable."""
+    ...  # TODO
+
+def count_trainable(model) -> tuple[int, int]:
+    """Return (trainable_params, total_params). Used to *verify* the
+    r*(d+k) accounting in tests, not just to print a number."""
+    ...
+```
+
+```python
+# src/data.py
+@dataclass
+class Example:
+    prompt: str
+    target: str
+
+def build_dataset(task: str, split: str) -> list[Example]:
+    """Load the narrow task and return prompt/target pairs for `split`."""
+    ...
+
+def to_features(ex: Example, tokenizer, max_length: int) -> dict:
+    """Tokenize prompt+target; return input_ids + a label mask that sets the
+    prompt tokens to -100 so loss is computed on the completion only.
+    Getting this mask wrong is the #1 silent bug this week — test it."""
+    ...  # TODO
+```
+
+```python
+# src/train.py
+@dataclass
+class TrainResult:
+    run_dir: str
+    method: str                        # "full" | "lora" | "qlora"
+    trainable_params: int
+    peak_vram_bytes: int
+    wall_clock_s: float
+    train_loss: float
+    eval_metric: float                 # task metric on held-out set
+
+def run_training(config: dict) -> TrainResult:
+    """One full run: load model, (optionally) attach LoRA, train under a fixed
+    token/step budget, profile peak VRAM + wall clock, evaluate, and dump
+    metrics.json into results/runs/<id>/. Return TrainResult."""
+    ...  # TODO: this is the spine — keep it deterministic (seed everything)
+```
+
+```python
+# src/profiling.py
+import contextlib
+
+@contextlib.contextmanager
+def track_peak_vram():
+    """Reset torch.cuda peak-memory stats on enter; yield a handle whose
+    .peak_bytes is populated on exit. CPU fallback: report 0 and warn."""
+    ...
+
+@contextlib.contextmanager
+def timed():
+    """Yield a handle whose .seconds is populated on exit (wall clock)."""
+    ...
+```
+
+```python
+# src/sweep.py
+def sweep(base_config: dict) -> list[TrainResult]:
+    """Cartesian product over method x rank x target_modules (plus the single
+    full-FT baseline), each pinned to the SAME token budget, seq length, and
+    seed so comparisons are fair. Return all TrainResults; report.py turns
+    them into the artifact."""
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Data + masking first.** Implement `build_dataset` and `to_features`, and
+   write `tests/test_data.py` before anything trains. Assert the prompt tokens are
+   `-100` and the target tokens are not, and that no target token leaks into the
+   prompt. A wrong mask makes everything downstream meaningless.
+2. **Load + attach + count.** Get `load_base_model` (fp16 path first), then
+   `attach_lora`, then `count_trainable`. In `tests/test_model.py`, assert the
+   trainable count equals $\sum_{\text{targets}} r\,(d_{\text{in}} + d_{\text{out}})$
+   for your chosen targets — this is your proof the adapter is wired where you
+   think it is.
+3. **One honest run.** Make `run_training` complete a single LoRA run end to end
+   with VRAM + timing captured and `metrics.json` written. Confirm the metric
+   *moves* from the before number.
+4. **Add the baselines.** Turn on the 4-bit path (QLoRA) and the full-FT config.
+   Full FT of even a 1B model may not fit in 8 GB — that's a *result*, not a
+   failure: record "OOM at this budget" as a data point and, if needed, drop to a
+   smaller base so full FT fits, keeping the comparison fair.
+5. **Sweep + report.** Run the grid, then `report.py` collects everything into the
+   table and plots. Keep runs cheap (small budget) — you want the *shape* of the
+   tradeoff, not a leaderboard model.
+
+Keep every run on the same seed, sequence length, token budget, and eval set. The
+only things that change across the sweep are `method`, `rank`, and
+`target_modules`. If more than that changes, the table lies.
+
+## Benchmarks — the rank/quality/memory sweep
+
+This is the checkable artifact. It has two parts.
+
+**Part 1 — sweep table.** One row per configuration, all under the same hardware
+and token budget:
+
+| method | rank $r$ | targets | trainable % | peak VRAM | wall-clock | eval metric |
+| ------ | -------- | ------- | ----------- | --------- | ---------- | ----------- |
+| base (no FT) | — | — | 0 | — | — | (before) |
+| full FT | — | all | 100% | (highest) | … | … |
+| LoRA | 4 | attn only | ~0.1% | (low) | … | … |
+| LoRA | 8 | attn only | … | … | … | … |
+| LoRA | 16 | attn+mlp | … | … | … | … |
+| QLoRA | 8 | attn+mlp | … | (lowest) | … | … |
+
+Sweep at least: rank $\in \{4, 8, 16\}$; targets $\in \{$attention-only,
+attention+MLP$\}$; method $\in \{$LoRA(fp16), QLoRA(NF4)$\}$; plus the full-FT and
+no-FT reference rows.
+
+**Part 2 — before/after task metric.** The same held-out metric on the base model
+vs. the best adapter, reported plainly (e.g. exact-match/JSON-valid rate, or label
+accuracy) with a couple of concrete transcript examples.
+
+**Expected shape of the result** (predict before you run — then check):
+
+- Peak VRAM: QLoRA $<$ LoRA $\ll$ full FT. LoRA removes gradient + optimizer state
+  for the frozen weights; QLoRA additionally shrinks the frozen weights ~4×.
+- Quality vs. rank: rises then **plateaus** — most of the gain is captured by small
+  $r$; higher $r$ mostly buys memory, not accuracy, on a narrow task.
+- Targets: attention+MLP usually beats attention-only, but by a smaller margin than
+  people expect — quantify it rather than assuming.
+- LoRA vs. QLoRA quality: a small gap in QLoRA's favor on memory, a small gap in
+  LoRA's favor on the metric. The interesting cell is where QLoRA's memory win lets
+  you fit a *larger* base or *higher* rank that more than pays back the quantization
+  loss.
+- Full FT: best or near-best metric, worst memory — often *infeasible* at 8 GB,
+  which is precisely the point the whole PEFT field exists to make.
+
+Optionally add a **loss-vs-step** plot per method and a **quality-vs-trainable-%**
+scatter to make the "diminishing returns of rank" visible at a glance.
+
+## How to run and test it
+
+- **Determinism**: seed Python, NumPy, and torch; fix the eval set; log the exact
+  config into each run dir. Report the metric on a held-out split the model never
+  trained on.
+- **Fairness harness**: a single entry point runs the whole sweep with shared
+  budget; `report.py` regenerates the table/plots from `results/runs/` so the
+  artifact is reproducible from raw metrics, not hand-typed.
+- **Tests to keep**: label-masking test (no leakage, prompt is `-100`); trainable
+  param-count test (matches the $r(d+k)$ formula); a smoke test that a 1-step run
+  writes a valid `metrics.json`.
+- **Sanity checks**: trainable % should be a fraction of a percent for LoRA;
+  merging an adapter then evaluating should reproduce the unmerged adapter's metric
+  (proves the merge math); QLoRA peak VRAM should sit clearly below fp16 LoRA.
+
+## Security & hygiene
+
+- If the base model is gated, the access token goes in `.env` (provide a committed
+  `.env.example` with the key name only) and is read from the environment — never
+  hard-coded, never committed. Add `.env` to `.gitignore`.
+- Treat any dataset you didn't author as untrusted input: validate/normalize
+  fields before formatting them into prompts, and cap sequence length so a
+  pathological example can't blow up memory.
+- This week trains and evaluates a local model — no network service is exposed and
+  no untrusted model output is executed, so the guardrails/sandboxing concerns from
+  the productionization arc don't apply here beyond secret hygiene.
+
+## Hardware, cost & subscriptions
+
+- **GPU**: a single consumer GPU with **8 GB VRAM+**, or a **free Colab T4** or a
+  **RunPod/Lambda/Vast.ai spot instance** (~$0.20–$0.40/hr for an A4000/3090-class
+  card). A ≤1–2B base with LoRA/QLoRA is the entire point — no multi-GPU node, no
+  large model. CPU-only can *run* the code path for debugging but is too slow for
+  the real sweep; borrow a free/cheap GPU for the benchmark itself.
+- **Cost**: **a few dollars at most**, and $0 if you use local hardware or Colab's
+  free tier. Keep token budgets small — you're measuring the *shape* of the
+  tradeoff, not training a production model.
+- **Subscriptions / API keys**: **none required.** This week trains and evaluates
+  its own model, so no hosted LLM API (OpenAI/Anthropic/etc.) is needed. The only
+  possible credential is a model-hub token if you pick a gated base — handled via
+  `.env` as above.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Hugging Face / PEFT training script, VRAM monitor, and rank-sweep comparison table.
+- **Inspect or write yourself:** LoRA weight math ($W' = W + \frac{\alpha}{r} B A$, zero-init $B$, Gaussian-init $A$), target-module selection (`q_proj, v_proj` vs. all linear layers including MLP), and QLoRA 4-bit base + BF16 adapters.
+- **Break on purpose:** Apply LoRA *only* to `q_proj, v_proj` vs. all linear layers (`q,k,v,o,gate,up,down`) at matched parameter budget — observe why targeting MLP layers often matters more than cranking rank $r$.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Sebastian Raschka, [*Practical Tips for Finetuning LLMs Using LoRA*](https://magazine.sebastianraschka.com/p/practical-tips-for-finetuning-llms) — empirically grounded guide to rank, alpha, and target modules.
+- Biderman et al., *LoRA Learns Less and Forgets Less* (summary blog posts).
+
+**Canonical paper / spec (optional 10-min check):**
+- Hu et al. (2021), [*LoRA: Low-Rank Adaptation of Large Language Models*](https://arxiv.org/abs/2106.09685) — Figure 1 & Table 5 (rank sensitivity).

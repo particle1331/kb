@@ -1,0 +1,445 @@
+---
+id: optional-electives-week-101
+title: MISC1. Continuous Batching Scheduler
+status: active
+source_path: optional_electives/week101.md
+---
+# MISC1. Continuous Batching Scheduler
+
+- **Course:** [Foundations of AI Engineering](../foundations/README.md)
+- **Arc:** B — Inference Internals
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** This full scheduler implementation is outside the 99-build core. The core
+> serving lesson uses a supplied bounded scheduler and an established model server.
+
+## Overview
+
+Continuous batching is the single largest throughput lever in production LLM
+serving, and it is invisible if the only interface you've ever used is a hosted
+API. This week opens Arc B (Inference Internals) by turning last week's decoding
+loop into a real mini inference server.
+
+## Abstract
+
+Continuous batching is the single largest throughput lever in production LLM
+serving, and it is invisible if the only interface you've ever used is a hosted
+API. This week extends the Week 4 cached-decoding loop into a mini inference
+server that batches concurrent requests of different lengths into one forward
+pass per step, admitting new requests as others complete rather than waiting for
+a batch boundary, and reuses the KV entries of a shared prompt prefix across
+requests (prefix caching) so a common system prompt is encoded once rather than
+re-prefilled per call. A throughput benchmark under a synthetic mixed-length request
+load shows continuous batching's throughput advantage over static batching
+directly. The result demystifies the core trick behind serving frameworks like
+vLLM, TGI, and SGLang — after this week, their benchmark numbers are no longer a
+black box.
+
+## Prerequisites
+
+- **Week 4 (Naive vs. KV-Cached Decoding)** — conceptually required. You must
+  already understand, and be able to re-derive, the per-request KV cache: a
+  prefill pass that encodes the prompt once, then a decode loop where each new
+  token appends one row of keys/values and attends over the whole cache. This
+  week is *many* of those decode loops interleaved into one forward pass, so if
+  the single-request cache still feels magic, rebuild it first.
+- **Week 1–2 (attention, the transformer block)** — you should know why attention
+  is the only sublayer that mixes across sequence positions (hence the only place
+  batching different sequences together is subtle) and why everything else (MLP,
+  norms) is trivially per-token.
+- **Async Python** — `asyncio` (tasks, queues, `await`, cancellation) at a working
+  level. The scheduler is an event loop; requests arrive concurrently and must be
+  served without blocking each other. No prior serving-framework experience is
+  assumed or wanted — the point is to build the thing those frameworks hide.
+- **Comfort with a small HF model** — loading a ≤1–2B decoder-only model
+  (`transformers`) and reaching into its forward pass to pass and receive a
+  `past_key_values`-style cache. You do not need to train anything.
+
+## What you are building
+
+A single-node, single-model **inference server** that accepts many concurrent
+generation requests and serves them through one continuously-rebatched decode
+loop. Concretely, three things that a naive `for request in requests: generate()`
+server does *not* do:
+
+1. **Iteration-level scheduling.** The unit of scheduling is one decode *step*,
+   not one *request*. At every step the scheduler decides which in-flight
+   requests run in the batch, admits waiting requests the moment there is room,
+   and retires finished ones — instead of freezing the batch membership until the
+   slowest request in it completes.
+2. **A ragged KV cache** that holds many sequences of *different* lengths in one
+   physical buffer, so a single batched forward pass advances all of them by one
+   token.
+3. **Prefix caching.** A prompt prefix shared across requests (the classic case: a
+   long system prompt) is prefilled and stored *once*; new requests sharing it
+   start decoding from that cached state instead of re-encoding it.
+
+The deliverable is a service (HTTP + an internal scheduler) plus a benchmark
+harness that measures it against a static-batching baseline you also build.
+
+### The core problem, stated precisely
+
+Give each request $i$ a prompt length $p_i$ and an output length $o_i$. Decoding
+is autoregressive, so request $i$ needs $o_i$ sequential decode steps; you cannot
+compute token $t{+}1$ before token $t$. The only freedom you have is *which
+requests share a forward pass at each step*.
+
+**Static batching** picks a batch, runs it until every member finishes, then
+starts the next batch. Its cost is dominated by the longest member: a batch of
+size $B$ runs for $\max_i o_i$ steps regardless of how early the short requests
+finished. Every finished-but-still-batched slot is wasted compute. If output
+lengths in a batch are drawn from a distribution with mean $\mu$ and max $M$, the
+fraction of slot-steps wasted is roughly
+
+$$
+w_{\text{static}} \;=\; 1 - \frac{\sum_i o_i}{B \cdot \max_i o_i} \;\approx\; 1 - \frac{\mu}{M},
+$$
+
+which for heavy-tailed output-length distributions (very common in chat) is
+large — you routinely waste half your GPU on padding a full batch to its slowest
+member.
+
+**Continuous batching** removes that waste by refilling a slot the instant it
+frees. A finished request leaves; a waiting request takes its place *at the next
+step*, mid-flight. In steady state the batch stays near its capacity $B$ and the
+wasted fraction collapses toward zero. The throughput ceiling becomes the
+hardware's, not the batch's worst-case member:
+
+$$
+\text{throughput} \;=\; \frac{\text{tokens generated}}{\text{wall-clock time}}
+\;\longrightarrow\; \frac{B_{\text{eff}}}{t_{\text{step}}},
+$$
+
+where $B_{\text{eff}}$ is the *average* number of live sequences per step (kept
+high by continuous admission) and $t_{\text{step}}$ is the time for one batched
+forward pass. Your whole job is to keep $B_{\text{eff}}$ near capacity without
+letting $t_{\text{step}}$ blow up.
+
+### Why the KV cache makes this non-trivial
+
+Because each sequence has its own length, the keys/values you must attend over at
+a given step differ per sequence. Two workable memory layouts, in increasing
+order of realism:
+
+- **Ragged / left-padded dense cache.** Keep one big tensor of shape
+  $(B, H, L_{\max}, d)$ and track a per-row valid length plus an attention mask so
+  each row only attends over its own tokens. Simple to implement; wastes memory on
+  padding and forces a fixed $L_{\max}$. Good enough to see the throughput win.
+- **Paged KV cache (vLLM's PagedAttention idea).** Chop the cache into
+  fixed-size *blocks* and keep a per-sequence *block table* mapping logical
+  positions to physical blocks. Sequences grow by allocating new blocks from a
+  shared pool; there is no per-sequence padding and no fixed max length, and —
+  crucially — **prefix sharing becomes trivial**: two requests with the same
+  prefix point their block tables at the *same* physical blocks for that prefix.
+
+Build the ragged version first to get correctness and a working benchmark, then
+(if time allows within the week's budget) upgrade to paging to make prefix caching
+clean and memory bounded. Fragmentation math for the paged design: with block size
+$b$ tokens, a sequence of length $L$ wastes at most $b-1$ tokens of KV memory
+(internal fragmentation in its last block), so relative waste is $\le (b-1)/L$ —
+you trade a little padding for the freedom to pack arbitrary-length sequences.
+
+### Prefix caching
+
+Let a set of requests share a common prompt prefix $s$ of length $|s|$. Prefilling
+$s$ costs one forward pass over $|s|$ tokens. Naively, $N$ requests pay
+$N\cdot|s|$ prefill tokens; with prefix caching they pay $|s|$ once plus their own
+suffixes. The prefill saving is
+
+$$
+\Delta_{\text{prefill}} \;=\; (N-1)\cdot|s| \quad\text{tokens of compute avoided.}
+$$
+
+Correctness condition: cached KV for prefix $s$ is reusable by any request whose
+tokens are identical up to position $|s|$ **and** whose positional encoding for
+those positions matches (they will, since the prefix starts at position 0). Hash
+the prefix token-id sequence to a cache key; on a hit, seed the new request's
+block table (or copy the KV rows) from the cached entry and begin decoding at
+position $|s|$.
+
+## Project layout
+
+A suggested tree — build these files yourself; the repo ships none of them.
+
+```
+week05-continuous-batching/
+├── README.md
+├── pyproject.toml               # deps: torch, transformers, fastapi, uvicorn, httpx, numpy
+├── .env.example                 # MODEL_ID, MAX_BATCH, MAX_KV_TOKENS, BLOCK_SIZE, DEVICE
+├── Dockerfile
+├── docker-compose.yml           # the server as a real service
+├── src/
+│   └── microserve/
+│       ├── model.py             # load HF model; expose prefill() + decode_step()
+│       ├── kv_cache.py          # ragged (then paged) KV store + block table
+│       ├── request.py           # Request / SequenceState dataclasses
+│       ├── scheduler.py         # the heart: iteration-level admit/evict loop
+│       ├── prefix_cache.py      # hash(prefix) -> cached KV / block ids
+│       ├── engine.py            # ties model + cache + scheduler into a run loop
+│       ├── server.py            # FastAPI: POST /generate (+ optional streaming)
+│       └── sampling.py          # greedy / temperature sampling per row
+├── baselines/
+│   └── static_batch.py          # the batch-until-all-done comparison server
+└── bench/
+    ├── workload.py              # synthetic mixed-length request generator
+    ├── run_bench.py             # drives load, records per-request metrics
+    └── plot.py                  # throughput + latency curves, ablation tables
+```
+
+## Key interfaces (stubs — fill the bodies yourself)
+
+Signatures and shells only. The whole learning value is in writing the `...`
+bodies; do not go looking for a finished scheduler.
+
+```python
+# request.py
+from dataclasses import dataclass, field
+from enum import Enum, auto
+
+class Phase(Enum):
+    WAITING = auto()   # admitted to the server, not yet in the running batch
+    PREFILL = auto()   # needs its prompt encoded
+    DECODE  = auto()   # generating one token per step
+    DONE    = auto()
+
+@dataclass
+class SequenceState:
+    req_id: str
+    prompt_ids: list[int]
+    max_new_tokens: int
+    temperature: float = 0.0
+    # --- runtime, mutated by the scheduler ---
+    phase: Phase = Phase.WAITING
+    generated: list[int] = field(default_factory=list)
+    block_ids: list[int] = field(default_factory=list)  # paged cache; empty for ragged
+    cache_len: int = 0                                   # valid KV length so far
+
+    def is_finished(self, eos_id: int) -> bool:
+        """True when max_new_tokens hit or last token == eos_id."""
+        ...
+```
+
+```python
+# kv_cache.py
+import torch
+
+class KVCache:
+    """Physical KV storage shared by all live sequences.
+
+    Start with a ragged/left-padded implementation of shape
+    (max_seqs, n_layers, 2, n_heads, max_len, head_dim); upgrade to paged blocks
+    once the ragged version passes correctness tests.
+    """
+    def __init__(self, capacity_tokens: int, block_size: int, ...):
+        ...
+
+    def allocate(self, seq: "SequenceState", n_tokens: int) -> None:
+        """Reserve room for n_tokens more KV entries; raise if the pool is full."""
+        ...  # TODO: signal the scheduler to preempt/evict instead of raising in prod
+
+    def free(self, seq: "SequenceState") -> None:
+        """Return this sequence's blocks/rows to the pool."""
+        ...
+
+    def gather_for_step(self, batch: list["SequenceState"]) -> "BatchedKV":
+        """Assemble the (padded or paged) K/V + attention mask for one forward pass."""
+        ...
+```
+
+```python
+# model.py
+class ModelRunner:
+    """Thin wrapper over a HF decoder-only model exposing exactly two ops."""
+    def prefill(self, seqs: list["SequenceState"], cache: "KVCache") -> torch.Tensor:
+        """Encode each prompt (respecting prefix-cache hits), write KV, return the
+        logits for each sequence's last prompt position. One batched pass."""
+        ...
+
+    def decode_step(self, batch: list["SequenceState"], cache: "KVCache") -> torch.Tensor:
+        """One batched forward pass over the *last* token of every DECODE-phase
+        sequence, attending over each one's own KV. Returns next-token logits
+        of shape (len(batch), vocab)."""
+        ...
+```
+
+```python
+# scheduler.py
+class Scheduler:
+    """Iteration-level scheduler: decides batch membership every step."""
+    def __init__(self, max_batch: int, cache: "KVCache"):
+        self.waiting: list[SequenceState] = []
+        self.running: list[SequenceState] = []
+        ...
+
+    def add_request(self, seq: SequenceState) -> None:
+        """Enqueue a newly arrived request (WAITING)."""
+        ...
+
+    def schedule(self) -> list[SequenceState]:
+        """Return the sequences that will run *this* step.
+        Admit WAITING requests while batch < max_batch and KV budget allows;
+        keep DECODE requests; move retired ones to DONE and free their KV.
+        This is the method the whole week lives or dies on."""
+        ...  # TODO: admission policy (FCFS is fine to start), KV-pressure preemption
+
+    def retire(self, batch: list[SequenceState], eos_id: int) -> list[SequenceState]:
+        """Drop finished sequences, free their cache, return completed ones."""
+        ...
+```
+
+```python
+# engine.py
+class Engine:
+    async def run_forever(self) -> None:
+        """The server's beating heart:
+          while there is work:
+            batch = scheduler.schedule()
+            prefill the PREFILL-phase members (with prefix-cache reuse)
+            logits = model.decode_step(decode-phase members)
+            sample next tokens, append, update cache_len
+            completed = scheduler.retire(batch)
+            resolve each completed request's future / close its stream
+        Yields to the asyncio loop so /generate handlers stay responsive."""
+        ...
+```
+
+```python
+# prefix_cache.py
+class PrefixCache:
+    def key(self, prompt_ids: list[int]) -> int:
+        """Stable hash of the (longest matching) shared prefix token ids."""
+        ...
+    def lookup(self, prompt_ids: list[int]) -> "PrefixHit | None":
+        """Return cached block ids / KV length for a matching prefix, or None."""
+        ...
+    def insert(self, prompt_ids: list[int], seq: "SequenceState") -> None:
+        """Record this sequence's prefix KV so later requests can reuse it."""
+        ...
+```
+
+## Build path (milestones)
+
+Work in vertical slices — keep something runnable at every step.
+
+1. **Single-request baseline.** Port Week 4: `prefill` + a `decode_step` loop for
+   *one* request through `ModelRunner` and a trivial one-row cache. Confirm
+   generations match a reference `model.generate()`. This is your correctness
+   oracle for everything that follows.
+2. **Static batching baseline (`baselines/static_batch.py`).** Batch $B$
+   fixed-membership requests, left-pad, run until all finish. This is the number
+   you must beat and the second half of your benchmark.
+3. **Ragged multi-sequence cache.** Make `KVCache` hold $B$ sequences of
+   different lengths with a per-row valid length + mask. Verify batched decode of
+   mixed-length sequences equals running each alone.
+4. **Iteration-level scheduler.** Implement `schedule()`/`retire()` so finished
+   requests leave and waiting ones are admitted mid-flight. Now measure: this is
+   where the throughput win appears.
+5. **Prefix caching.** Add `PrefixCache`; make requests sharing a system prompt
+   skip re-prefilling it. Measure prefill tokens avoided.
+6. **(Stretch) Paged KV cache.** Replace the ragged buffer with fixed-size blocks
+   + block tables. This makes prefix sharing a pointer operation and bounds memory
+   fragmentation to $\le (b-1)/L$.
+7. **Serve it.** Wrap the engine in FastAPI (`POST /generate`, optionally
+   token-streaming), run it under Docker so it's a real service, and point the
+   benchmark client at the HTTP endpoint.
+
+## Checkable artifact — Throughput Benchmark & Ablation
+
+The claim to demonstrate is the abstract's: *continuous batching beats static
+batching on throughput under mixed-length load*. Build `bench/` to prove it.
+
+**Workload.** Generate synthetic requests with:
+- prompt lengths drawn from a spread (e.g. 32–512 tokens),
+- output lengths drawn from a **heavy-tailed** distribution (e.g. lognormal, mean
+  ~128, tail to ~1024) — the skew is what static batching handles badly,
+- a configurable arrival process (a fixed pool for max-throughput; Poisson
+  arrivals at rate $\lambda$ for the latency curve),
+- a *shared system-prompt* fraction $f$ of requests carrying an identical long
+  prefix, to exercise prefix caching.
+
+Fix the seed so the request stream is identical across the systems you compare.
+
+**Systems compared.** (a) static batching, (b) continuous batching, (c)
+continuous batching **+** prefix caching.
+
+**Metrics per run.**
+- **Throughput** — total output tokens ÷ wall-clock seconds (the headline number).
+- **Latency** — per-request end-to-end, reported as p50 / p95 / p99; and
+  **time-to-first-token** separately, since prefix caching should move it.
+- **GPU utilization proxy** — mean live sequences per step ($B_{\text{eff}}$) and
+  the wasted-slot fraction $w$; these *explain* the throughput number.
+- **Prefill tokens processed** — to quantify $\Delta_{\text{prefill}}$ from prefix
+  caching.
+
+**Expected shape of the result** (yours will differ in magnitude):
+
+| System | Throughput (tok/s) | p50 lat (s) | p99 lat (s) | mean $B_{\text{eff}}$ | prefill tokens |
+| --- | --- | --- | --- | --- | --- |
+| Static batching | baseline | — | high (tail-dominated) | ≈ low | $N\cdot\lvert s\rvert$ |
+| Continuous | **↑↑** vs static | ≈ lower | **much lower** p99 | ≈ near capacity | $N\cdot\lvert s\rvert$ |
+| Continuous + prefix | ↑ again (when $f$ high) | lower TTFT | ≈ | ≈ | $\approx\lvert s\rvert$ |
+
+Plus two plots: **throughput vs. offered load** (continuous saturates higher and
+degrades more gracefully), and a **latency CDF** (static's long tail from
+head-of-line blocking vs. continuous's tighter distribution). A short results
+paragraph should state the measured speedup and tie it back to the wasted-slot
+fraction $w$ — i.e. *why* the win is the size it is. That written explanation, not
+just the number, is the deliverable.
+
+An **ablation** completes it: sweep `max_batch` and the output-length tail
+heaviness, and toggle prefix caching on/off at a couple of shared-prefix fractions
+$f$. The expected story: the continuous-vs-static gap widens as the output-length
+tail gets heavier, and the prefix-cache win grows with $f$ and with prefix length
+$|s|$.
+
+## Running and testing
+
+- **Correctness first.** A pytest suite should assert that batched mixed-length
+  decoding produces token-identical output to decoding each request alone (greedy
+  sampling makes this deterministic), and that a prefix-cache hit yields the same
+  tokens as a cold request. Correctness is easy to lose while chasing throughput;
+  gate the benchmark on these tests passing.
+- **Run the service.** `docker compose up` starts the server; the benchmark client
+  (`bench/run_bench.py`) drives it over HTTP with the synthetic workload and writes
+  a metrics CSV that `plot.py` turns into the table and figures above.
+- **Determinism.** Seed the workload generator and pin sampling to greedy for the
+  correctness runs; only introduce temperature for throughput runs where exact
+  tokens don't matter.
+- **Sanity of the numbers.** If continuous batching *doesn't* beat static, suspect:
+  the batch never actually refills (admission logic), the forward pass is
+  serialized per sequence instead of truly batched, or $t_{\text{step}}$ is
+  dominated by Python overhead rather than the GPU — profile one decode step before
+  trusting any throughput figure.
+
+## Security & operational notes
+
+- This is a network service that runs a model on caller-supplied input. Even
+  though it only generates text, treat request handling defensively: **bound
+  `max_new_tokens`, prompt length, and concurrent requests** so a single caller
+  can't exhaust KV memory or wedge the scheduler (KV-pressure preemption is the
+  in-engine backstop; request-size limits are the front-door one).
+- **Never commit secrets.** The model id / any provider token lives in `.env`;
+  commit only `.env.example`. Nothing here should require a hosted key — a local
+  HF model is the intended path.
+- If you add streaming, make sure a **client disconnect actually frees the
+  sequence** (cancel its future, `free()` its KV) rather than letting an abandoned
+  generation keep consuming a batch slot — the same cancellation discipline Week 19
+  will make its whole subject.
+
+## Hardware, cost & subscriptions
+
+- **GPU recommended, not mandatory.** A single consumer GPU (≥8 GB VRAM) or a
+  free/cheap cloud GPU (Colab free tier, or a RunPod/Vast spot instance at
+  ~\$0.20–0.40/hr) makes the throughput numbers meaningful under mixed-length load.
+  A ≤1–2B decoder-only model is the intended size — small by design.
+- **CPU is fine for correctness.** You can develop and pass the correctness tests
+  CPU-only; the *relative* static-vs-continuous story still shows up on CPU, just
+  at lower absolute throughput. Reserve GPU time for the final benchmark runs to
+  keep cost at effectively \$0.
+- **Docker recommended** so the server runs as a real service (matching the rest
+  of Arc B and the productionization arc) rather than an in-process script. Docker
+  Compose optional here — a single container is enough this week.
+- **No hosted LLM API key needed.** Everything runs against a local open model;
+  total added cost for the week is \$0 on local/free-tier hardware, a few dollars
+  at most if you rent a GPU for the benchmark.

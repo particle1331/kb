@@ -1,0 +1,90 @@
+---
+id: ai-apps-week-24
+title: AI24. Structured Extraction, Document Intelligence & Knowledge Graphs vs.
+  Vector RAG
+status: active
+source_path: ai-apps/week24.md
+---
+# AI24. Structured Extraction, Document Intelligence & Knowledge Graphs vs. Vector RAG
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Vector RAG has a dirty secret: **it is great at local semantic lookup ("what does policy X say?") and terrible at aggregation, exact filtering, cross-document joins, and global sensemaking ("which 14 vendors had expired insurance AND spend >$50K across Q1–Q4 contracts?")**. Many production AI failures happen because teams try to force relational or graph-shaped questions through top-$k$ cosine similarity chunks! This week compares three distinct document-intelligence patterns on the exact same messy multi-document corpus: **(1) Hybrid Vector RAG**, **(2) Offline Schema-Driven Structured Extraction → SQL**, and **(3) Entity-Relation Knowledge Graph + Community Retrieval (GraphRAG)** — producing a clear, measured decision matrix for which representation wins on which query family.
+
+## Prerequisites
+
+- [Week 1 (Constrained Decoding)](week01.md), [Week 3 (Layout-Aware Chunking)](week03.md), and [Foundations Week 15–16 (Hybrid Search & RAG)](../foundations/week15.md) conceptually.
+- Basic SQL (`JOIN`, `GROUP BY`, `WHERE`) from [Foundations Week 34](../foundations/week34.md).
+
+## Concepts and theory
+
+### 1. Why Top-$k$ Vector Retrieval Fundamentally Fails on Three Query Classes
+
+Suppose you index 500 vendor contracts or clinical notes into chunks and retrieve the top $k=10$ chunks per query. Notice what top-$k$ similarity **cannot** do reliably, no matter how good your embedding model is:
+
+1. **Exhaustive Counting & Aggregation:** *"How many contracts renew in Q3 with an auto-renewal clause?"* — If 23 contracts match, top-10 retrieval structurally guarantees you miss at least 13 of them!
+2. **Multi-Hop Relational Joins:** *"Which projects depend on a vendor whose parent company was acquired in 2025?"* — No single chunk contains both the project–vendor link and the vendor–acquisition link.
+3. **Global Thematic Synthesis:** *"What are the top 5 recurring risk themes across all 500 customer escalation reports?"* — Vector search pulls a handful of arbitrary local chunks instead of summarizing the whole corpus.
+
+### 2. Pattern A — Offline Structured Extraction → Deterministic SQL (The Underrated Powerhouse)
+
+Whenever queries involve **known fields, numeric ranges, dates, counts, or exact joins**, move the LLM work **offline to ingestion time**:
+- Define a strict typed schema (Pydantic / JSON Schema + constrained decoding from [Week 1](week01.md)) with **evidence spans** (every extracted field must carry the exact source quote & page/char offset so extraction is auditable!).
+- Run an extraction + validation pipeline once per document (with confidence checks & human review for low-confidence fields) and store the clean records in PostgreSQL/SQLite.
+- At query time, answer aggregations and joins with **deterministic SQL** (or validated text-to-SQL over a strict read-only view) — 100% recall, millisecond latency, zero top-$k$ truncation!
+
+**Contextual & Parent-Child Chunking (upgrading plain RAG):** When you *do* need unstructured text retrieval, two cheap indexing upgrades consistently beat raw chunks: (a) **Contextual Retrieval** (prepend a short document/section context header to each chunk before embedding & BM25 indexing so pronouns and isolated table rows don't lose meaning), and (b) **Parent-Child / Small-to-Big Retrieval** (embed small sharp sentences/paragraphs for matching, return the surrounding full section to the LLM).
+
+### 3. Pattern B — Entity-Relation Knowledge Graphs (GraphRAG)
+
+When relationships are **open-ended or multi-hop across many documents** without a fixed relational schema:
+1. Extract `(subject_entity, relation, object_entity, provenance_chunk_id)` triples across documents and run **entity resolution** (deduplicating `"Acme Corp"`, `"ACME"`, and `"Acme Corporation"` — the hardest, most overlooked step in every graph pipeline!).
+2. For **multi-hop local queries**, traverse $1\text{–}2$ graph hops from matched seed entities and assemble the provenance chunks.
+3. For **global thematic queries**, partition the graph into dense communities (e.g. Leiden clustering), pre-summarize each community offline, and map-reduce over community summaries at query time!
+
+**The honest cost warning:** Graph extraction + entity resolution is **10–50× more expensive at ingestion time** than plain embeddings and fragile if entity resolution merges wrong nodes or fails to merge duplicates. Never reach for GraphRAG when Hybrid RAG or Structured Extraction + SQL solves the query!
+
+## What you will build & measure
+
+Construct a clean synthetic corpus of **60 interconnected business documents** (e.g., 30 vendor contracts, 15 incident reports, 15 corporate-ownership/org memos — with deliberate alias variations like `"Northwind"` vs `"Northwind Logistics LLC"`) and **30 labeled evaluation questions** split evenly across 3 query families:
+- **10 Local Factoid questions** (*"What is the SLA penalty clause in Vendor X's contract?"*)
+- **10 Aggregation / Exact-Filter questions** (*"Total annual spend across active contracts renewing before July with SOC2 = false?"*)
+- **10 Multi-Hop / Global Synthesis questions** (*"Which active products rely on a subcontractor owned by Holding Co Y?"* / *"Top recurring root causes across all Q4 incidents?"*)
+
+Build and benchmark all three pipelines on the exact same 30 questions:
+1. **Baseline:** Hybrid BM25 + Dense Vector RAG (top-$k=8$) with and without **Contextual Chunk Headers**.
+2. **Structured Extraction → SQLite:** Schema-validated extraction with mandatory provenance quotes + SQL execution.
+3. **Lightweight Knowledge Graph (`networkx` / SQLite edge table):** Entity-relation extraction + alias resolution + 2-hop traversal / community summary.
+
+## Checkable artifacts
+
+- **3×3 Query-Family Matrix (`retrieval_paradigm_matrix.csv`):** Accuracy / exact-match / recall broken down by `(Local Factoid, Aggregation, Multi-Hop/Global) × (Hybrid RAG, Extraction+SQL, Knowledge Graph)` alongside **ingestion cost/time** and **query latency/cost**.
+- **Entity-resolution ablation (`entity_resolution_ablation.md`):** Multi-hop recall *with* vs. *without* entity alias deduplication — exposing why naive graph extraction breaks silently on real text.
+- **Decision rulebook (`when_to_use_which.md`):** A crisp 1-page architecture decision tree grounded in your measured numbers.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic 60-document interconnected corpus generator (with exact programmatic ground-truth answers!), SQLite/NetworkX plumbing, hybrid RAG harness, and benchmark table formatter.
+- **Inspect or write yourself (~55 lines):** The **Pydantic extraction schema with mandatory provenance spans**, the **entity-alias normalization/resolution step**, and the **2-hop graph retrieval query** (plus inspecting the 3×3 failure cases by hand!).
+- **Break on purpose:**
+  1. Turn off entity alias resolution (`"Northwind"` vs. `"Northwind Logistics LLC"`) and watch multi-hop graph queries fail silently even though both facts exist in the graph.
+  2. Ask Hybrid Vector RAG (`k=8`) an aggregation question spanning 15 matching contracts and watch it confidently give a wrong count from partial chunks.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Anthropic Engineering, [*Introducing Contextual Retrieval*](https://www.anthropic.com/news/contextual-retrieval) — clean, numbers-backed explanation of why prepending document context to chunks cuts retrieval failure rates by ~49–67%.
+- Microsoft Research Blog, [*GraphRAG: Unlocking LLM discovery on narrative private data*](https://www.microsoft.com/en-us/research/blog/graphrag-unlocking-llm-discovery-on-narrative-private-data/) — fast conceptual overview of entity graphs + community summaries for global queries.
+- Jason Liu (Instructor), [*Structured Extraction & Validation Patterns*](https://python.useinstructor.com/) — practical guidance on typed extraction, citations/spans, and validation retries.
+
+**Canonical paper (optional 10-min check):**
+- Edge et al. (2024), [*From Local to Global: A Graph RAG Approach to Query-Focused Summarization*](https://arxiv.org/abs/2404.16130) — skim Figure 1 (indexing & community map-reduce pipeline) and Section 4 (where GraphRAG beats vector RAG).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only (SQLite + NetworkX + local/API embeddings).
+- **Cost:** $0–$3 (or $0 using deterministic/local model extraction on the synthetic corpus).

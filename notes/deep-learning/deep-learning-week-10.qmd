@@ -1,0 +1,410 @@
+---
+id: deep-learning-week-10
+title: DL10. Training Loop Engineering
+status: active
+source_path: deep-learning/week10.md
+---
+# DL10. Training Loop Engineering
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 3 — Pretraining Pipeline
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+A training loop that *runs* and one that *scales* are separated by a handful of
+mechanisms that frameworks normally hide. This week makes that gap concrete
+rather than theoretical: you implement gradient accumulation and mixed-precision
+training by hand — on a single GPU or plain CPU — and simulate a two-process
+data-parallel setup in one process to verify gradient synchronization is
+correct. The checkable result is loss-curve equivalence between accumulated and
+full-batch training, together with verified gradient agreement across the
+simulated processes. What you walk away with is first-hand understanding of what
+actually happens when a distributed framework sees `gradient_accumulation_steps`
+or `world_size` set to something other than 1.
+
+## Prerequisites
+
+- **Week 9 (A Real Data Pipeline)** — conceptually. This week's loop consumes a
+  streaming, sequence-packing dataloader; you can reuse yours or stand up a
+  minimal iterable that yields `(input_ids, labels)` batches.
+- **Weeks 1–2 (Autograd + Optimizer Zoo)** — conceptually. You need to be
+  comfortable with a `backward()` → `optimizer.step()` → `optimizer.zero_grad()`
+  cycle and know that gradients *accumulate* into `.grad` by default. That single
+  fact is the hinge of the whole week.
+- **Week 7 (The Full Transformer Block)** — conceptually. You need one small
+  trainable model to drive the loop. A tiny decoder-only LM is ideal, but *any*
+  differentiable module (even an MLP on synthetic data) is enough to prove the
+  loop mechanics. This week is about the loop, not the model.
+- Enough calculus to accept that gradients of a sum are the sum of gradients
+  (the identity every technique here leans on).
+
+## What you already believe — and why it's not enough
+
+You can already write this:
+
+```python
+for batch in loader:
+    loss = model(batch).loss
+    loss.backward()
+    optimizer.step()
+    optimizer.zero_grad()
+```
+
+It trains. It also silently makes three assumptions that break at scale:
+
+1. **The batch fits in memory.** When it doesn't, you either shrink the batch
+   (and change the optimization dynamics) or you *accumulate*.
+2. **Every number is fp32.** Half-precision nearly doubles throughput and halves
+   activation memory — but naïvely casting to fp16 underflows small gradients to
+   zero and the model quietly stops learning.
+3. **There is one process.** Real pretraining shards the batch across N workers
+   that must agree on a single gradient before each step. Get the averaging
+   wrong and every worker drifts to a different model.
+
+This week you build the three fixes and, crucially, *prove* each one is
+mathematically equivalent to the thing it replaces.
+
+## Concept 1 — Gradient accumulation
+
+The core identity. For a loss that is a mean over a batch $B$, splitting $B$ into
+$K$ equal micro-batches $B_1, \dots, B_K$ gives
+
+$$
+\nabla_\theta \mathcal{L}(B) = \nabla_\theta \frac{1}{|B|} \sum_{i \in B} \ell_i
+= \frac{1}{K} \sum_{k=1}^{K} \underbrace{\nabla_\theta \frac{1}{|B_k|} \sum_{i \in B_k} \ell_i}_{\text{micro-batch gradient}} .
+$$
+
+Because PyTorch *adds* into `.grad` on each `backward()`, you can run $K$
+micro-batches, call `backward()` on each, and only then `step()`. The one subtle
+part: each micro-batch loss must be scaled by $1/K$ so the accumulated sum equals
+the mean over the full batch. Miss that scale and your effective learning rate is
+$K\times$ too large.
+
+**Effective batch size.** With micro-batch size $b$, accumulation steps $K$, and
+world size $W$:
+
+$$
+B_{\text{eff}} = b \cdot K \cdot W .
+$$
+
+This is the single number that determines optimization dynamics — not $b$. Two
+runs with the same $B_{\text{eff}}$ but different $(b, K, W)$ should train
+essentially identically. That equivalence *is* your Week 10 benchmark.
+
+**Security / correctness note:** accumulation interacts with BatchNorm and with
+any per-step schedule (LR warmup, gradient clipping). Clip and step the scheduler
+*once per optimizer step*, not once per micro-batch — otherwise the "equivalent"
+run isn't. Note this explicitly in your loop.
+
+## Concept 2 — Mixed precision
+
+Two ideas, kept separate in your head:
+
+- **Autocast.** Run the forward pass with matmuls/convolutions in a low-precision
+  type (`fp16` or `bf16`) while keeping reductions and the master weights in
+  `fp32`. This is a per-op precision policy, not a global cast.
+- **Loss scaling** (only needed for `fp16`, not `bf16`). fp16 has ~10 bits of
+  mantissa and a narrow exponent range; small gradients underflow to zero. Scale
+  the loss up by a factor $S$ before `backward()`, which scales every gradient by
+  $S$, then *unscale* (divide by $S$) before the optimizer step:
+
+$$
+g = \nabla_\theta \mathcal{L}, \qquad
+\tilde{g} = \nabla_\theta (S \cdot \mathcal{L}) = S \, g, \qquad
+g = \tilde{g} / S .
+$$
+
+If any unscaled gradient is `inf`/`NaN` (the scale was too high), **skip the
+step** and lower $S$; if many consecutive steps are finite, raise $S$. That
+adaptive loop is exactly what a `GradScaler` does — you'll write a small version
+of it so it isn't magic.
+
+`bf16` has the same exponent range as fp32, so it usually needs *no* loss
+scaling — a useful contrast to demonstrate. On CPU, you can still exercise the
+autocast/scaler *control flow* even if the speedup is absent; the point this week
+is correctness, not wall-clock.
+
+## Concept 3 — Data-parallel gradient synchronization
+
+In real DP, each of $W$ workers holds a full model replica, processes a distinct
+shard of the batch, computes its local gradient $g_w$, and then all workers
+**all-reduce** to the average before stepping:
+
+$$
+\bar{g} = \frac{1}{W} \sum_{w=1}^{W} g_w .
+$$
+
+Because every replica applies the *same* averaged gradient from *identical*
+initial weights, the replicas stay bit-for-bit in sync forever. That is the whole
+invariant, and it's the one you'll verify.
+
+You will **not** spin up real processes or NCCL. Instead, simulate $W$ workers
+sequentially in one process: give each a copy of the same initial parameters, feed
+each its own shard, collect the per-worker gradients, average them by hand, and
+confirm the averaged gradient equals the gradient of a single process that saw the
+*whole* batch at once. That equivalence is the second half of your benchmark and
+mirrors precisely what `DistributedDataParallel` guarantees.
+
+## What you're building
+
+A small, self-contained training-loop library plus three experiment scripts that
+each prove one equivalence.
+
+```
+week10-training-loop/
+├── README.md
+├── pyproject.toml                 # or requirements.txt; torch, numpy, matplotlib
+├── .env.example                   # only if you add a W&B key etc.; never commit .env
+├── src/
+│   └── trainloop/
+│       ├── __init__.py
+│       ├── config.py              # TrainConfig dataclass
+│       ├── model.py               # tiny model under test (reuse Week 7 or an MLP)
+│       ├── data.py                # minimal (packed) iterable dataloader
+│       ├── accumulate.py          # gradient-accumulation loop
+│       ├── amp.py                 # autocast context + hand-rolled loss scaler
+│       ├── dataparallel.py        # single-process DP simulation + all-reduce
+│       └── engine.py              # unifies accum + amp + DP into one train step
+├── experiments/
+│   ├── exp_accum_equivalence.py   # accumulated vs full-batch loss curves
+│   ├── exp_amp_stability.py       # fp32 vs fp16(+scaler) vs bf16
+│   └── exp_dp_gradcheck.py        # DP-avg gradient vs single-process gradient
+├── artifacts/                     # generated plots/tables (gitignored)
+└── tests/
+    ├── test_accumulation.py
+    ├── test_scaler.py
+    └── test_dataparallel.py
+```
+
+### Stub interfaces
+
+Signatures and shells only — the bodies are yours to fill.
+
+```python
+# config.py
+from dataclasses import dataclass
+
+@dataclass
+class TrainConfig:
+    micro_batch_size: int = 8
+    accum_steps: int = 4          # K
+    world_size: int = 1           # W (simulated)
+    precision: str = "fp32"       # {"fp32", "fp16", "bf16"}
+    lr: float = 3e-4
+    max_steps: int = 200
+    grad_clip: float | None = 1.0
+    seed: int = 0
+
+    @property
+    def effective_batch_size(self) -> int:
+        ...  # b * K * W
+```
+
+```python
+# accumulate.py
+import torch
+
+def accumulation_step(model, optimizer, micro_batches, *, accum_steps, grad_clip=None):
+    """Run K micro-batches, scaling each loss by 1/K, then a single optimizer step.
+
+    Returns the summed (full-batch-equivalent) scalar loss for logging.
+    Invariants to preserve:
+      - optimizer.zero_grad() exactly once, before the micro-batch loop
+      - loss scaled by 1/accum_steps before backward()
+      - clip + step + scheduler advance exactly once, after the loop
+    """
+    ...  # TODO
+```
+
+```python
+# amp.py
+import torch
+from contextlib import contextmanager
+
+@contextmanager
+def autocast_ctx(precision: str, device_type: str):
+    """Yield a torch.autocast context for fp16/bf16, or a no-op for fp32."""
+    ...  # TODO
+
+class LossScaler:
+    """Minimal adaptive loss scaler (fp16 only). Mirrors torch.cuda.amp.GradScaler."""
+    def __init__(self, init_scale: float = 2.0 ** 16, growth: float = 2.0,
+                 backoff: float = 0.5, growth_interval: int = 200):
+        ...
+
+    def scale(self, loss: "torch.Tensor") -> "torch.Tensor":
+        ...  # return loss * self._scale
+
+    def step(self, optimizer, params) -> bool:
+        """Unscale grads, skip step if any inf/NaN, update scale. Return True if stepped."""
+        ...  # TODO
+```
+
+```python
+# dataparallel.py
+import torch
+from typing import Sequence
+
+def all_reduce_mean(grads_per_worker: Sequence[list["torch.Tensor"]]) -> list["torch.Tensor"]:
+    """Average matching gradients across W simulated workers (the DP invariant)."""
+    ...  # TODO
+
+def simulated_dp_step(make_model, optimizer_cls, shards, cfg: "TrainConfig"):
+    """Replicate initial weights across W workers, compute local grads on each shard,
+    all-reduce-average, apply the SAME averaged grad to every replica, and assert the
+    replicas remain identical after the step."""
+    ...  # TODO
+```
+
+```python
+# engine.py
+def train_step(model, optimizer, batch, cfg: "TrainConfig", scaler=None):
+    """Compose accumulation + autocast + (simulated) DP into one logical step.
+    This is the function the experiments call; keep it small and readable."""
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+Work in this order — each milestone is independently verifiable, so you never
+debug two unknowns at once.
+
+1. **Baseline loop.** Full-batch train step on your tiny model. Log loss per
+   step, fix all seeds, and save the loss curve. This is ground truth.
+2. **Gradient accumulation.** Implement `accumulation_step`. Split the same batch
+   into $K$ micro-batches, scale by $1/K$, one `step()`. Overlay its loss curve on
+   the baseline: they should coincide to floating-point tolerance.
+3. **Mixed precision — bf16 first.** Wrap the forward in `autocast_ctx`. bf16
+   needs no scaler, so it's the gentle introduction. Confirm training still
+   converges.
+4. **Mixed precision — fp16 + scaler.** Now add `LossScaler`. Demonstrate the
+   failure mode first (fp16 *without* scaling → gradients underflow, loss stalls),
+   then fix it with the scaler. Log skipped steps and the scale factor over time.
+5. **Simulated data parallel.** Implement `all_reduce_mean` and
+   `simulated_dp_step`. Verify the averaged-gradient equals the single-process
+   full-batch gradient, and that replicas stay identical after the step.
+6. **Compose.** Wire everything through `engine.train_step` and run one config
+   that uses accumulation *and* AMP *and* $W=2$ simultaneously — the realistic
+   combination — confirming it still matches the baseline within tolerance.
+
+A useful mental model: **accumulation splits the batch across time, data-parallel
+splits it across space, and both must reassemble into the exact same gradient the
+naïve full-batch loop would have produced.** If your numbers say otherwise, the
+bug is a missing $1/K$ or a missing $1/W$.
+
+## Benchmarks
+
+The checkable artifact is three equivalence/stability checks. Methodology and the
+*shape* of the expected result — not the code.
+
+**B1 — Accumulation ≡ full-batch (loss-curve equivalence).**
+Method: fix the seed and data order. Run (a) full-batch with batch $B$, and (b)
+accumulation with micro-batch $B/K$ and `accum_steps=K`, matched
+$B_{\text{eff}}$. Plot both loss curves.
+Expected shape: two curves visually overlapping; per-step absolute loss
+difference bounded, e.g.
+
+$$
+\max_t \left| \mathcal{L}^{\text{accum}}_t - \mathcal{L}^{\text{full}}_t \right| < \varepsilon
+$$
+
+with $\varepsilon$ around $10^{-4}$–$10^{-5}$ (fp32). Residual drift comes only
+from non-associative float summation, not from a logic error.
+
+**B2 — AMP stability table.**
+Method: run identical configs under `fp32`, `bf16`, `fp16` *without* scaler, and
+`fp16` *with* scaler. Record final loss, whether training diverged/stalled, and
+(fp16) number of skipped steps.
+Expected shape: a small table where `fp32`, `bf16`, and `fp16+scaler` reach
+comparable final loss, while `fp16` unscaled visibly stalls or NaNs — making the
+scaler's contribution unmistakable.
+
+| precision       | final loss | diverged? | skipped steps |
+| --------------- | ---------- | --------- | ------------- |
+| fp32            | ~baseline  | no        | —             |
+| bf16            | ~baseline  | no        | —             |
+| fp16 (no scale) | high/NaN   | yes       | —             |
+| fp16 + scaler   | ~baseline  | no        | a few early   |
+
+**B3 — Data-parallel gradient agreement.**
+Method: for one batch, compute the single-process gradient on the whole batch and
+the DP-averaged gradient over $W$ shards. Compare element-wise.
+Expected shape: maximum relative difference at float tolerance,
+
+$$
+\frac{\lVert \bar{g}_{\text{DP}} - g_{\text{single}} \rVert_\infty}{\lVert g_{\text{single}} \rVert_\infty} < \varepsilon,
+$$
+
+and a post-step assertion that all $W$ replicas remain identical. A green check,
+not a curve — but the check is the entire point of the week.
+
+## How to run and test
+
+```bash
+# environment (CPU is fine for correctness; GPU only speeds AMP up)
+uv venv && uv pip install torch numpy matplotlib pytest    # or pip/conda
+
+# equivalence + stability experiments -> writes plots/tables to artifacts/
+python experiments/exp_accum_equivalence.py --accum-steps 4
+python experiments/exp_amp_stability.py --precisions fp32 bf16 fp16
+python experiments/exp_dp_gradcheck.py --world-size 2
+
+# the invariants, as fast unit tests
+pytest -q
+```
+
+What the tests should assert (write these as `assert` statements, not prose):
+
+- `test_accumulation.py` — accumulated gradient equals full-batch gradient for a
+  fixed batch (tight `torch.allclose`), and one optimizer step / one scheduler
+  advance per `accum_steps` micro-batches.
+- `test_scaler.py` — `scale()` multiplies by the current factor; a synthetic
+  `inf` gradient causes the step to be skipped and the scale to back off; a run of
+  finite steps grows the scale.
+- `test_dataparallel.py` — `all_reduce_mean` averages correctly, replicas are
+  identical after `simulated_dp_step`, and DP-avg matches single-process gradient
+  within tolerance (B3, as a test).
+
+Keep runs tiny (a few hundred steps, a toy model) so the whole suite finishes in
+seconds. If a check fails, it fails loudly — that's the deliverable.
+
+## Stretch goals (optional)
+
+- Add **gradient checkpointing** to the model and measure the activation-memory /
+  recompute-time trade-off against the same loss curve.
+- Compare **`fp16` vs `bf16`** loss-scaling behavior directly and explain, from
+  the exponent-range argument, why bf16 needs no scaler.
+- Simulate **gradient-accumulation *inside* data-parallel** ($K>1$ and $W>1$
+  together) and show $B_{\text{eff}} = b K W$ still yields the baseline curve.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU is sufficient for every correctness check in this week — the
+  loop logic, accumulation math, scaler control flow, and DP simulation are all
+  deterministic and small. A single consumer GPU (≥8 GB VRAM) or a free Colab T4 /
+  RunPod spot instance (~\$0.20–\$0.40/hr) lets you *observe* the real
+  mixed-precision throughput win, but is not required to pass the benchmarks.
+- **Cost:** effectively \$0. At most a few dollars of spot/free GPU time if you
+  choose to measure wall-clock speedups. Well within the course's under-\$50 total.
+- **Subscriptions / APIs:** none. No hosted LLM API is used — you train a model
+  you built on data small enough to run locally. Docker is optional (handy for a
+  reproducible env, not needed for the loop).
+- **Secrets:** this week needs none. If you later add experiment tracking
+  (e.g. W&B), put the key in `.env`, commit only `.env.example`, and never commit
+  real credentials.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic training harness, memory/step-time profiler, and loss-curve equivalence plots.
+- **Inspect or write yourself:** Gradient accumulation (`loss / accum_steps` scaling!), AMP mixed-precision (`bf16`/`fp16` + `GradScaler` dynamic loss scaling + FP32 master weights), gradient clipping (`clip_grad_norm_`), and cosine LR with warmup.
+- **Break on purpose:** Forget to divide loss by `accum_steps` (watch effective LR multiply by $K\times$ and diverge!) and train in FP16 *without* `GradScaler` (watch small gradients underflow to exact zero).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- PyTorch Docs, [*Automatic Mixed Precision (AMP) Recipes*](https://pytorch.org/tutorials/recipes/recipes/amp_recipe.html).
+- Hugging Face, *Efficient Training on a Single GPU* guide.
+
+**Canonical paper / spec (optional 10-min check):**
+- Micikevicius et al. (2018), [*Mixed Precision Training*](https://arxiv.org/abs/1710.03740) — Figure 1 (FP32 master copy + loss scaling).

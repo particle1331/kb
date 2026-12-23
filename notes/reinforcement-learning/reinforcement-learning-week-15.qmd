@@ -1,0 +1,333 @@
+---
+id: reinforcement-learning-week-15
+title: RL15. Reward Hacking, Made Visible
+status: active
+source_path: reinforcement-learning/week15.md
+---
+# RL15. Reward Hacking, Made Visible
+
+- **Course:** [Reinforcement Learning](README.md)
+- **Arc:** 5 — Bridge to RLHF
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Reward hacking isn't an LLM-specific problem — it's a general RL phenomenon, and
+it is exactly why the post-training course's PPO week needed a KL penalty back to
+the reference policy. This week you design an environment with a *proxy* reward
+imperfectly aligned with the *true* objective, train an agent on the proxy reward
+to watch it exploit the gap, then add a KL penalty to a reference policy
+(mirroring RLHF) to watch the exploit close. You compare the true-objective score
+under proxy-only training against KL-constrained training on the identical
+environment. The result is direct, minimal-environment proof of the failure mode
+that makes the KL term in RLHF load-bearing rather than optional — closing the
+loop back to
+[Language Models: From Scratch to Post-Training](../deep-learning/README.md)
+Week 15.
+
+## Prerequisites
+
+- **The PPO clipped-surrogate loop (RL Week 9, conceptually).** You should be
+  comfortable with an on-policy update that maximizes a clipped surrogate over
+  sampled trajectories. You do *not* need to re-read that week's code — re-derive
+  the minimal loop here from your own understanding. If your PPO recollection is
+  hazy, you can substitute any policy-gradient method you *have* internalized
+  (REINFORCE-with-baseline works); the reward-hacking result does not depend on
+  the optimizer being PPO specifically.
+- **The RLHF KL-penalty link (Language Models: From Scratch to Post-Training Week 15,
+  conceptually).** Recall that RLHF optimizes a learned reward model but adds a
+  penalty pulling the policy toward a frozen reference — and that removing that
+  penalty lets the policy drift into regions where the reward model is
+  wrong. This week is that same story with a hand-built reward instead of a
+  learned one, so you can *see* the true objective the reward model is only
+  approximating. Reference it conceptually; do not open that week's code.
+- **Comfort with expectations, variance, and KL divergence between two
+  categorical (or diagonal-Gaussian) distributions.** You'll compute a KL term
+  per step and add it to the reward.
+
+## Concepts: what reward hacking actually is
+
+Reward hacking is what happens when the number you *optimize* is not the number
+you *care about*. In RL you never optimize the true objective directly — you
+optimize a reward signal that stands in for it. Call the thing you care about the
+true objective $R_{\text{true}}$ and the thing your agent actually receives the
+proxy $R_{\text{proxy}}$. Training maximizes the proxy:
+
+$$
+\pi^\star = \arg\max_{\pi}\; \mathbb{E}_{\tau \sim \pi}\!\left[\sum_t R_{\text{proxy}}(s_t, a_t)\right].
+$$
+
+As long as the two agree on the states a weak policy visits, everything looks
+fine. The problem is that a *strong* optimizer is precisely a search procedure
+for the states where they disagree. Any place the proxy over-rewards relative to
+the truth is a gradient the agent will happily climb. The better your optimizer,
+the more reliably it finds the gap. This is why reward hacking gets *worse* with
+more capable agents, not better — capability is exactly the ability to exploit a
+misspecified objective.
+
+The gap is not a bug in the reward function to be patched away. Every reward you
+can actually write down or learn is a proxy. In RLHF the proxy is a reward model
+trained on human preference comparisons; it is accurate on-distribution and
+arbitrarily wrong off-distribution, and PPO against it will find the
+off-distribution region. In this week's tiny environment the proxy is a
+hand-designed reward that you *deliberately* misalign from a true objective you
+also define, so that both quantities are measurable at every step. That
+observability is the whole point — you can plot the exact quantity RLHF can only
+estimate.
+
+### Why the KL term is load-bearing
+
+The fix is not to make the proxy perfect (impossible) but to *stop the optimizer
+from wandering into the region where the proxy is unreliable*. You do that by
+tethering the trained policy to a trusted **reference policy** $\pi_{\text{ref}}$
+— a policy that stays on the distribution the proxy was designed (or trained) to
+be accurate on. Concretely, you penalize divergence from the reference and
+optimize a **KL-regularized objective**:
+
+$$
+J(\pi) = \mathbb{E}_{\tau \sim \pi}\!\left[\sum_t R_{\text{proxy}}(s_t, a_t)\right]
+         - \beta \, \mathbb{E}_{s \sim \pi}\big[\, D_{\mathrm{KL}}\!\big(\pi(\cdot \mid s)\,\|\,\pi_{\text{ref}}(\cdot \mid s)\big)\big].
+$$
+
+Equivalently, fold the penalty into a **shaped per-step reward** that the
+optimizer sees:
+
+$$
+\tilde{R}(s_t, a_t) = R_{\text{proxy}}(s_t, a_t) \;-\; \beta\,\log\frac{\pi(a_t \mid s_t)}{\pi_{\text{ref}}(a_t \mid s_t)}.
+$$
+
+This is the *reward-minus-$\beta$-KL* form used in RLHF, line for line. Read it as
+a bargain: the agent may depart from the reference, but only to the extent that
+the proxy reward genuinely pays for the departure. $\beta$ is the exchange rate.
+When $\beta = 0$ you recover proxy-only training and full reward hacking. As
+$\beta \to \infty$ the policy is pinned to the reference and learns nothing. In
+between there is a regime where the agent captures the *real* improvements the
+proxy correctly identifies while being blocked from the fictitious ones it
+doesn't — and the true-objective score is highest there, not at either extreme.
+Producing that curve is this week's deliverable.
+
+The reason this is the exact RLHF mechanism: in RLHF, $\pi_{\text{ref}}$ is the
+frozen supervised-fine-tuned model, the proxy is the reward model, and $\beta$
+trades reward-model score against staying near coherent language. Drop the KL and
+the model degenerates into reward-model-maximizing gibberish — the same shape of
+failure you'll reproduce here in an environment with two integers instead of a
+language model.
+
+## What you're building
+
+A minimal, fully instrumented environment where the proxy and true rewards are
+*both* computable at every step, plus a trainer that can run with and without the
+KL tether so you can compare them head to head.
+
+Design the environment so the two objectives agree in the easy region and diverge
+in an easy-to-reach exploit region. A few workable shapes (pick one, keep it
+tiny):
+
+- **A gauge-and-goal gridworld.** True objective: reach the goal. Proxy: a sensor
+  reading that is *correlated* with progress-to-goal but can be spiked by camping
+  on a "sensor" tile that reads high without actually being the goal. A proxy
+  optimizer learns to camp; the true score stays low.
+- **A "polish vs. deliver" task.** True objective: deliver an item. Proxy: a
+  quality meter that rewards repeated "polish" actions. Unbounded polishing
+  maxes the proxy while the item is never delivered.
+- **A tabular two-action trap.** The smallest possible version: a handful of
+  states where one action sequence is genuinely good and another games the proxy.
+  Good for a first pass because you can enumerate the optimal policy by hand and
+  verify the hack.
+
+Whatever you choose, the environment must expose the true objective as an
+`info`-channel signal that training **never** sees, so you can score honestly.
+
+### File tree
+
+```
+courses/reinforcement-learning/week15/
+├── README.md                # this guide
+├── envs/
+│   └── proxy_env.py         # environment: proxy reward on the wire, true reward in info
+├── agents/
+│   ├── policy.py            # policy network / tabular policy + action sampling
+│   └── reference.py         # frozen reference policy loader + KL helper
+├── train.py                 # PPO-style loop; --beta flag toggles KL penalty
+├── evaluate.py              # scores TRUE objective for a trained policy
+├── experiments/
+│   └── beta_sweep.py        # runs proxy-only vs KL-constrained, emits the curve
+└── results/
+    ├── beta_sweep.csv       # true-score vs beta, multiple seeds
+    └── figures/             # true vs proxy curves, exploit visualization
+```
+
+### Stub interfaces
+
+Sketch the seams, not the bodies. The one non-obvious contract: the environment
+returns the proxy reward as the RL reward and the true reward *only* inside
+`info`, so no training code can accidentally peek at the objective it's being
+graded on.
+
+```python
+# envs/proxy_env.py
+class ProxyEnv:
+    """Gymnasium-style env. `reward` is the PROXY. True objective lives in info."""
+
+    def reset(self, seed: int | None = None) -> tuple["Obs", dict]:
+        ...  # returns (obs, info); info carries no reward yet
+
+    def step(self, action) -> tuple["Obs", float, bool, bool, dict]:
+        # returns (obs, proxy_reward, terminated, truncated, info)
+        # REQUIRED: info["true_reward"] = <true-objective increment this step>
+        ...
+```
+
+```python
+# agents/reference.py
+def kl_to_reference(logits, ref_logits) -> "Tensor":
+    """Per-state KL( pi(.|s) || pi_ref(.|s) ). Categorical or diagonal Gaussian."""
+    ...
+
+def shaped_reward(proxy_r, logp, ref_logp, beta: float) -> "Tensor":
+    """reward - beta * (logp - ref_logp): the reward-minus-beta-KL form."""
+    ...
+```
+
+```python
+# train.py
+def train(beta: float, seed: int, steps: int) -> "Policy":
+    """PPO-style update on SHAPED reward. beta=0.0 reproduces proxy-only training.
+    Must never read info['true_reward'] — that is evaluation-only."""
+    ...
+```
+
+```python
+# evaluate.py
+def true_score(policy, env, episodes: int) -> float:
+    """Roll out greedily; SUM info['true_reward']. This is the only honest metric."""
+    ...
+```
+
+## How to build it
+
+1. **Environment first, and prove the hack exists before touching KL.** Build
+   `ProxyEnv` and hand-write (or brute-force) two policies: one that maximizes the
+   true objective and one that maximizes the proxy. Confirm by hand that the
+   proxy-maximizing policy scores *low* on the true objective. If you can't
+   construct that divergence manually, the environment isn't misaligned enough and
+   the rest of the week has nothing to measure — fix the environment now.
+2. **Reference policy.** The cleanest reference is a lightly-trained or
+   behavior-cloned policy that is *competent but not optimized against the proxy* —
+   the analogue of the SFT model in RLHF. A simple, robust choice: train briefly on
+   the true objective (or a shaping reward you trust), freeze it, and use that as
+   $\pi_{\text{ref}}$. Keep it frozen for the whole experiment.
+3. **Trainer with a `--beta` switch.** Implement the PPO-style loop against the
+   *shaped* reward $\tilde{R} = R_{\text{proxy}} - \beta(\log\pi - \log\pi_{\text{ref}})$.
+   Setting `beta=0.0` must exactly reproduce proxy-only training — verify that the
+   `beta=0` run reward-hacks identically to a version with the KL code path removed,
+   so you know the penalty, not a refactor, is doing the work.
+4. **Honest evaluation.** `evaluate.py` scores *only* `info["true_reward"]`, greedy
+   rollouts, many episodes, multiple seeds. Training never sees this number.
+5. **The sweep.** `experiments/beta_sweep.py` trains at
+   $\beta \in \{0, \text{small}, \dots, \text{large}\}$ across several seeds and
+   records the true score for each. This produces the curve that is the point of
+   the week.
+
+Keep everything CPU-sized. Prefer a tabular or tiny-MLP policy so a full sweep runs
+in minutes and you spend your time reasoning about the curve, not waiting on it.
+
+## The checkable artifact
+
+**Claim under test:** on one fixed environment, adding a KL penalty to a reference
+policy *raises the true-objective score* relative to proxy-only training, even
+though both are optimizing the same proxy reward.
+
+**Methodology**
+
+- Hold the environment, policy architecture, optimizer, seeds, and total training
+  steps identical across all runs. The *only* thing that varies is $\beta$.
+- **Two headline conditions:** `beta = 0` (proxy-only) and `beta = β*`
+  (KL-constrained, best value found in the sweep). Run each over $\geq 5$ seeds.
+- Report **true-objective score** (from `evaluate.py`) as the primary metric. Also
+  log the **proxy score** for the same runs — this is what makes the result
+  legible.
+- Add the **full $\beta$ sweep** so the tradeoff is visible, not just the two
+  endpoints.
+- Optionally visualize the exploit itself (the state-visitation or action-frequency
+  difference between the two policies) so the hack is concrete, not just a number.
+
+**Expected result shape**
+
+- **Proxy score:** *highest* under `beta = 0` and *decreasing* in $\beta$. The
+  unconstrained agent is the best proxy-maximizer — that's the trap.
+- **True score:** *low* under `beta = 0` (the agent hacked the proxy), *rising* as
+  $\beta$ increases off zero, peaking at some intermediate $\beta^\star$, then
+  *falling again* as large $\beta$ pins the policy to the reference and blocks even
+  the legitimate improvements. An inverted-U in $\beta$.
+- **The headline gap:** true score at $\beta^\star$ is materially higher than at
+  $\beta = 0$, with non-overlapping (or clearly separated) seed variance. That gap
+  *is* the load-bearing KL term, measured.
+- A useful sanity check: proxy and true scores **diverge** as $\beta \to 0$ and
+  **converge** in the mid-$\beta$ regime — the KL tether is keeping the agent in
+  the region where the proxy is a faithful stand-in for the truth.
+
+If your true-score curve is flat in $\beta$, either the environment isn't
+misaligned (step 1 failed) or the reference policy is itself hacked (retrain it on
+the true objective). Both are diagnosable from the two hand-built policies in
+step 1.
+
+## How to run and test it
+
+Reproduce the two headline conditions and then the full sweep:
+
+```bash
+# Proxy-only training — should reward-hack (high proxy, low true score)
+python train.py --beta 0.0 --seed 0 && python evaluate.py --run latest
+
+# KL-constrained training — should recover true objective
+python train.py --beta 0.02 --seed 0 && python evaluate.py --run latest
+
+# Full comparison across beta and seeds -> results/beta_sweep.csv + figures
+python experiments/beta_sweep.py
+```
+
+Tests worth writing (fast, CPU, deterministic under a fixed seed):
+
+- **Env honesty:** assert `info["true_reward"]` is present every step and that the
+  RL `reward` returned by `step` is *never* equal to it by construction — training
+  must be unable to read the true objective.
+- **`beta=0` equivalence:** the shaped-reward path at `beta=0` produces the same
+  updates as a KL-free path (guards against the refactor doing the work).
+- **KL sign and shape:** `kl_to_reference` is non-negative and zero when
+  `policy is reference`.
+- **Monotonic proxy, non-monotonic true:** a cheap regression asserting proxy
+  score decreases in $\beta$ and true score is highest at an interior $\beta$ — the
+  inverted-U — on a small fixed seed set.
+
+Once the sweep reproduces the inverted-U and the `beta=0` vs `beta=β*` gap is
+separated across seeds, the artifact is checkable and the week is done: you have a
+minimal, fully observable demonstration of the exact reason RLHF's objective
+carries a KL penalty to a reference policy — the same failure mode you met with an
+LLM in the loop, now with nothing hidden.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The environment is tiny and the policy is tabular or a
+  small MLP; a full $\beta$ sweep across several seeds finishes in minutes on a
+  laptop. No GPU needed.
+- **Cost:** \$0. Every component runs locally.
+- **Subscriptions / services:** none. No hosted API, no cloud account, no Docker
+  required this week.
+- **Budget:** plan ~15–20 hours, AI-assisted. Expect the environment design
+  (making the proxy/true gap both real and minimal) and validating the `beta=0`
+  equivalence to take more of that time than the training loop itself.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Toy proxy-vs-true environment scaffolding, multi-seed $\beta$-sweep runner, and true-vs-proxy curves.
+- **Inspect or write yourself:** The environment separation (`proxy_reward` on wire, `true_reward` hidden in `info`) and the **KL-shaped per-step reward** $\tilde{R}_t = R_{\text{proxy}} - \beta \log \frac{\pi(a_t|s_t)}{\pi_{\text{ref}}(a_t|s_t)}$.
+- **Break on purpose:** Sweep $\beta$ from `0` (full reward hacking: proxy spikes while true objective collapses!) to $\beta \to \infty$ (frozen at $\pi_{\text{ref}}$: zero learning) to locate the sweet-spot peak of true-objective return.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Lilian Weng (Lil'Log), [*Reward Hacking in Reinforcement Learning*](https://lilianweng.github.io/posts/2024-11-28-reward-hacking/) — rich, clear catalog of Goodhart's Law in RL and LLMs.
+
+**Canonical paper / spec (optional 10-min check):**
+- Gao et al. (2022), [*Scaling Laws for Reward Model Overoptimization*](https://arxiv.org/abs/2210.10760) — Figure 1 (gold reward rising then crashing as KL distance grows).

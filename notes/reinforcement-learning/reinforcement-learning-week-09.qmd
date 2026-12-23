@@ -1,0 +1,370 @@
+---
+id: reinforcement-learning-week-09
+title: RL09. PPO With Generalized Advantage Estimation
+status: active
+source_path: reinforcement-learning/week09.md
+---
+# RL09. PPO With Generalized Advantage Estimation
+
+- **Course:** [Reinforcement Learning](README.md)
+- **Arc:** 3 — Modern Policy Optimization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Unconstrained policy-gradient steps are unstable, and clipping approximates a
+trust region cheaply — a fact this week makes visible on demand by removing the
+clip. You implement PPO's clipped surrogate objective together with Generalized
+Advantage Estimation (GAE) on a continuous-control task. Removing the clip exposes
+policy instability; sweeping $\lambda$ exposes the estimator's bias–variance dial
+between TD-style and Monte Carlo advantages. The paired ablations connect stable
+policy updates to the estimator that supplies their advantages—the direct
+algorithmic ancestor of PPO-based RLHF.
+
+## Prerequisites
+
+- **Week 7 (REINFORCE):** you should be comfortable with the policy-gradient
+  estimator, the log-derivative trick, and why a baseline is used to reduce
+  variance.
+- **Week 8 (Actor-Critic):** a learned value function acting as the baseline,
+  and bootstrapped advantage estimates as a bias/variance dial.
+- **General:** PyTorch training loops (from Foundations), expectations and
+  variance, and the idea of a Gaussian policy for continuous actions (a network
+  emitting a mean, with a learned or state-dependent standard deviation).
+- **Helpful but not required:** the KL-penalty intuition from RLHF-style
+  post-training — you will meet the same trust-region idea here without an LLM
+  in the loop.
+
+## Why unconstrained policy-gradient steps are unstable
+
+The vanilla policy-gradient objective maximizes expected return by pushing up
+the log-probability of actions weighted by their advantage:
+
+$$
+\nabla_\theta J(\theta) = \mathbb{E}_{t}\left[\nabla_\theta \log \pi_\theta(a_t \mid s_t)\, \hat{A}_t\right].
+$$
+
+The trouble is that the advantages $\hat{A}_t$ are estimated *under the current
+policy*, and a single gradient step can move the policy far enough that those
+estimates no longer describe it. Take a large step in the direction of a
+high-advantage action and the new policy may put almost all its mass there,
+starving exploration and destroying the very data distribution the estimate was
+built on. The learning curve does not gently plateau — it collapses. In
+continuous control this shows up as the action distribution's variance
+imploding or exploding, and returns dropping to the floor and staying there.
+
+The classic fix is a **trust region**: only allow updates that keep the new
+policy close to the old one, so the advantage estimates stay approximately
+valid. TRPO enforces this with a hard KL constraint solved via a
+second-order (natural-gradient) step. That works but is heavy to implement and
+run. PPO's contribution is a first-order approximation that gets most of the
+benefit with a plain SGD/Adam loop.
+
+## How clipping approximates a trust region
+
+Define the **probability ratio** between the new and old policies for a
+sampled action:
+
+$$
+r_t(\theta) = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}.
+$$
+
+At the start of an update $r_t = 1$; as the policy moves, $r_t$ drifts away
+from 1. An unconstrained surrogate $r_t(\theta)\,\hat{A}_t$ would happily send
+$r_t$ to extreme values whenever $\hat{A}_t$ is large. PPO instead optimizes
+the **clipped surrogate objective**:
+
+$$
+L^{\text{CLIP}}(\theta) = \mathbb{E}_t\left[\min\left(r_t(\theta)\,\hat{A}_t,\; \text{clip}\big(r_t(\theta),\, 1-\epsilon,\, 1+\epsilon\big)\,\hat{A}_t\right)\right].
+$$
+
+Read the two branches by the sign of the advantage:
+
+- **$\hat{A}_t > 0$** (a better-than-baseline action): the objective increases
+  as $r_t$ grows, but the clip caps it at $1+\epsilon$. Past that point the
+  gradient is zero — there is no reward for pushing the action's probability
+  further, so the step size is bounded.
+- **$\hat{A}_t < 0$** (a worse-than-baseline action): the objective is bounded
+  below at $1-\epsilon$, so the policy is discouraged from driving the
+  probability arbitrarily low in one step.
+
+The outer $\min$ makes the clipping *pessimistic*: it only ever removes
+incentive to move, never adds one, so the surrogate is a lower bound on the
+unclipped improvement. The typical range is $\epsilon \in [0.1, 0.3]$. This is
+not a real KL trust region — it is a cheap surrogate for one — but empirically
+it keeps each update inside a soft neighborhood of the old policy, which is
+exactly what the advantage estimates need to remain trustworthy. The ablation
+at the end of this week is what turns this claim into something you have *seen*
+rather than *read*.
+
+### The rest of the loss
+
+PPO optimizes a combined objective, not the clipped term alone:
+
+$$
+L(\theta) = L^{\text{CLIP}}(\theta) - c_1\, L^{\text{VF}}(\theta) + c_2\, \mathcal{H}[\pi_\theta].
+$$
+
+- **Value loss** $L^{\text{VF}} = \mathbb{E}_t\big[(V_\theta(s_t) - V_t^{\text{target}})^2\big]$
+  trains the critic whose predictions feed the advantage estimates. The target
+  is the GAE return defined below.
+- **Entropy bonus** $\mathcal{H}[\pi_\theta] = \mathbb{E}_t\big[-\log \pi_\theta(a_t \mid s_t)\big]$
+  rewards keeping the policy stochastic, slowing premature collapse of
+  exploration. For a Gaussian policy this has a closed form in the standard
+  deviation.
+
+The coefficients $c_1$ (often ~0.5) and $c_2$ (often ~0.0–0.01) trade these
+terms off. Keep them fixed and identical across both arms of the ablation.
+
+### Generalized Advantage Estimation
+
+For temporal-difference residual
+
+$$
+\delta_t = r_t + \gamma (1-d_t)V(s_{t+1}) - V(s_t),
+$$
+
+compute the reverse-time recursion
+
+$$
+\hat A_t^{\text{GAE}(\gamma,\lambda)} =
+\delta_t + \gamma\lambda(1-d_t)\hat A_{t+1}.
+$$
+
+Here $d_t$ marks a terminal transition. At $\lambda=0$, the estimate is the
+one-step TD residual: lower variance and more critic bias. As $\lambda$ approaches
+1, it approaches a Monte Carlo-style estimate: lower bias from bootstrapping and
+higher variance. Use $V_t^{\text{target}} = \hat A_t + V(s_t)$ for critic training.
+The terminal mask is load-bearing; never bootstrap across an episode boundary.
+
+## The RLHF ancestry
+
+This is the same PPO used to fine-tune language models from human feedback. In
+RLHF the "environment" is a prompt, the "action" is a generated response, the
+"reward" comes from a learned reward model, and a KL penalty back to the
+reference policy plays the trust-region role that clipping plays here. The
+failure mode you are about to induce — a policy sprinting away from its old
+self and collapsing — is the same one the KL term in RLHF is there to prevent.
+Building it here, in a control task you can fully instrument, is why this week
+sits directly under the post-training PPO week conceptually.
+
+## What you're building
+
+A from-scratch PPO agent on a continuous-control task from Gymnasium (Pendulum
+or a similar low-dimensional continuous environment is ideal — small enough to
+train on CPU in minutes, rich enough to show instability). The centerpiece is a
+single flag that toggles clipping on and off so you can run the ablation.
+
+### Suggested file structure
+
+```
+courses/reinforcement-learning/week09/
+├── README.md              # this guide
+├── nets.py                # policy (actor) and value (critic) networks
+├── buffer.py              # rollout buffer + advantage/return computation
+├── ppo.py                 # the PPO update (clipped surrogate + value + entropy)
+├── train.py               # rollout/update loop, config, logging
+├── ablation.py            # runs clip-on vs clip-off at matched settings
+└── tests/
+    └── test_ppo.py        # shape/finite/monotonicity checks
+```
+
+### Stub interfaces
+
+Stubs only — you fill in the bodies. Do not treat these as a finished agent.
+
+```python
+# nets.py
+import torch
+import torch.nn as nn
+
+class GaussianPolicy(nn.Module):
+    """Maps state -> action distribution (mean + learned/state-dependent std)."""
+    def __init__(self, obs_dim: int, act_dim: int, hidden: int = 64):
+        super().__init__()
+        ...  # MLP trunk -> mean head; log_std as a parameter or a head
+
+    def distribution(self, obs: torch.Tensor) -> torch.distributions.Normal:
+        ...  # return a Normal you can .sample(), .log_prob(), .entropy() on
+
+class ValueNet(nn.Module):
+    """Maps state -> scalar value estimate V(s)."""
+    def __init__(self, obs_dim: int, hidden: int = 64):
+        super().__init__()
+        ...
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        ...  # shape (batch,)
+```
+
+```python
+# buffer.py
+class RolloutBuffer:
+    """Stores one batch of on-policy transitions, then computes
+    advantages and returns before the update phase."""
+    def add(self, obs, action, logprob, reward, value, done) -> None:
+        ...
+
+    def compute_returns_and_advantages(
+        self, last_value, gamma: float, gae_lambda: float
+    ) -> None:
+        # Reverse recursion over TD residuals; mask terminal transitions.
+        # returns = advantages + values; normalize advantages per batch.
+        ...
+
+    def get(self):
+        ...  # yield minibatches of tensors for the update
+```
+
+```python
+# ppo.py
+def ppo_update(policy, value, optimizer, batch, *,
+               clip_eps: float, vf_coef: float, ent_coef: float,
+               epochs: int, use_clip: bool) -> dict:
+    """Run several epochs of minibatch updates on one rollout.
+
+    ratio  = exp(new_logprob - old_logprob)
+    surr1  = ratio * advantage
+    surr2  = clamp(ratio, 1 - clip_eps, 1 + clip_eps) * advantage
+    policy_loss = -min(surr1, surr2).mean()      # if use_clip
+                = -surr1.mean()                    # if not use_clip  <-- the ablation switch
+    loss   = policy_loss + vf_coef * value_loss - ent_coef * entropy
+    Returns a dict of scalars for logging (losses, approx_kl, clip_fraction).
+    """
+    ...
+```
+
+The single `use_clip` boolean is the whole ablation. When `False`, the update
+reduces to an unconstrained (importance-weighted) surrogate over multiple
+epochs on the same data — precisely the unstable regime.
+
+## How to build it
+
+Work in this order and verify each stage before moving on:
+
+1. **Environment loop first.** Wire up the Gymnasium env, a random policy, and
+   the rollout buffer. Confirm you can collect a fixed number of steps and that
+   shapes line up. No learning yet.
+2. **Networks and action sampling.** Implement `GaussianPolicy` and `ValueNet`.
+   Check that `distribution(obs).sample()` produces in-range-ish actions and
+   that `log_prob` and `entropy` return finite tensors of the right shape.
+3. **Advantages and returns.** Implement discounted (or $n$-step) returns and
+   `advantage = return - value`, then normalize advantages per batch. A common
+   bug: forgetting to detach the value target or the old log-probs — capture
+   `old_logprob` at collection time and treat it as a constant in the update.
+4. **The PPO update with clipping on.** Implement `ppo_update` with `use_clip=True`.
+   Log `approx_kl` (mean of `old_logprob - new_logprob`) and `clip_fraction`
+   (fraction of samples where the clip was active). If `approx_kl` per update is
+   tiny and returns climb, the trust region is doing its job.
+5. **Tune to a stable baseline.** Get clip-on PPO to reliably improve returns on
+   your chosen env. Freeze this config — every hyperparameter here is reused
+   verbatim in the ablation.
+6. **Flip the switch.** Add `use_clip=False` and confirm the code path runs.
+   Now you are ready for the artifact.
+
+Sensible starting hyperparameters (adjust to your env): learning rate ~3e-4,
+$\gamma = 0.99$, clip $\epsilon = 0.2$, 4–10 update epochs per rollout,
+minibatches of 64, rollout length 2048, `vf_coef = 0.5`, `ent_coef = 0.0`–0.01.
+
+## The checkable artifact — clip and GAE ablations
+
+**Claims under test:** removing the clip destabilizes training, while $\lambda$
+changes the bias/variance and learning profile of the same clipped agent.
+
+### Methodology
+
+- **Two arms, one difference.** Arm A: `use_clip=True`. Arm B: `use_clip=False`.
+  *Every other hyperparameter is identical* — same learning rate, same epochs,
+  same minibatch size, same rollout length, same $\gamma$, same coefficients,
+  same network init scheme. The clip flag is the only variable.
+- **Multiple seeds.** Run each arm across at least 3–5 random seeds. RL variance
+  is high; a single seed proves nothing. Fix the seed set and use the same set
+  for both arms.
+- **Match the compute budget.** Both arms train for the same number of
+  environment steps (not the same wall-clock, not the same number of updates if
+  those differ).
+- **Log per update:** mean episode return, `approx_kl`, `clip_fraction`
+  (meaningful only in Arm A), policy-loss and value-loss, and the policy's mean
+  action std (a direct read on collapse).
+- **Report:** mean episode return vs. environment steps, with a band across
+  seeds (mean ± std or min–max), for both arms on one plot.
+- **GAE sweep:** with clipping enabled, run at least
+  $\lambda \in \{0, 0.5, 0.95, 1.0\}$ on the same seed set. Report final return,
+  steps to threshold, and empirical advantage variance. Do not combine this sweep
+  with the clipping ablation; isolate one variable at a time.
+
+### Expected result shape
+
+- **Arm A (clip on):** returns rise and hold; `approx_kl` per update stays small
+  and bounded; `clip_fraction` is nonzero (the clip is actively engaging);
+  action std shrinks gradually, not catastrophically. The seed band stays
+  reasonably tight.
+- **Arm B (clip off):** early updates may look fine, then returns spike and
+  collapse or oscillate wildly; `approx_kl` per update grows large (the policy
+  is leaping); action std implodes toward zero or blows up; the seed band is
+  wide and erratic. Some seeds may briefly outperform Arm A before falling over
+  — that transient is part of the story, not a counterexample.
+
+The artifact is *not* "Arm A gets a higher final number." It is the qualitative
+divergence: **stable, bounded-KL improvement with the clip vs. large-KL collapse
+without it, at identical settings.** If Arm B does not destabilize, your update
+is probably too gentle to expose it — increase the number of update epochs per
+rollout (more epochs on stale data is what makes the unconstrained surrogate
+dangerous) and re-run both arms.
+
+## How to run and test it
+
+Wire `ablation.py` to run both arms and emit the comparison plot:
+
+```bash
+# from the repo root, using the course's uv environment
+uv run python courses/reinforcement-learning/week09/ablation.py --seeds 0 1 2 3 4
+```
+
+Recommended automated checks in `tests/test_ppo.py` (fast, no full training run):
+
+- **Shapes and finiteness:** one `ppo_update` step on a tiny synthetic batch
+  returns finite losses and leaves parameters finite.
+- **Clip actually clips:** with a hand-built batch where `ratio` exceeds
+  $1+\epsilon$ on positive-advantage samples, `clip_fraction > 0` and the
+  clipped policy loss differs from the unclipped one.
+- **Ablation switch is wired:** `use_clip=True` and `use_clip=False` on the same
+  batch produce different policy-loss values.
+- **Advantage normalization:** normalized advantages in a batch have ~zero mean
+  and ~unit std.
+
+Run the tests with:
+
+```bash
+uv run pytest courses/reinforcement-learning/week09/tests/ -q
+```
+
+A green test suite tells you the mechanics are correct; the ablation plot is
+what tells you the *concept* landed.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** Runs on CPU — a low-dimensional continuous-control env (Pendulum
+  or similar) trains in minutes per seed. A GPU (e.g. a free Colab T4) speeds up
+  iteration and larger sweeps but is not required.
+- **Time budget:** ~15–20 hours AI-assisted: most of it in getting clip-on PPO
+  stable and tuned, then the ablation runs and plotting are quick.
+- **Cost:** \$0. Gymnasium continuous-control environments run locally; no hosted
+  API calls anywhere in this week.
+- **Subscriptions / accounts:** none required. No Docker or cloud account unless
+  you choose to rent a GPU purely to iterate faster.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Gymnasium continuous-control runner, multi-seed logging, and clip/lambda ablation plots.
+- **Inspect or write yourself:** **Generalized Advantage Estimation** ($\hat{A}_t = \sum_l (\gamma\lambda)^l \delta_{t+l}$) and the **PPO clipped surrogate** $\min(\rho_t \hat{A}_t, \text{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\hat{A}_t)$.
+- **Break on purpose:** Remove clipping (set $\epsilon = 100$) across multiple inner epochs and watch the policy take one huge destructive step and collapse; sweep $\lambda \in \{0, 0.95, 1.0\}$ to see the TD-bias vs. MC-variance dial.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- OpenAI [*Spinning Up — Proximal Policy Optimization*](https://spinningup.openai.com/en/latest/algorithms/ppo.html) — cleanest explanation of clipping + GAE.
+- Costa Huang, [*The 37 Implementation Details of PPO*](https://iclr-blog-track.github.io/2022/03/25/ppo-implementation-details/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Schulman et al. (2016), [*GAE*](https://arxiv.org/abs/1506.02438) — Equation 16 & Schulman et al. (2017), [*PPO*](https://arxiv.org/abs/1707.06347) — Figure 1 & Equation 7.

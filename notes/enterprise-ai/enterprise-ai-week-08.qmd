@@ -1,0 +1,480 @@
+---
+id: enterprise-ai-week-08
+title: EAI08. Data Lifecycle and Right-to-Delete
+status: active
+source_path: enterprise-ai/week08.md
+---
+# EAI08. Data Lifecycle and Right-to-Delete
+
+- **Course:** [Enterprise AI Engineering](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Deleting data from an AI system is harder than deleting a row, because the data
+has been copied into places you have to remember exist. This week implements data
+lifecycle management — TTL-based expiry, and a "delete this user's data" request
+that finds and removes it across every store it was copied into, including logs,
+caches, and vector embeddings. A verified deletion confirms a specific user's data
+is absent from the primary store, logs, caches, and vector embeddings after the
+request completes. The result is a concrete inventory of every place user data
+actually ends up in a typical AI system, and proof it can all be found and
+removed.
+
+## Prerequisites
+
+- **Tools:** comfort with Docker Compose, because you stand up several stores this
+  week, and a hosted LLM API key for the one place embeddings are generated.
+- **Conceptual — a RAG-shaped system to delete from.** Week 3's permission-aware
+  RAG (or any pipeline that embeds user content into a vector store) is the natural
+  system to apply this week's deletion to. You do not need its code; you need the
+  *shape*: user text goes in, gets logged, cached, embedded, and indexed.
+- **Conceptual — immutable audit logs.** Week 2 argued compliance is "can we prove
+  it, after the fact," which pushes toward append-only, never-deleted logs. That is
+  in direct tension with a right-to-delete request. You do not need Week 2's code;
+  you need to hold both ideas at once, because reconciling them is the intellectual
+  core of this week (see *Crypto-shredding*, below).
+- **Regulatory literacy, at a working level.** You should know what GDPR Article 17
+  ("right to erasure") and CCPA deletion requests ask for in plain terms: on a
+  verified request, a data subject's personal data must be erased across the
+  controller's systems within a bounded window. You are building the mechanism, not
+  giving legal advice.
+
+## Why deletion is the hard problem
+
+A relational `DELETE ... WHERE user_id = ?` is a solved problem. The reason
+enterprise deletion is hard is that a modern AI system is a **copy machine**: a
+single piece of user text is duplicated, transformed, and scattered the moment it
+enters the pipeline. By the time a request finishes, that one paragraph may exist
+as:
+
+- a **row** in the primary transactional database (the source of truth),
+- one or more **log lines** (request/response logs, error traces, access logs),
+- a **cache entry** (an LLM-response cache keyed by prompt hash, a session cache),
+- a **vector embedding** plus its **payload/metadata** in a vector store,
+- a **derived artifact** (a summary, an extracted-entity table, an eval dataset row),
+- and a **backup/snapshot** taken on a schedule you don't control interactively.
+
+Deleting the row leaves the other six copies intact. Right-to-delete is therefore
+not a query — it is a **fan-out orchestration problem** over a set of stores you
+must first be able to *enumerate*. The single most common failure mode is not a
+bug in any one deleter; it is **forgetting a store exists**. This week's real
+deliverable is the discipline that prevents that: a maintained inventory of every
+place data lands, and a deletion path that provably touches all of them.
+
+### The copy fan-out, drawn
+
+```mermaid
+flowchart TD
+    U[User submits text] --> API[Ingest API]
+    API --> DB[(Primary DB row)]
+    API --> LOG[Request/response logs]
+    API --> EMB[Embedding model]
+    EMB --> VEC[(Vector store: embedding + payload)]
+    API --> CACHE[(LLM response / session cache)]
+    DB --> DERIVED[Derived artifacts: summaries, evals]
+    DB --> BK[(Scheduled backups / snapshots)]
+    VEC --> BK
+    LOG --> BK
+```
+
+Every terminal node in that graph is a place a deletion request must reach. The
+arrows *into* `BK` (backups) are the ones that make "complete" deletion genuinely
+hard, and the reason crypto-shredding exists.
+
+## Core concepts
+
+- **Data lifecycle.** The stages a datum passes through: *ingest → active use →
+  expiry → deletion*. Lifecycle management means every datum has a defined end
+  state, not an indefinite one. "We keep everything forever" is a lifecycle policy
+  too — usually a non-compliant one.
+- **Retention policy & TTL.** A rule assigning each data *class* a maximum
+  lifetime. A **time-to-live (TTL)** attaches an expiry timestamp to a record so a
+  sweeper (or the store itself) can remove it once
+  $t_\text{now} > t_\text{created} + \text{TTL}$. TTL handles the *routine, policy-
+  driven* deletions (e.g. "raw request logs live 30 days"); right-to-delete handles
+  the *on-demand, subject-driven* ones.
+- **Right-to-delete / erasure.** An on-demand request to remove *all* data tied to
+  a specific subject, across all stores, within a bounded SLA. Distinct from TTL: it
+  is targeted (one subject), immediate (not schedule-driven), and must be
+  **verifiable**.
+- **The copy fan-out problem.** The observation above: deletion completeness is
+  bounded by inventory completeness. You can only delete from stores you know about.
+- **Data-store inventory / registry.** The living map from *store* → *how to find a
+  subject's data there* → *how to delete it*. If it isn't in the registry, it won't
+  be deleted, and no one will notice until an audit or a regulator does.
+- **Crypto-shredding.** Instead of physically overwriting data in an immutable or
+  hard-to-reach store (append-only logs, backups), encrypt each subject's data
+  under a **per-subject key** and, on deletion, destroy that key. The ciphertext may
+  physically remain — in a backup, in an append-only log — but with the key gone it
+  is **computationally irrecoverable**, which regulators broadly accept as erasure.
+  This is how you reconcile right-to-delete with Week 2's immutable audit log: the
+  audit log keeps its append-only integrity (nothing is edited or removed), yet the
+  personal data inside it becomes permanently unreadable. Formally, erasure of
+  subject $s$ reduces to a single action — delete $k_s$ — and every ciphertext
+  $\text{Enc}_{k_s}(\cdot)$ everywhere becomes junk simultaneously.
+- **Verifying absence.** Deletion is not "we ran the delete." It is "we then looked
+  everywhere and the data is provably gone." Absence is a *positive* check you must
+  design: for each store, a query that should return **zero** matching records after
+  deletion.
+- **Auditing the deletion itself.** The one record you must *keep* is proof that
+  you deleted. A deletion request generates its own audit entry: who requested,
+  which subject, which stores were fanned out to, what each returned, when it
+  completed. That record contains no personal data — only identifiers and outcomes
+  — so it survives the deletion it describes.
+
+### The tension, stated precisely
+
+Week 2 wants logs that are **append-only and never mutated** (integrity). Article 17
+wants a subject's personal data **gone** (erasure). Naively these conflict. The
+resolution is to separate *the record* from *the readable content*:
+
+$$
+\underbrace{\text{keep every log entry}}_{\text{audit integrity}}
+\quad\wedge\quad
+\underbrace{\text{destroy } k_s}_{\text{erasure}}
+\;\Rightarrow\;
+\text{entry persists, content } \text{Enc}_{k_s}(\text{PII}) \text{ is irrecoverable.}
+$$
+
+You never delete from the audit log; you make the parts of it that were personal
+unreadable. That is the design idea this week asks you to implement in miniature.
+
+## What you're building
+
+A small service (call it `lifecycle`) that sits over a realistic constellation of
+stores and exposes two operations — **expire (TTL sweep)** and **erase (right-to-
+delete)** — plus a **verifier** that proves an erase actually cleared every store.
+The stores are deliberately heterogeneous so the fan-out is real:
+
+- a **primary database** (Postgres) — the source-of-truth rows,
+- a **cache** (Redis) — LLM-response/session cache with native TTL,
+- a **vector store** (a local, CPU-friendly one: Qdrant, Chroma, or FAISS + a
+  sidecar id map) — embeddings + payloads,
+- an **append-only audit log** (a table or file you never delete from) holding
+  crypto-shredded content,
+- a **key store** (even a simple keyring table) mapping `subject_id → key`.
+
+Everything runs locally under Docker Compose. The only outbound call is to a hosted
+embedding endpoint when you ingest, and you keep that seam thin so most of the week
+runs offline.
+
+### File structure
+
+```
+week08/
+├── README.md
+├── pyproject.toml
+├── .env.example                # LLM/EMBEDDING_API_KEY, store URLs — never .env
+├── docker-compose.yml          # postgres + redis + vector store
+├── src/
+│   └── lifecycle/
+│       ├── __init__.py
+│       ├── config.py           # loads store URLs + api key from env
+│       ├── crypto.py           # per-subject key gen, encrypt, decrypt, shred
+│       ├── registry.py         # DataStore protocol + StoreRegistry (the inventory)
+│       ├── stores/
+│       │   ├── __init__.py
+│       │   ├── primary_db.py   # DataStore over Postgres rows
+│       │   ├── cache.py        # DataStore over Redis (native TTL + explicit delete)
+│       │   ├── vector.py       # DataStore over the vector index (delete-by-id)
+│       │   └── audit_log.py    # append-only; "delete" == crypto-shred the payload
+│       ├── ingest.py           # writes one user record into ALL stores (the fan-out)
+│       ├── ttl.py              # TTLSweeper: expire records past their lifetime
+│       ├── erase.py            # DeletionOrchestrator: fan-out erase across registry
+│       └── verify.py           # DeletionVerifier: prove absence in every store
+├── scripts/
+│   ├── seed.py                 # ingest N synthetic users' data across all stores
+│   └── run_erase.py            # CLI: erase one subject, then verify + print report
+└── tests/
+    ├── test_registry.py
+    ├── test_ttl.py
+    ├── test_erase.py
+    └── test_verify.py
+```
+
+### Stub interfaces
+
+Signatures and docstrings only — bodies are `...`/`# TODO`. The whole point is that
+you implement the fan-out and the verification yourself; do not paste in a finished
+orchestrator.
+
+The **inventory** is the spine. Every store implements one small protocol so the
+orchestrator can loop over them uniformly — and adding a new store *forces* you to
+register it here, which is exactly the discipline that prevents forgotten copies.
+
+```python
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class DataStore(Protocol):
+    """One place user data lands. Every store the system writes to MUST implement
+    this and be registered, or its copies will never be deleted."""
+
+    name: str  # human-readable store id, used in the deletion audit record
+
+    def locate(self, subject_id: str) -> list[str]:
+        """Return the ids/keys of every record tied to subject_id in this store.
+        Used both to delete and, afterward, to verify absence. Must be exhaustive."""
+        ...
+
+    def delete(self, subject_id: str) -> int:
+        """Remove (or crypto-shred) all of subject_id's records here. Return the
+        count acted on. Must be idempotent: a second call returns 0."""
+        ...
+
+    def count_remaining(self, subject_id: str) -> int:
+        """Post-deletion probe: how many of subject_id's records are still findable.
+        The verifier asserts this is 0 (or that all remaining are crypto-shredded)."""
+        ...
+
+
+class StoreRegistry:
+    """The data-store inventory — the single source of truth for 'where does data
+    go.' The orchestrator and verifier both iterate this; nothing else enumerates
+    stores."""
+
+    def register(self, store: DataStore) -> None:
+        ...
+
+    def all(self) -> list[DataStore]:
+        ...  # TODO: return every registered store, stable order for reproducible reports
+```
+
+The **orchestrator** fans a single erase across the whole registry and records what
+happened. Note the audit tension: it *writes* a deletion record (keep) while it
+*shreds/deletes* subject content (erase).
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class StoreResult:
+    store: str
+    located: int      # records found before deletion
+    deleted: int      # records acted on
+    remaining: int    # MUST be 0 for a complete deletion
+
+@dataclass
+class DeletionReport:
+    subject_id: str
+    started_at: str
+    finished_at: str
+    results: list[StoreResult]
+    complete: bool    # True iff every StoreResult.remaining == 0
+
+class DeletionOrchestrator:
+    def __init__(self, registry: StoreRegistry, keyring: "Keyring", audit: "AuditLog") -> None:
+        ...
+
+    def erase(self, subject_id: str) -> DeletionReport:
+        """Right-to-delete fan-out:
+        1. For each store in the registry: locate -> delete -> record counts.
+        2. Crypto-shred: destroy the subject's key so shredded ciphertext elsewhere
+           (audit log, any backup) becomes irrecoverable.
+        3. Append ONE deletion record to the audit log (identifiers + outcomes only,
+           NO personal data) — this survives the erase it describes.
+        4. Return a DeletionReport; complete only if every remaining count is 0.
+        """
+        ...  # TODO: fan out; do NOT stop on first store — a partial delete is a leak
+```
+
+The **crypto-shred** primitive is what lets an append-only store honor erasure
+without violating its own append-only invariant.
+
+```python
+class Keyring:
+    """subject_id -> symmetric key. Shredding == destroying the key."""
+
+    def key_for(self, subject_id: str) -> bytes:
+        """Return (creating if absent) the per-subject key."""
+        ...
+
+    def shred(self, subject_id: str) -> None:
+        """Irreversibly destroy subject_id's key. After this, every
+        Enc_key(payload) for this subject anywhere is permanently unreadable."""
+        ...  # TODO: delete the key material; ensure no copy lingers in a cache
+
+
+def encrypt(plaintext: bytes, key: bytes) -> bytes: ...
+def decrypt(ciphertext: bytes, key: bytes) -> bytes:
+    """Raise (or return a tombstone) if the key has been shredded — that failure IS
+    the proof of erasure for shredded stores."""
+    ...
+```
+
+The **TTL sweeper** handles the routine, policy-driven deletions — a different code
+path from erase, sharing the same registry.
+
+```python
+class TTLSweeper:
+    def __init__(self, registry: StoreRegistry, now: "Callable[[], float]") -> None:
+        ...
+
+    def sweep(self) -> dict[str, int]:
+        """For each store that supports expiry, delete records whose
+        created_at + ttl < now(). Return {store_name: expired_count}. Redis can do
+        this natively; the DB and vector store need an explicit expiry query."""
+        ...  # TODO: per-class TTLs; log an aggregate, not per-record PII
+```
+
+The **verifier** turns "we ran delete" into "the data is provably gone."
+
+```python
+class DeletionVerifier:
+    def verify(self, subject_id: str, registry: StoreRegistry) -> "VerificationResult":
+        """For EVERY store: assert count_remaining(subject_id) == 0, and for shredded
+        stores assert the ciphertext no longer decrypts. Return per-store pass/fail.
+        A single non-zero remaining count makes the whole verification FAIL."""
+        ...
+```
+
+## How to build it — milestones
+
+1. **Stand up the stores.** `docker-compose up` for Postgres, Redis, and your
+   vector store. Confirm each is reachable from `config.py` using values pulled from
+   the environment — never hard-code URLs or the API key.
+2. **Ingest that fans out.** Implement `ingest.py` so a single user submission
+   writes to *all* stores: a DB row, a log/audit entry (with its content encrypted
+   under the subject's key), a cache entry, and an embedding + payload in the vector
+   store. This is where copies are born; make the fan-out explicit and enumerable.
+3. **Build the registry.** Implement `DataStore` for each store and register them.
+   Treat the registry as the *only* enumerator of stores — this is the anti-
+   forgotten-copy discipline in code form.
+4. **Crypto layer.** Implement per-subject key generation, `encrypt`/`decrypt`, and
+   `shred`. Prove that after `shred`, `decrypt` fails on previously-written
+   ciphertext. This is your erasure mechanism for the append-only audit log.
+5. **TTL sweep.** Implement `TTLSweeper`. Give each data class a retention (e.g.
+   raw logs 30 days, cache 1 day, primary rows until erased). Verify expired
+   records vanish and fresh ones survive.
+6. **Deletion orchestrator.** Implement `erase()`: fan out across the registry,
+   shred the key, and append exactly one PII-free deletion record to the audit log.
+   Make it idempotent and make it *not* short-circuit on the first store.
+7. **Verifier + report.** Implement `DeletionVerifier` and wire `run_erase.py` to
+   erase then verify then print a `DeletionReport`. Green means every store returned
+   zero remaining.
+8. **Seed + demo.** `scripts/seed.py` ingests several synthetic users so you can
+   erase one and show the others are untouched (deletion is targeted, not a truncate).
+
+## Checkable artifact — Verified Deletion Sweep
+
+The deliverable that demonstrates the abstract's claim is a **verified deletion
+report** for one specific subject, showing their data is absent from *every* store
+after an erase — and, as a control, that another subject's data is untouched.
+
+**Methodology.**
+
+1. Seed the system with $N$ synthetic subjects, each fanned out across all stores.
+   Record, per store, `count_remaining(subject_id)` *before* deletion — every count
+   should be $> 0$ (proving the copy actually landed there, so the later zero is
+   meaningful and not a store you never wrote to).
+2. Run `erase(target_subject)`.
+3. Run `verify(target_subject)`: for every store assert `count_remaining == 0`, and
+   for crypto-shredded stores assert the stored ciphertext no longer decrypts.
+4. Run `verify(other_subject)` as a **negative control**: their counts must be
+   *unchanged* — you deleted one subject, not the dataset.
+5. Confirm exactly one PII-free deletion record now exists in the audit log for the
+   target, and that the audit log's append-only invariant still holds (no prior
+   entry was mutated or removed).
+
+**Expected shape of the result.** A single report — printed and/or written to
+`results/deletion_report.json` — of roughly this form:
+
+| store | located before | deleted | remaining after |
+| --- | ---: | ---: | ---: |
+| primary_db | 3 | 3 | **0** |
+| cache | 2 | 2 | **0** |
+| vector | 5 | 5 | **0** |
+| audit_log (crypto-shred) | 4 | 4 | **0** (ciphertext no longer decrypts) |
+
+plus:
+
+- `complete: true` iff every `remaining after` is `0`;
+- the negative-control subject's counts **identical** before and after;
+- one new audit entry: `{subject_id, requested_by, stores_touched, completed_at}`
+  and no personal data;
+- a demonstrated `decrypt` failure on the shredded subject's audit content — the
+  concrete proof that "the record remains but the data is gone."
+
+The headline claim you can defend in an interview: *"for an arbitrary user I can
+name every place their data lives, delete it across all of them, and produce a
+report proving zero remain — including embeddings and append-only logs."*
+
+## How to run & test
+
+```bash
+# from within courses/enterprise-ai/week08/
+cp .env.example .env            # then fill in EMBEDDING_API_KEY; keep .env untracked
+docker compose up -d            # postgres + redis + vector store
+uv sync                         # or: pip install -e .
+
+uv run python scripts/seed.py --users 5          # fan data out across all stores
+uv run python scripts/run_erase.py --subject u_2 # erase u_2, verify, print report
+uv run pytest
+```
+
+What the tests assert (mechanism, not just "it ran"):
+
+- `test_registry.py`: every registered store satisfies the `DataStore` protocol;
+  the orchestrator and verifier enumerate **only** via the registry (a store not
+  registered is provably never touched — the failure this whole design guards
+  against).
+- `test_ttl.py`: a record past its retention is swept; a fresh one survives; the
+  sweep reports aggregate counts and logs **no** per-record PII.
+- `test_erase.py`: after `erase`, every store's `count_remaining` is 0; a second
+  `erase` is a no-op (idempotent); a store raising mid-fan-out does **not** leave
+  the others un-attempted (a partial delete must surface as `complete: false`, not
+  as a silent leak).
+- `test_verify.py`: verification fails if *any* single store still holds a record;
+  after crypto-shred, `decrypt` on the subject's audit content raises; the negative-
+  control subject is untouched; and the append-only audit log gains exactly one
+  PII-free deletion record while no prior entry changed.
+
+## Security & compliance notes
+
+- **Completeness over convenience.** A deletion that skips one store is worse than
+  no deletion, because it produces a false compliance signal. The orchestrator must
+  fan out to *every* registered store and fail loudly (`complete: false`) if any
+  remains non-zero — never swallow a per-store error.
+- **Audit the deletion, not the data.** Keep a permanent, append-only record that a
+  deletion happened — identifiers, stores touched, timestamps, requester — and
+  ensure it contains **no** personal data, so it can outlive the very data it
+  describes.
+- **Right-to-delete vs. immutable audit log.** Resolve the tension with crypto-
+  shredding, not by deleting from the audit log: encrypt personal content under a
+  per-subject key, and on erasure destroy the key. The log keeps its append-only
+  integrity; the content becomes computationally irrecoverable. Note in your README
+  where this leaves *backups* (they hold shredded ciphertext too, so key destruction
+  erases them at their next natural rotation without touching immutable media).
+- **No secrets committed.** The embedding API key and store credentials come from
+  the environment; commit a `.env.example` with empty placeholders and keep the real
+  `.env` untracked. This is the same habit every other week in the course inherits.
+- **Verifiability is the product.** Treat "prove absence" as a first-class feature,
+  not an afterthought — the report is what a regulator or an internal auditor
+  actually accepts, and it's the artifact that makes this week interview-ready.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. This week is data-lifecycle *logic* across heterogeneous
+  stores, not model compute; a laptop runs the whole Docker Compose stack.
+- **Cost:** a few dollars at most — a small hosted embedding allowance used only at
+  ingest (well within the course's under-\$50 total). The databases, cache, and
+  vector store all run locally in Docker at \$0.
+- **Subscriptions / secrets:** one hosted LLM/embedding API key (any of the
+  course's supported providers) and Docker. Keep the key in an untracked `.env`,
+  with a committed `.env.example` placeholder; no cloud account or GPU is required
+  this week.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Multi-store synthetic AI app (SQLite/Postgres + vector index + cache + structured logs) and deletion verifier.
+- **Inspect or write yourself:** The **Data Inventory Map** (every store holding user data) and the cascading **Right-to-Delete (`DELETE /users/{id}/data`)** workflow + TTL expiry job + post-delete absence assertions across all 4 stores.
+- **Break on purpose:** Delete the user row *only* from the primary SQL database and run your absence verifier — watch the user's PII/embeddings survive in the vector store, semantic cache, and app logs!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- GDPR Article 17 (*Right to Erasure*) Practitioner Summaries & OWASP Privacy Risks.
+
+**Canonical paper / spec (optional 10-min check):**
+- Bourtoule et al. (2021), [*Machine Unlearning (SISA)*](https://arxiv.org/abs/1912.03817) — skim Section 1 (why deleting from trained weights differs from deleting from RAG/caches).

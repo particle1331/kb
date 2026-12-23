@@ -1,0 +1,464 @@
+---
+id: ai-apps-week-22
+title: 'AI22. Capstone: Measure What Each Technique Adds'
+status: active
+source_path: ai-apps/week22.md
+---
+# AI22. Capstone: Measure What Each Technique Adds
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Combine three retained course techniques in one supplied document-question application:
+layout-aware chunking from Guide 3, semantic caching from Guide 19, and indirect
+prompt-injection defense from Guide 21. Run all eight on/off combinations while holding the
+evaluation set, model responses, prompts, and scoring rules fixed.
+
+The artifact is an ablation report showing what each technique changes, whether two
+techniques interact, and which conclusions remain uncertain. The capstone depends on these
+named active guides and Guide 14's uncertainty concepts; it does not use a numeric range
+that silently includes elective guides.
+
+## The project
+
+The capstone combines three techniques in one small application and measures what each one
+contributes. The application is only part of the work. A runner evaluates every on/off
+combination while the model responses, prompts, data, and scoring rules stay the same.
+
+A useful default is a **document question-answering assistant** with:
+
+- layout-aware chunking from Week 3;
+- semantic caching from Week 19; and
+- indirect prompt-injection defense from Week 21.
+
+For this assistant, measure faithfulness on 24–40 fixed questions. The runner evaluates the
+eight configurations from “nothing enabled” through “all three enabled.” The resulting
+table can answer questions that a single before-and-after comparison cannot:
+
+- Did layout-aware chunking improve the answer when the other two techniques were
+  enabled?
+- Did caching reduce cost without changing answer quality?
+- Did the injection defense help on hostile documents, and did it affect normal
+  documents?
+- Did two techniques work better together, or did one make the other less useful?
+
+The final artifact is `reports/ablation.md`, a short report containing the fixed
+experiment settings, all eight results, uncertainty intervals, and your reading
+of the evidence. A result showing that a technique made no measurable difference
+is useful. So is a result showing that a technique hurt or that the experiment
+was too small to decide.
+
+## A concrete example
+
+Consider an assistant that answers questions about annual reports. The model,
+system prompt, retrieval corpus, question set, and scorer stay the same for every
+run. Only the three technique switches change:
+
+| Configuration | Chunking | Cache | Injection defense |
+| --- | --- | --- | --- |
+| Baseline | off | off | off |
+| Chunking only | on | off | off |
+| Cache only | off | on | off |
+| Defense only | off | off | on |
+| Chunking + cache | on | on | off |
+| Chunking + defense | on | off | on |
+| Cache + defense | off | on | on |
+| Full system | on | on | on |
+
+The baseline provides the reference score. Comparing the full system with the
+baseline shows whether the combined application changed the metric. Comparing the
+full system with the same system with chunking turned off shows what chunking adds
+in the likely shipped configuration. The other six runs show whether that answer
+changes when the technique's companions change.
+
+This comparison is called an **ablation**: one part of a system is removed while
+the rest stays in place. In this capstone, the “part” is a technique switch. The
+experiment is credible only if “off” means the exact baseline path, rather than a
+second implementation with different defaults.
+
+## Why the eight runs matter
+
+With three techniques, there are $2^3 = 8$ possible on/off combinations. Running
+all eight is a **full factorial design**. This makes it possible to study both
+individual changes and interactions between changes.
+
+An **interaction** means that the effect of one technique depends on another. For
+instance, caching might save little with ordinary chunking but save much more when
+layout-aware chunking produces stable requests. The experiment should show that
+pattern instead of leaving the answer to guesswork based on the full-system score.
+
+A one-at-a-time comparison would need only four runs: the full system and one run
+with each technique removed. That is a reasonable shortcut in a larger experiment,
+but it cannot reveal all of the interactions. Use the full eight-run design here;
+the evaluation set is intentionally small enough to make it practical.
+
+## Prerequisites and scope
+
+- **Guide 3:** layout-aware chunking and its baseline.
+- **Guide 19:** semantic response reuse and its exact-match baseline.
+- **Guide 21:** the bounded indirect prompt-injection defense used by the local fixture.
+- **Guide 14:** uncertainty concepts for interpreting paired differences.
+- **A fixed evaluation set.** This is a small collection of inputs and expected
+  answers or labels. Every configuration must use the same collection.
+
+Use adapters around earlier implementations or the small conforming stubs specified here.
+No portfolio project or guide outside the retained active set is required. Alternative
+techniques are optional and must come from the retained set: Guides 1, 3, 5, 6, 8, 10, 11,
+13–16, and 19–21.
+
+## The experiment rules
+
+Before writing the runner, make a list of what must remain unchanged. This list is
+the experiment manifest. For this week, it includes:
+
+- the evaluation examples and their hash;
+- the model and decoding settings, such as temperature and maximum tokens;
+- the prompt templates and their hash;
+- the retrieval corpus;
+- the random seed;
+- the scoring function and its version; and
+- any other setting that could affect the result.
+
+The only intended change between configurations is whether technique A, B, or C
+is enabled. The runner should refuse to score a run when a manifest value differs.
+This turns an accidental prompt or data change into an obvious error instead of a
+misleading result.
+
+The evaluation set should contain cases that give the selected techniques a fair
+chance to matter. For the example above, include table-heavy pages, repeated or
+paraphrased questions, and documents containing clearly labeled prompt-injection
+fixtures. Keep those fixtures local and defensive; do not test a disabled defense
+against live third-party content.
+
+## Project structure
+
+The project has two connected parts:
+
+1. an application that applies three techniques, each controlled by an on/off
+   switch; and
+2. an evaluation harness that runs all eight configurations and writes the report.
+
+A possible project layout is:
+
+```
+week22/
+├── README.md                  # this guide
+├── pyproject.toml             # dependencies for the three fixed techniques
+├── .env.example               # key names only; never commit .env
+├── config/
+│   └── ablation.yaml          # manifest and technique flags
+├── src/
+│   ├── app.py                 # combined application pipeline
+│   ├── techniques/
+│   │   ├── base.py            # shared technique interface
+│   │   ├── layout_chunking.py
+│   │   ├── semantic_cache.py
+│   │   └── injection_defense.py
+│   ├── metric.py              # per-example scores and primary metric
+│   └── harness/
+│       ├── config.py          # manifest and configuration enumeration
+│       ├── runner.py          # execute the eight configurations
+│       ├── stats.py           # contributions, interactions, and intervals
+│       └── report.py          # write the report and figure
+├── data/
+│   └── eval.jsonl             # frozen evaluation examples
+└── reports/
+    └── ablation.md            # generated report
+```
+
+The layout can change, but keep the separation between the application, the
+metric, and the experiment runner. It should be possible to test the statistics
+with made-up scores without making a model call.
+
+### The technique interface
+
+Each technique needs a common interface so the harness can switch it on and off
+without knowing how it works:
+
+```python
+# src/techniques/base.py
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class Technique(Protocol):
+    """One retained technique with a true on/off switch."""
+
+    name: str
+
+    def enabled(self, cfg: "RunConfig") -> bool:
+        """Return whether this technique is enabled for the run."""
+        ...
+
+    def apply(self, ctx: "PipelineContext") -> "PipelineContext":
+        """Apply the technique, or return ctx unchanged when it is off."""
+        ...  # TODO: implement the mechanism and the exact no-op path
+```
+
+When a technique is off, return the same baseline behavior that the application
+would have used if the technique had never been added. Test this directly. For
+example, disabling the cache should not leave behind a different prompt or a
+different retrieval limit.
+
+### The run configuration
+
+Each run combines the fixed manifest with a set of enabled technique names:
+
+```python
+# src/harness/config.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class HeldConstant:
+    """Settings that must be identical in every run."""
+    model: str
+    decoding: dict          # temperature, top_p, max_tokens, ...
+    seed: int
+    eval_set_hash: str
+    prompt_hash: str
+    scorer_version: str
+
+@dataclass(frozen=True)
+class RunConfig:
+    """One point in the three-technique on/off experiment."""
+    flags: frozenset[str]
+    held: HeldConstant
+
+    @staticmethod
+    def full_factorial(
+        technique_names: list[str], held: HeldConstant
+    ) -> list["RunConfig"]:
+        """Return one configuration for every subset of technique_names."""
+        ...  # TODO: enumerate exactly 2**len(technique_names) configurations
+```
+
+The empty flag set is the baseline. The set containing all three names is the full
+system. Store the flags as a set rather than relying on list order so each result
+has an unambiguous identity.
+
+### Running and scoring configurations
+
+Keep the per-example scores. They are needed to estimate uncertainty later, and
+they make it possible to inspect which examples changed between two configurations.
+
+```python
+# src/harness/runner.py
+from dataclasses import dataclass
+
+@dataclass
+class RunResult:
+    flags: frozenset[str]
+    metric: float
+    per_example: list[float]
+
+def run_configuration(app, eval_set, cfg) -> RunResult:
+    """Run every fixed evaluation example under one configuration."""
+    ...  # TODO: verify the manifest, run the app, score each example
+
+def run_ablation(app, eval_set, configs) -> list[RunResult]:
+    """Run all configurations and return one result for each."""
+    ...  # TODO: call run_configuration for each config
+```
+
+Choose one primary metric that reflects the application's purpose. Examples
+include answer accuracy, faithfulness, cost per correct answer, or end-to-end
+latency. Keep the per-example version of that metric whenever possible. If your
+application has an important safety or cost measure, record it as a secondary
+metric, but do not replace the primary metric with a collection of convenient
+proxies.
+
+```python
+# src/metric.py
+def score_example(prediction, ground_truth) -> float:
+    """Return one deterministic score for one example."""
+    ...
+
+def aggregate(scores: list[float]) -> float:
+    """Reduce per-example scores to the report's primary metric."""
+    ...
+```
+
+### Measuring contributions
+
+Let $M(S)$ mean the metric for the configuration whose enabled technique set is
+$S$. If A is not in $S$, A's **marginal contribution** in that context is:
+
+$$
+\Delta_A(S) = M(S \cup \{A\}) - M(S).
+$$
+
+The most practical comparison is the **ship-context contribution**:
+
+$$
+\Delta_A(\{B,C\}) = M(\{A,B,C\}) - M(\{B,C\}).
+$$
+
+It asks what changes when A is added to the otherwise-complete system. Report it
+for all three techniques. Also report a 95% confidence interval, which is a range
+that describes the uncertainty in the estimated difference. With a small fixed
+evaluation set, a paired bootstrap is a simple choice: repeatedly resample the
+same example indices, recompute the difference, and use the 2.5th and 97.5th
+percentiles as the interval.
+
+The effect of A may differ across contexts. A **Shapley value** summarizes those
+contexts as a weighted average of A's marginal contribution over every subset of
+the other techniques. With three techniques, all of the required scores are
+already in the eight-run table.
+
+```python
+# src/harness/stats.py
+def marginal(results, technique: str, given: frozenset[str]) -> float:
+    """Return M(given + technique) - M(given)."""
+    ...
+
+def shapley(results, technique: str, all_techniques: list[str]) -> float:
+    """Average marginal contribution over all contexts."""
+    ...  # TODO: use the standard subset-size weights
+
+def interaction(results, a: str, b: str, holding_off: frozenset[str]) -> float:
+    """Measure whether a and b help or hinder one another."""
+    ...
+
+def bootstrap_ci(
+    per_example_a, per_example_b, iters: int = 10_000
+) -> tuple[float, float]:
+    """Return a 95% interval for the paired metric difference."""
+    ...  # TODO: resample paired example indices and take percentiles
+```
+
+For two techniques A and B, with C held off, the interaction is:
+
+$$
+I_{AB} = [M(\{A,B\}) - M(\{B\})]
+       - [M(\{A\}) - M(\varnothing)].
+$$
+
+A positive value means the pair helps more together than their separate changes
+would suggest. A negative value means the techniques overlap or interfere. Label
+the interaction only when its uncertainty interval supports that conclusion;
+otherwise describe it as inconclusive.
+
+## Build sequence
+
+The core work should take about 15–20 hours.
+
+1. **Inspect the application and choose the metric — about 2 hours.** Trace the supplied
+   document-question path and the three fixed technique switches. Create
+   `config/ablation.yaml` with the model, decoding settings, seed, prompt hash,
+   scorer version, and a placeholder for the evaluation-set hash.
+2. **Create the evaluation set — 2–3 hours.** Prepare 24–40 labeled examples.
+   Include examples that exercise each chosen technique. Save the set, compute its
+   hash, and update the manifest before running the experiment.
+3. **Make the full application work — 3–4 hours.** Integrate all three techniques
+   and confirm that the full configuration produces sensible output. Do this
+   before comparing scores so application bugs are easier to separate from
+   experiment results.
+4. **Test each off switch — about 2 hours.** For each technique, compare the
+   output with the switch off to the baseline path. The switch must be a true
+   no-op, not a weaker version of the technique.
+5. **Run the factorial experiment — about 3 hours.** Enumerate the eight
+   configurations, verify the manifest inside each run, preserve per-example
+   scores, and write the raw results to disk.
+6. **Compute the statistics — about 2 hours.** Calculate ship-context marginal
+   contributions, Shapley values, pairwise interactions, and confidence intervals.
+7. **Write the report — 2–3 hours.** Render the table and one figure, inspect cases
+   changed by each switch, and record limitations.
+
+## The report
+
+Write `reports/ablation.md` in this order:
+
+1. **Question and setup.** Name the application, the three techniques, the primary
+   metric, and the evaluation-set size.
+2. **Held-constant manifest.** Show the exact model, decoding settings, seed,
+   data hash, prompt hash, and scorer version used by every run.
+3. **Full-factorial results.** Include one row for each of the eight configurations:
+
+   | Configuration | A | B | C | Metric | 95% CI |
+   | --- | --- | --- | --- | --- | --- |
+   | Baseline | off | off | off | … | […, …] |
+   | A only | on | off | off | … | […, …] |
+   | … | | | | | |
+   | Full system | on | on | on | … | […, …] |
+
+4. **Contribution analysis.** For each technique, report its ship-context
+   contribution and Shapley value, with intervals where applicable. Report the
+   three pairwise interactions as positive, negative, or inconclusive.
+5. **One figure.** Use a bar chart with error bars for the three ship-context
+   contributions, or an interaction plot that makes the main comparison easy to
+   see.
+6. **Interpretation.** Explain which changes are supported by the data, which
+   effects are uncertain, and whether the full system is worth its added cost or
+   latency. Mention any technique that could be removed without a measurable loss,
+   rather than treating that result as a failure.
+
+The report should contain enough information for another reader to understand your
+conclusion without rerunning the application. Do not invent a positive result. A
+small evaluation set may produce wide intervals or no clear winner; that is a
+valid finding when the report explains the limitation.
+
+## How to run and test
+
+```bash
+cp .env.example .env          # add your hosted-model key; keep .env private
+uv sync                       # or use another environment manager
+
+# Run all eight configurations and write the report.
+uv run python -m src.harness.runner --config config/ablation.yaml
+
+# Inspect the generated report.
+cat reports/ablation.md
+```
+
+Useful tests include:
+
+- **Off-switch test:** turning a technique off produces the exact baseline output
+  for the same input.
+- **Manifest test:** changing the data hash, prompt hash, seed, model, or scorer
+  causes the runner to stop before scoring.
+- **Repeatability test:** running a configuration twice produces the same
+  per-example scores when the model path is deterministic enough for the exercise.
+- **Statistics test:** synthetic scores produce the expected marginal contributions,
+  interactions, and Shapley values. The Shapley values should sum to the full
+  system metric minus the baseline metric.
+- **Report test:** exactly eight configurations appear, and every configuration
+  has the same number of per-example scores.
+
+## Security and operating notes
+
+- Never commit `.env`; commit `.env.example` with names but no secret values.
+- If a selected technique executes model-generated code or reads untrusted content,
+  keep its sandbox or defensive boundary in place for the full application.
+- A run with a disabled defense is an intentionally unsafe baseline. Use only local,
+  clearly labeled attack fixtures for that run; do not send it to live websites,
+  documents, or accounts.
+- Validate evaluation inputs when they enter the application. Content copied from
+  scraping or tool output is data for the experiment, not trusted instructions.
+
+## Hardware, cost, and subscriptions
+
+- **Hardware:** CPU plus a hosted language-model API is enough for the fixed application.
+- **Cost:** set a $15 cap before the run, keep the evaluation set to a few dozen
+  examples, and use one inexpensive hosted model for all eight configurations.
+  Embedding-based techniques add a small embedding cost; record actual usage.
+- **Subscriptions:** one hosted language-model key, such as OpenAI, Anthropic,
+  Azure OpenAI, or Bedrock. Docker is needed only when a selected technique uses a
+  browser or code-execution sandbox.
+
+A polished interface, live documents, deployment, and additional techniques are optional
+follow-on work. The core stops after the fixed eight-configuration experiment and report.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Supplied document-QA fixture, 8-combination factorial runner (`2×2×2`), and ablation report formatter.
+- **Inspect or write yourself:** Exact variable isolation (holding prompts, model outputs, and scoring frozen across all 8 runs) and interaction-term calculation (checking whether caching + injection defense or chunking interact non-additively!).
+- **Break on purpose:** Change two things simultaneously (or let the eval set drift between runs) — see why uncontrolled changes make it impossible to tell which mechanism helped and which hurt.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- *2^k Factorial Experimental Design & Interaction Effects* (concise stats guides) & Eugene Yan, *Controlled Ablations in AI Systems*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Sculley et al. (2018), [*Winner's Curse? On Pace, Progress, and Empirical Rigor*](https://openreview.net/forum?id=rJWF0Fywf) — 4-page call for honest ablations.

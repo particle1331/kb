@@ -1,0 +1,187 @@
+---
+id: systems-security-week-11
+title: SS11. Transactions and Concurrent Updates
+status: active
+source_path: systems-security/week11.md
+---
+# SS11. Transactions and Concurrent Updates
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Give a synthetic organization ten processing credits. Have two clients each request a
+seven-credit job at the same time. A naive implementation can accept both while storing
+a balance of three. You will reproduce that failure deliberately, repair the transaction,
+and check what happens when the same submission arrives twice.
+
+The project is a small PostgreSQL-backed submission function with a concurrency harness.
+There is no real billing and no external model call. The first action is to write the
+expected rule: accepted reservations plus remaining credits must equal the starting ten,
+and the remaining balance must never be negative.
+
+## Prerequisites and setup
+
+You understand SQL, keys, constraints, and simple transactions from
+[Foundations 34](../foundations/week34.md), plus basic API concepts. No earlier
+implementation is imported. Use Python 3.13, Psycopg 3, pytest, and PostgreSQL 17 in local
+Compose. Lock packages and record the container digest. All files and commands below
+are the interfaces to implement for this lesson.
+
+## Deep Mental Models & First Principles
+
+- **Why naive `READ → CHECK → WRITE` always breaks under concurrency:** Two concurrent requests both read `credits = 10`, both check `10 >= 7` (true!), and both deduct `7` — leaving a negative balance or double-granted job (**Lost Update / Write Skew**). Application-level `if` checks are *never* atomic across requests!
+- **ACID & Isolation Levels (MVCC in PostgreSQL):**
+  - `READ COMMITTED` (Postgres default): each statement sees only committed data, so two transactions can still read the same row before either writes unless explicitly locked!
+  - **Pessimistic locking (`SELECT ... FOR UPDATE`):** serializes competing transactions on that specific row inside the database transaction.
+  - **Optimistic concurrency control (`UPDATE ... WHERE balance >= 7` or `WHERE version = v`):** checks the invariant *atomically inside the single `UPDATE` statement* and verifies `rowcount == 1`.
+  - **`SERIALIZABLE` (SSI):** Postgres detects read/write cycles and aborts one transaction with serialization error `40001`, which the caller cleanly retries.
+- **Idempotency keys make retries safe:** Networks drop responses *after* the database commits. Storing a `UNIQUE(org_id, idempotency_key)` record inside the same transaction ensures a client retry returns the original outcome instead of charging credits twice.
+
+## Make the race reproducible
+
+Use `balances(org_id, credits)` and
+`submissions(org_id, request_key, payload_hash, cost, outcome, remaining)`.
+The pair `(org_id, request_key)` is unique. `cost` is a positive integer and the balance
+has a nonnegative check constraint. The hash represents the canonical request body;
+reusing the same key with a different body is an error, not a repeat of the old request.
+
+The naive function reads the balance, checks it in Python, then writes the calculated
+new value. Coordinate two independent database connections so both finish their read
+before either writes. Each reads ten, each accepts seven, and each writes three.
+The nonnegative constraint alone cannot catch those two accepted reservations.
+
+A **lost update** occurs when one change overwrites another using an outdated value.
+A transaction groups related statements, but its **isolation level** determines what
+concurrent work it can observe. PostgreSQL's default Read Committed gives each statement
+a committed snapshot, not one immutable snapshot for the whole transaction. It does
+not make a multi-statement Python read/compute/write sequence automatically safe.
+[PostgreSQL isolation](https://www.postgresql.org/docs/17/transaction-iso.html)
+
+## Two bounded repairs
+
+First perform the balance change as one conditional database update: subtract only if
+the row still has enough credit and inspect whether a row was returned. Keep recording
+the accepted submission in the same transaction. A transaction that cannot finish must
+not leave a debit behind.
+
+Then implement one comparison using `SELECT ... FOR UPDATE`, a row lock that keeps
+another transaction from changing the selected balance until yours ends. After obtaining
+the lock, check the current value and perform the update. Keep the transaction short;
+do not wait for external work while holding the row.
+
+**Idempotency** means repeating the same logical request has the same lasting effect.
+Reserve a request key transactionally, validate its payload hash, apply a debit at most
+once, and store the outcome before commit. A concurrent duplicate must resolve to the
+committed original outcome or a defined retryable response. It cannot create an extra
+debit. Persist a rejected outcome too, so later changes in balance do not silently turn
+the same rejected request into a different operation.
+
+Do not catch a uniqueness error and continue using an aborted PostgreSQL transaction.
+Use a conflict-aware insert, or roll back and start a clean transaction as appropriate.
+The design needs both the request-key constraint and the balance rule; neither substitutes
+for the other.
+
+## Project shape and interfaces
+
+```text
+week11/
+├── pyproject.toml
+├── compose.yaml
+├── schema.sql
+├── transaction_lab/
+│   ├── __init__.py
+│   ├── store.py         # baseline and two repairs
+│   ├── harness.py       # controlled two-client interleavings
+│   └── cli.py
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Submission:
+    accepted: bool
+    request_key: str
+    remaining: int
+
+def submit_once(conn, org_id: int, key: str, cost: int,
+                payload_hash: str, mode: str) -> Submission: ...
+def run_interleaving(mode: str, same_key: bool) -> list[dict]: ...
+def check_invariants(conn, org_id: int, starting_credits: int) -> dict: ...
+```
+
+Each client uses its own connection. Log timestamps, transaction events, request keys,
+and outcomes; keep credentials out of traces. Use explicit events/barriers and timeouts
+instead of relying on sleeps. Only the naive path pauses after an unlocked read: putting
+that same two-party barrier after the repaired path's row lock would manufacture a hang.
+
+## Build sequence — 17 hours
+
+1. **Schema and single client, 3 hours.** Initialize ten credits, submit one seven-credit
+   request, and hand-check the rows. Reject zero/negative cost and invalid organization.
+2. **Controlled race, 3 hours.** Coordinate two naive clients with different keys and
+   save the read/write sequence that violates the accounting rule.
+3. **Atomic update repair, 3 hours.** Add the conditional debit and transactional result.
+   Repeat the race and a 20-client burst with fresh fixtures.
+4. **Duplicate requests, 3 hours.** Submit the same key concurrently, repeat it after
+   commit, and reuse it with a different cost. Test a crash after debit but before commit.
+5. **Lock comparison, 3 hours.** Compare the row-lock version. In a separate miniature
+   test, lock two organizations in opposite orders to observe a deadlock, then use a
+   consistent order. A deadlock is a cycle of transactions waiting for each other.
+6. **Tests and report, 2 hours.** Check committed rows and record rejected, failed,
+   retried, and accepted submissions separately.
+
+PostgreSQL can abort a deadlocked transaction. Apply a bounded retry of the whole
+transaction with the same request key; do not retry only its last statement. Keep this
+comparison separate from the core balance test. [PostgreSQL locks](https://www.postgresql.org/docs/17/explicit-locking.html)
+
+## Commands and tests
+
+From this lesson directory after implementing the CLI:
+
+```bash
+uv sync
+docker compose up -d --wait postgres
+uv run python -m transaction_lab.cli init --database week11_lab
+uv run pytest tests -q
+uv run python -m transaction_lab.cli race --modes naive,atomic,locked --out artifacts/race.jsonl
+uv run python -m transaction_lab.cli duplicates --clients 20 --out artifacts/duplicates.jsonl
+uv run python -m transaction_lab.cli deadlock --out artifacts/deadlock.jsonl
+docker compose down
+```
+
+Use an explicit fixture reset restricted to `week11_lab` between experiments. Configure
+short statement/lock timeouts so a bug exits with useful evidence. Tests inspect balances
+and unique result rows, not just HTTP status or worker return values. Verify rollback
+after an injected exception, concurrent duplicate identity, different-body conflict,
+and identical keys belonging to different organizations.
+
+## Evidence, cost, and optional depth
+
+Record an event timeline for the broken and repaired runs, the starting/ending ledger,
+isolation level, transaction boundaries, and retry counts. If a repair still fails, the
+trace and violated invariant are valid learning evidence; do not label it safe.
+
+CPU and local Docker suffice; target cost $0. External provider execution and payment
+are out of scope. A database transaction cannot make an external API call execute or
+bill exactly once. Serializable isolation and an outbox linking data to durable jobs
+are extensions or follow-on material in [Guide 2](week02.md).
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Postgres Docker fixture, concurrent `asyncio`/thread double-spend driver, and test assertions.
+- **Inspect or write yourself:** Reproducing the `10 credits − 7 − 7` lost-update race cleanly, then fixing it with (a) `SELECT ... FOR UPDATE` or atomic `UPDATE ... WHERE credits >= 7` + (b) `UNIQUE` idempotency key inside the same transaction.
+- **Break on purpose:** Run the naive `SELECT → if credits >= 7 → UPDATE` under 2 concurrent tasks with a `50ms` barrier — watch both succeed and leave `-4` credits, then confirm the database lock/atomic update stops it 100/100 times.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Martin Kleppmann, *Designing Data-Intensive Applications* (Chapter 7: Transactions — read Read Committed, Lost Updates, and Write Skew).
+- PostgreSQL Docs, [*Concurrency Control & Isolation*](https://www.postgresql.org/docs/current/mvcc.html).
+
+**Canonical paper / spec (optional 10-min check):**
+- Berenson et al. (1995), *A Critique of ANSI SQL Isolation Levels* — skim Table 1 (anomaly matrix).

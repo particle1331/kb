@@ -1,0 +1,295 @@
+---
+id: enterprise-ai-week-03
+title: EAI03. Permission-Aware RAG
+status: active
+source_path: enterprise-ai/week03.md
+---
+# EAI03. Permission-Aware RAG
+
+- **Course:** [Enterprise AI Engineering](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a small document assistant that copies documents and permissions from a simulated
+workplace source. Ask the same question as an employee and as a human-resources (HR)
+user, then remove the HR user's access while the search index is out of date. Inspect
+which documents reach retrieval results, citations, and the answer generator.
+
+You will implement incremental synchronization, permission-constrained retrieval, and
+checks for deletion, revocation, and failed synchronization. The result is a local
+experiment showing both what a user can retrieve and how quickly source changes become
+usable. No real workplace account or hosted model is required.
+
+## Prerequisites and scope
+
+- Retrieval and generation concepts from [Foundations 16](../foundations/week16.md),
+  or equivalent experience. Retrieval-augmented generation (**RAG**) supplies retrieved
+  source text to a model when generating an answer.
+- Identity, resource permissions, and policy enforcement concepts from
+  [Foundations 35](../foundations/week35.md) and
+  [Systems Guide 7](../systems-security/week07.md) (no login flow is implemented
+  again here; elective [Guide 1](../optional_electives/week113.md) offers an optional standalone SQLite
+  tool-RBAC lab).
+- Basic Python, SQL, transactions, and tests. No previous lesson code or portfolio
+  repository is required.
+
+Use Python 3.13, SQLite, and pytest. The core source is an in-process adapter backed by
+its own database; the local index uses a separate database. This keeps the source/index
+failure boundary explicit without requiring a cloud connector. All files and commands
+below describe what to implement, not a supplied executable service.
+
+## A small source with changing permissions
+
+Create two organizations, Acme and Birch, each with an employee and an HR user. Source
+user and group IDs are qualified by organization so a group named `hr` in one organization
+cannot grant access in the other. The harness supplies a trusted synthetic user identity;
+query text and model output cannot select or override that identity.
+
+An **access control list (ACL)** specifies who may read a document. For this fixture,
+allow direct user grants or group membership, require the same organization, and let an
+explicit user denial override either grant. Empty or malformed permissions deny access.
+This is the mock source's policy, not a universal interpretation of every provider's ACL.
+
+| Source record | Initial access | Controlled change |
+|---|---|---|
+| Acme handbook | Acme employee group, including HR | Edit body without changing access |
+| Acme salary memo | Acme HR group | Remove the HR grant without changing body |
+| Acme private appendix | Direct grant to Acme HR user | Add an explicit denial for that user |
+| Birch salary memo | Birch HR group | No change; cross-organization control |
+| Acme draft policy | Acme employee group | Delete the document |
+
+Add filler records to reach 30 documents and a query set of ten questions. Include an
+HR-membership removal as a separate event: it changes access without modifying any
+of the documents that grant that group access.
+
+Split each document into chunks of at most 80 whitespace-separated words. Use exact
+query-token match counts for ranking, breaking ties by document ID and chunk number.
+Make the restricted salary memo rank above a visible handbook passage for a salary
+query. A deterministic scorer makes permission errors reproducible; embeddings are optional.
+
+The answer generator records its input chunks and returns a fixed answer with their
+IDs as citations. Testing that captured input is stronger evidence of filtering than
+hoping the final answer does not mention a forbidden document.
+
+## Synchronize state without skipping changes
+
+A **connector** adapts source data to your local representation. **Incremental sync**
+processes changes since a saved position, called a **cursor**, instead of rereading every
+record. A **tombstone** records a deletion even after the source body is gone.
+
+Implement the mock source with a monotonically increasing event number and a durable
+change log. Each event carries its organization, kind, entity ID, and the full state
+at that event's revision; deletions carry a tombstone. Include document-body changes,
+ACL-only changes, and group-membership changes. Event numbers, rather than wall-clock
+modification times, avoid ambiguous ties in this exercise.
+
+The connector returns pages of at most five events and a next cursor. In one local
+index transaction, apply the entire page and save its cursor. If the process fails
+before commit, neither page nor cursor advances; replay is expected. Applying the same
+event again must not create duplicate chunks or roll an entity back to an older revision.
+
+On a body change, atomically replace the document's complete chunk set. Upserting only
+existing chunk positions leaves orphan chunks when the new document is shorter. An
+ACL-only change updates its permission record without rebuilding chunks. A deletion
+removes its chunks and retains the deletion revision so older events cannot resurrect it.
+Keep the local membership mirror for comparison, but do not treat it as current authority.
+
+Real providers have their own change-tracking rules. For example, Microsoft Graph uses
+opaque continuation/delta links and warns that items may appear repeatedly; a connector
+must follow the provider contract rather than inventing a timestamp cursor.
+[Microsoft Graph delta guidance](https://learn.microsoft.com/en-us/graph/delta-query-overview)
+
+## Decide what stale permissions mean
+
+First implement an intentionally incomplete path that filters only on the local permission
+mirror. After a source revocation and before sync, show whether this path still returns
+restricted content. This baseline runs only on synthetic fixtures.
+
+The repaired core uses the source as the authority for each request:
+
+1. Ask the source for a snapshot of the user's currently permitted document IDs and
+   content revisions, resolving current group memberships in the same snapshot.
+2. Restrict the local candidate set to those IDs and matching content revisions before
+   ranking or returning text. A missing or stale local revision is unavailable until synced.
+3. Before constructing generator context, batch-check the selected ID/revision pairs
+   against current source permissions and content revisions again. Use one snapshot
+   for the whole batch. Drop any candidate that is no longer valid.
+4. Send only the approved chunks to generation. If candidates were dropped, returning
+   fewer results is acceptable; replenishing them is an optional bounded retry.
+
+The initial eligibility snapshot is a small-corpus teaching interface, not a claim that
+real directories offer a cheap list of every permitted document. In a larger deployment,
+source APIs and indexed permission predicates require their own design and measurement.
+
+**Revocation boundary:** the final source validation snapshot is the authorization decision
+point for generation. A revocation committed before that check must exclude the document.
+A change committed afterward cannot recall content already authorized and in flight.
+Use an event barrier in tests to place a revocation between candidate selection and this
+check. Avoid an unqualified claim of instantaneous revocation.
+
+If authoritative validation is unavailable, generation does not proceed. Return a temporary
+failure, not an old permissive result or an empty result labeled successful. A stalled sync
+with a working authority can still serve current indexed revisions; stale content is
+withheld. This trades availability and completeness for current access decisions.
+
+Search snippets and direct document/citation reads also validate identity, permission,
+and content revision before returning text. The source connector's broad ingestion
+credential, if added later, does not grant that same access to the end user. Request-level
+checks follow [OWASP authorization guidance](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html).
+
+## Separate retrieval quality from access correctness
+
+On a frozen source/index snapshot, compare three paths with the same scoring function:
+
+- **Relevance only:** rank everything; an unsafe local baseline.
+- **Rank then filter:** take the top five globally ranked candidates, filter by current
+  access, then return at most three. Filtering happens before any user/model output.
+- **Filter then rank:** rank the exact authorized, current candidate set and return at
+  most three. This is the repaired core's selection strategy.
+
+The rank-then-filter path can return fewer useful results when restricted candidates fill
+its initial five slots. Neither protected path should return unauthorized content. They
+need not return identical sets: that difference is part of the experiment.
+
+Use exhaustive scoring over the authorized snapshot as the retrieval reference. Measure
+agreement with its top three separately from human-labeled question relevance. Also report
+how often a path returns fewer than three when at least three eligible chunks exist;
+that count alone is not a recall metric. Do not treat queries with no eligible chunks
+as retrieval failures or divide their overlap by zero.
+
+Exact filtering here does not establish perfect recall for approximate vector search.
+Some engines apply metadata filters after scanning an approximate index, and scan limits
+can affect the returned set. A vector extension needs its own comparison against exact
+search. [pgvector filtering documentation](https://github.com/pgvector/pgvector#filtering)
+
+## Project shape and incomplete interfaces
+
+```text
+week03/
+├── pyproject.toml
+├── source_schema.sql
+├── index_schema.sql
+├── permission_rag/
+│   ├── __init__.py
+│   ├── source.py        # authoritative fixtures, events, access snapshots
+│   ├── connector.py     # paginated event interface
+│   ├── sync.py          # atomic page application and cursor
+│   ├── retrieval.py     # baseline and protected candidate selection
+│   ├── context.py       # final validation and generator spy
+│   └── cli.py
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass(frozen=True)
+class Principal:
+    user_id: str
+    org_id: str
+
+@dataclass(frozen=True)
+class Candidate:
+    org_id: str
+    document_id: str
+    content_revision: int
+    chunk_number: int
+    text: str
+
+class Source(Protocol):
+    def changes(self, cursor: int, limit: int) -> tuple[list[dict], int]: ...
+    def visible_revisions(self, principal: Principal) -> dict[str, int]: ...
+    def validate_batch(self, principal: Principal,
+                       candidates: list[Candidate]) -> list[bool]: ...
+
+def apply_page(index_conn, events: list[dict], next_cursor: int) -> None: ...
+
+def retrieve(query: str, principal: Principal, source: Source,
+             index_conn, strategy: str, limit: int = 3) -> list[Candidate]: ...
+
+def build_checked_context(principal: Principal, candidates: list[Candidate],
+                          source: Source) -> str: ...
+```
+
+Store documents/chunks, ACL records, memberships, entity revisions, and the cursor in the
+index database. Preserve content revision independently of permission revision. The source
+and index use separate transactions; the code does not pretend their state changes atomically.
+Do not log source text or unfiltered candidate bodies in ordinary request logs.
+
+## Build sequence — 19 hours
+
+1. **Fixture and policy oracle, 3 hours.** Write the expected user/document matrix and
+   query labels by hand. Implement the source policy and exact scoring on small examples.
+2. **Paged sync, 4 hours.** Add event pages, revision guards, complete chunk replacement,
+   and cursor commits. Crash before commit and replay; compare the final index to a clean sync.
+3. **Retrieval comparison, 3 hours.** Implement the three frozen-snapshot strategies,
+   capture context, and measure access outcomes and retrieval completeness separately.
+4. **Current authority, 4 hours.** Add initial eligibility and final batch validation.
+   Revoke a document grant and a group membership while sync is paused; verify the result.
+5. **Failures and changing content, 3 hours.** Delete a document, shorten another, break
+   authoritative validation, and revoke between selection and context assembly. Repeat
+   after recovery and verify legitimate results remain available.
+6. **Report and scope review, 2 hours.** Save timelines, cursor evidence, query results,
+   and limitations. Keep real connectors and embedding experiments optional.
+
+## Commands, checks, and evidence
+
+Implement these commands and run from the lesson directory:
+
+```bash
+uv sync
+uv run python -m permission_rag.cli seed --source artifacts/source.sqlite --index artifacts/index.sqlite
+uv run python -m permission_rag.cli sync --page-size 5
+uv run pytest tests -q
+uv run python -m permission_rag.cli compare --out artifacts/retrieval.json
+uv run python -m permission_rag.cli lifecycle --out artifacts/access-timeline.jsonl
+uv run python -m permission_rag.cli report --out artifacts/report.md
+```
+
+Seed creates only marked lesson databases; destructive reset requires an explicit flag.
+The sync command uses those same default fixture paths. Tests use isolated temporary
+files, deterministic event barriers, and a controllable source-outage switch.
+
+Test direct/group grants, organization separation, explicit denial, unknown identities,
+ACL-only updates, membership-only updates, repeated pages, crash-before-commit, shorter
+content, tombstones, stale-event replay, and source failure. Check current metadata against
+an independent handwritten oracle rather than generating expectations with the same policy
+function being tested. Inspect generator input, snippets, and citation reads, including
+allowed controls. Denying every request is not a correct implementation.
+
+In the report, record source event/permission revisions, index cursor, content revisions,
+query identity, selected IDs, final validation outcome, and whether generation occurred.
+Measure the lag until changed content is usable separately from access revocation behavior.
+A blocked request during a source outage is an availability cost to report. Any leaked
+fixture content is a failed access check to investigate, not a safe result.
+
+## Hardware, cost, and optional depth
+
+A laptop and CPU suffice; core target cost is $0 with no Docker, cloud, provider account,
+or real organization data required. Pin local dependencies and record Python/SQLite versions.
+A real connector, nested groups, inherited permissions, approximate vector search, or an
+answer cache is an extension, not another required build. Inherited and explicit-deny
+semantics must match the chosen source rather than this simplified mock.
+
+The live-source validation path demonstrates this source contract only. If a provider
+cannot support current validation, a different design must state its freshness limit
+and outage behavior explicitly. The exercise does not establish a universal permission
+model, complete security, or capacity for a production document collection.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Simulated workplace document source, incremental sync cursor, and permission-revocation test suite.
+- **Inspect or write yourself:** Incremental ACL sync (`cursor/version` tracking updates, revocations, and deletions) + **search-time permission filtering** + staleness-window measurement between source revocation and index convergence.
+- **Break on purpose:** Revoke HR access in the source system *while the sync job is paused/stale* — measure the exact exposure window where stale index ACLs leak a revoked document, and verify live re-check closes it.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- AuthZed Blog, [*What is Google Zanzibar? (ReBAC & Document Permissions)*](https://authzed.com/blog/what-is-zanzibar).
+- Glean / Microsoft Engineering Blogs on *Enterprise Permission-Aware RAG*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Pang et al. (2019), [*Zanzibar: Google's Consistent, Global Authorization System*](https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/) — skim Section 2 (zookies preventing stale-permission leaks).

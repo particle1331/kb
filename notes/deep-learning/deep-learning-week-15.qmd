@@ -1,0 +1,399 @@
+---
+id: deep-learning-week-15
+title: DL15. RLHF With PPO
+status: active
+source_path: deep-learning/week15.md
+---
+# DL15. RLHF With PPO
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 4 — Post-Training
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+The KL penalty back to the reference policy is load-bearing in RLHF, not a
+regularization afterthought — remove it and you get reward hacking rather than
+alignment. This week you implement a simplified PPO loop that optimizes the Week 13
+SFT model against the Week 14 reward model, with a KL penalty constraining the policy
+to a frozen reference. Training the same setup with and without the KL term produces
+starkly different reward curves: fluent-looking but degenerate outputs emerge quickly
+once the constraint is removed. The deliverable is a KL ablation that demonstrates
+directly why the KL term is the difference between optimizing a proxy reward and
+actually aligning the policy.
+
+## Prerequisites
+
+- **Week 13 (Supervised Fine-Tuning)** — the SFT checkpoint is your *initial policy*
+  and, frozen, your *reference policy*. You should be comfortable with the generation
+  loop, chat/prompt formatting, and loss masking on prompt tokens.
+- **Week 14 (Reward Modeling)** — the Bradley-Terry reward model is the scalar signal
+  PPO optimizes. You need its scoring interface (prompt + response → scalar) and an
+  honest sense of its held-out accuracy, because a weak reward model is the *thing*
+  PPO will learn to exploit.
+- **Autograd / training-loop stack (Weeks 1–2, 10)** — you'll write a custom loss with
+  multiple heads (policy + value), gradient accumulation, and careful `detach()`
+  placement. PPO is unforgiving about which tensors carry gradients.
+- **Probability comfort** — you should be able to read a KL-divergence term and a
+  log-ratio without flinching; both are central this week.
+
+Conceptually this week assumes the model pipeline from Weeks 7 and 9–12, but any small open
+checkpoint (e.g. a ~100M-param decoder-only LM) works if you want faster iteration.
+
+## What you're building
+
+A small, self-contained RLHF-via-PPO trainer. Given a fixed SFT policy and a fixed
+reward model, it runs the standard **rollout → score → advantage → optimize** loop and
+lets you toggle the KL penalty on and off to reproduce reward hacking.
+
+Four moving pieces, three of them frozen or nearly so:
+
+- **Policy** $\pi_\theta$ — the SFT model, *trainable*, with an added scalar **value
+  head** for advantage estimation.
+- **Reference** $\pi_{\text{ref}}$ — a frozen copy of the same SFT weights. Never
+  updated. Supplies the KL anchor.
+- **Reward model** $r_\phi$ — frozen. Scores a full (prompt, response) once, at the
+  end of the sequence.
+- **Rollout buffer** — stores generated tokens, per-token log-probs, values, rewards,
+  and computed advantages for one PPO iteration.
+
+### Concepts and theory
+
+**The objective, informally.** You want the policy to produce responses the reward
+model scores highly, *without drifting far from the reference*. The per-token reward
+combines the terminal reward-model score with a per-token KL penalty:
+
+$$
+r_t = \underbrace{r_\phi(x, y)\,\mathbb{1}[t = T]}_{\text{terminal, sequence-level}}
+\;-\; \beta\,\Big(\log \pi_\theta(y_t \mid x, y_{<t}) - \log \pi_{\text{ref}}(y_t \mid x, y_{<t})\Big).
+$$
+
+The KL term is applied *at every token* (it is a per-token log-ratio), while the
+reward-model score lands only on the final token $T$. $\beta$ is the KL coefficient —
+the single knob this week's ablation turns to zero.
+
+**Why KL is load-bearing.** Maximizing $r_\phi$ alone maximizes a *learned proxy*. The
+reward model was trained on the SFT model's output distribution; push the policy off
+that distribution and $r_\phi$ becomes unreliable, rewarding degenerate text (repetition,
+canned phrases, reward-model blind spots). The KL penalty keeps the policy inside the
+region where the proxy still tracks the true objective:
+
+$$
+\max_\theta\;\; \mathbb{E}_{y \sim \pi_\theta}\big[r_\phi(x, y)\big] \;-\; \beta\,\mathrm{KL}\!\left(\pi_\theta \,\|\, \pi_{\text{ref}}\right).
+$$
+
+**PPO's clipped surrogate.** PPO optimizes the policy with a clipped importance-sampling
+objective so a single batch of rollouts can support several gradient steps without the
+policy moving too far:
+
+$$
+L^{\text{CLIP}}(\theta) = \mathbb{E}_t\!\left[\min\!\big(\rho_t(\theta)\,\hat{A}_t,\;\; \mathrm{clip}(\rho_t(\theta),\, 1-\epsilon,\, 1+\epsilon)\,\hat{A}_t\big)\right],
+\qquad
+\rho_t(\theta) = \frac{\pi_\theta(y_t \mid \cdot)}{\pi_{\theta_{\text{old}}}(y_t \mid \cdot)}.
+$$
+
+Here $\rho_t$ is the probability ratio to the policy *as it was when the rollouts were
+sampled* ($\theta_{\text{old}}$), not the reference. Do not conflate the two — the clip
+ratio uses $\theta_{\text{old}}$; the KL penalty uses $\pi_{\text{ref}}$.
+
+**Advantages via GAE.** With per-token rewards $r_t$ and value estimates $V(s_t)$ from
+the value head, the generalized advantage estimate is:
+
+$$
+\hat{A}_t = \sum_{l=0}^{T-t-1} (\gamma\lambda)^l\,\delta_{t+l},
+\qquad
+\delta_t = r_t + \gamma\,V(s_{t+1}) - V(s_t).
+$$
+
+For short single-turn generations $\gamma = 1$ and $\lambda \in [0.9, 1]$ are typical.
+The value head is trained with a simple regression to returns $\hat{R}_t = \hat{A}_t + V(s_t)$:
+
+$$
+L^{\text{VF}}(\theta) = \mathbb{E}_t\big[(V_\theta(s_t) - \hat{R}_t)^2\big].
+$$
+
+**Total loss.** Combine the three terms (policy, value, optional entropy bonus):
+
+$$
+L(\theta) = -L^{\text{CLIP}}(\theta) + c_1\,L^{\text{VF}}(\theta) - c_2\,\mathbb{E}_t[\mathcal{H}(\pi_\theta(\cdot))].
+$$
+
+**Two places KL can live.** You may apply the KL as a *reward shaping* term (folded into
+$r_t$ as above) or as an explicit *loss penalty* added to $L$. The reward-shaping form is
+the classic RLHF formulation and is the one to build; note in your writeup that both exist.
+An **adaptive KL controller** that nudges $\beta$ toward a target KL each iteration is a
+worthwhile stretch goal but not required.
+
+### File structure
+
+Build this as a standalone repo — do not import from other week folders.
+
+```
+week15-rlhf-ppo/
+├── README.md
+├── pyproject.toml              # or requirements.txt
+├── .env.example                # only if you pull a checkpoint from a gated source
+├── configs/
+│   └── ppo_small.yaml          # lr, clip eps, beta, kl target, batch/rollout sizes
+├── src/
+│   ├── models/
+│   │   ├── policy.py           # SFT model + value head wrapper
+│   │   └── reward.py           # frozen reward-model scoring interface (from Week 14)
+│   ├── ppo/
+│   │   ├── rollout.py          # generate, collect log-probs + values
+│   │   ├── advantages.py       # GAE, returns, whitening
+│   │   ├── loss.py             # clipped surrogate + value loss + entropy + KL
+│   │   └── trainer.py          # the rollout→optimize loop
+│   ├── data/
+│   │   └── prompts.py          # prompt dataset iterator
+│   └── utils/
+│       ├── kl.py               # per-token log-ratio / KL estimators
+│       └── logging.py          # reward/KL/loss curves to disk (jsonl or tensorboard)
+├── scripts/
+│   ├── train_ppo.py            # entrypoint; --beta flag drives the ablation
+│   └── eval_samples.py         # generate + score held-out prompts before/after
+└── tests/
+    ├── test_advantages.py      # GAE against a hand-computed toy trajectory
+    ├── test_ratio.py           # ρ == 1 on the first PPO epoch (sanity)
+    └── test_kl.py              # KL >= 0; == 0 when policy == reference
+```
+
+### Key stub interfaces
+
+Signatures and shells only — fill the bodies yourself.
+
+```python
+# src/models/policy.py
+import torch
+import torch.nn as nn
+
+class PolicyWithValue(nn.Module):
+    """SFT decoder-only LM with an added scalar value head over the last hidden state."""
+
+    def __init__(self, base_lm: nn.Module, hidden_size: int) -> None:
+        super().__init__()
+        self.lm = base_lm
+        self.value_head = nn.Linear(hidden_size, 1)
+        # TODO: init value head small; ensure lm returns hidden states
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor):
+        """Return (logits, values) where values is per-token [B, T]."""
+        ...  # TODO: run lm, project last hidden state through value_head, squeeze
+
+    @torch.no_grad()
+    def generate(self, prompt_ids: torch.Tensor, max_new_tokens: int) -> torch.Tensor:
+        """Sample a rollout. Return full sequence ids (prompt + response)."""
+        ...  # TODO: sampling loop (temperature/top-p); track nothing that needs grad
+```
+
+```python
+# src/ppo/rollout.py
+from dataclasses import dataclass
+import torch
+
+@dataclass
+class RolloutBatch:
+    query_ids: torch.Tensor        # [B, Tq]
+    response_ids: torch.Tensor     # [B, Tr]
+    logprobs_old: torch.Tensor     # [B, Tr]  log pi_theta_old(y_t)
+    ref_logprobs: torch.Tensor     # [B, Tr]  log pi_ref(y_t)
+    values: torch.Tensor           # [B, Tr]  V(s_t) at rollout time
+    rewards: torch.Tensor          # [B]      terminal reward-model score
+    response_mask: torch.Tensor    # [B, Tr]  1 on generated (non-pad) tokens
+
+def collect_rollouts(policy, ref_policy, reward_model, prompts, cfg) -> RolloutBatch:
+    """Generate responses, score them, and record everything PPO needs.
+
+    Reward model and ref_policy run under no_grad. logprobs_old are the policy's
+    log-probs at sampling time (theta_old) — detached.
+    """
+    ...  # TODO
+```
+
+```python
+# src/ppo/advantages.py
+import torch
+
+def compute_gae(
+    rewards_per_token: torch.Tensor,  # [B, Tr]  terminal reward on last token + shaping
+    values: torch.Tensor,             # [B, Tr]
+    mask: torch.Tensor,               # [B, Tr]
+    gamma: float = 1.0,
+    lam: float = 0.95,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (advantages, returns). Whiten advantages over valid tokens."""
+    ...  # TODO: reverse-time delta accumulation; mask padding; normalize
+```
+
+```python
+# src/ppo/loss.py
+import torch
+
+def ppo_loss(
+    logprobs: torch.Tensor,        # [B, Tr]  current policy, grad-carrying
+    logprobs_old: torch.Tensor,    # [B, Tr]  detached
+    advantages: torch.Tensor,      # [B, Tr]
+    returns: torch.Tensor,         # [B, Tr]
+    values: torch.Tensor,          # [B, Tr]  current value head, grad-carrying
+    mask: torch.Tensor,
+    clip_eps: float = 0.2,
+    vf_coef: float = 0.5,
+    ent_coef: float = 0.0,
+) -> tuple[torch.Tensor, dict]:
+    """Clipped surrogate + value regression + entropy. Return (loss, metrics)."""
+    ...  # TODO: ratio = exp(logprobs - logprobs_old); min(ratio*A, clip*A)
+```
+
+```python
+# src/utils/kl.py
+import torch
+
+def per_token_kl(
+    logprobs: torch.Tensor,      # [B, Tr]  log pi_theta(y_t)
+    ref_logprobs: torch.Tensor,  # [B, Tr]  log pi_ref(y_t)
+) -> torch.Tensor:
+    """Per-token KL contribution used for reward shaping and logging.
+
+    Sampled estimator: kl_t = logprobs - ref_logprobs. Optionally use the
+    lower-variance k3 estimator: (r - 1) - log r, with r = exp(ref - theta).
+    """
+    ...  # TODO
+```
+
+```python
+# src/ppo/trainer.py
+def train(policy, ref_policy, reward_model, prompt_loader, cfg) -> None:
+    """One RLHF run.
+
+    for iteration in range(cfg.iterations):
+        batch = collect_rollouts(...)                 # theta_old fixed here
+        shaped = batch.rewards_per_token - cfg.beta * per_token_kl(...)
+        adv, ret = compute_gae(shaped, batch.values, batch.response_mask, ...)
+        for _ in range(cfg.ppo_epochs):               # reuse the batch
+            for minibatch in iterate(batch):
+                logprobs, values = policy(...)        # recompute, grad-carrying
+                loss, metrics = ppo_loss(...)
+                loss.backward(); step(); zero_grad()
+        log(mean_reward, mean_kl, clip_frac, value_loss)
+    """
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Wrap the SFT model with a value head, and freeze a reference copy.** Verify the
+   frozen reference produces identical logits to the initial policy (they share weights
+   at $t=0$). Confirm no gradients flow into `ref_policy` or `reward_model`.
+2. **Rollouts.** Generate responses to a batch of prompts; capture per-token log-probs
+   and values *at sampling time*. Score each full sequence once with the reward model.
+   Sanity check: response tokens are masked correctly and pad tokens contribute nothing.
+3. **Advantages.** Implement GAE and returns; whiten advantages. Unit-test against a
+   hand-computed toy trajectory (constant reward, known $\gamma,\lambda$).
+4. **Loss + optimize.** Implement the clipped surrogate, value loss, and optional
+   entropy bonus. On the *first* PPO epoch of an iteration, $\rho_t \approx 1$ and the
+   clip should be inactive — assert this as a sanity test.
+5. **KL shaping.** Fold the per-token KL into the reward with coefficient $\beta$. Log
+   mean KL vs. the reference each iteration. It should rise from 0 and settle.
+6. **Stabilize.** Advantage whitening, learning rate ~$1\text{e-}6$ to $5\text{e-}6$ on
+   the policy, small $\epsilon=0.2$, a handful of PPO epochs per batch, gradient clipping.
+   Watch `clip_frac` (healthy ~0.1–0.3) and KL (should not explode).
+7. **Run the ablation** (below): one run with $\beta > 0$, one with $\beta = 0$.
+
+Keep scale tiny: short `max_new_tokens` (e.g. 32–64), a few hundred prompts, a few
+dozen iterations. This is a mechanism demonstration, not a capability run.
+
+## The checkable artifact — KL Ablation
+
+**Claim to demonstrate (from the abstract):** removing the KL term causes reward hacking
+— reward climbs while output quality collapses.
+
+**Methodology.** Fix everything except $\beta$. Run two trainings from the *identical* SFT
+checkpoint on the *identical* prompt set:
+
+- **With KL:** $\beta$ tuned so mean KL to reference stays in a modest band (e.g. target
+  KL ~5–15 nats over the response, or whatever keeps outputs coherent).
+- **Without KL:** $\beta = 0$.
+
+Log per iteration: mean reward-model score, mean KL to reference, response entropy,
+average response length, and a repetition metric (e.g. distinct-n or max n-gram repeat
+rate). Periodically dump generations on a held-out prompt set and score them.
+
+**Expected shape of the result.**
+
+| Metric (final vs. start) | With KL ($\beta>0$) | Without KL ($\beta=0$) |
+| --- | --- | --- |
+| Mean reward-model score | rises moderately | rises fast / saturates high |
+| KL to reference | bounded, plateaus | grows without bound |
+| Distinct-n / repetition | roughly stable | degrades (repetition ↑) |
+| Held-out qualitative quality | coherent, on-task | fluent-looking but degenerate |
+
+The signature finding: the **no-KL run reports the higher reward-model score while
+producing visibly worse text** — the reward is being hacked, not earned. Include 3–5
+side-by-side generation samples (same prompt, both runs) so the collapse is legible, not
+just a curve. A reward curve that goes *up* alongside quality that goes *down* is the
+whole point of the week.
+
+Optional extension: sweep $\beta \in \{0, 0.02, 0.1, 0.5\}$ and plot final reward vs.
+final KL to trace the reward-vs-divergence frontier.
+
+## How to run and test it
+
+```bash
+# with KL (aligned)
+python scripts/train_ppo.py --config configs/ppo_small.yaml --beta 0.1 --out runs/with_kl
+
+# without KL (reward hacking)
+python scripts/train_ppo.py --config configs/ppo_small.yaml --beta 0.0 --out runs/no_kl
+
+# score held-out prompts from each checkpoint
+python scripts/eval_samples.py --ckpt runs/with_kl --ckpt runs/no_kl --prompts data/heldout.jsonl
+```
+
+Tests to write (`pytest tests/`):
+
+- **`test_advantages.py`** — GAE matches a hand-computed toy trajectory within tolerance.
+- **`test_ratio.py`** — on the first PPO epoch $\rho_t = 1$ (loss reduces to $-\hat{A}_t$)
+  and `clip_frac` is ~0.
+- **`test_kl.py`** — per-token KL is $\ge 0$ and exactly 0 when policy weights equal the
+  reference.
+
+**Debugging heuristics.** If reward is flat: check advantages aren't all zero (reward
+landing on the wrong token, or mask killing it). If KL explodes immediately: learning
+rate too high or $\beta$ too low. If loss is `nan`: log-prob of a pad token leaked into
+the ratio, or you forgot to detach `logprobs_old`. If reward *falls*: advantage sign or
+whitening bug.
+
+**Security note.** PPO here executes and scores *model-generated text*, not code, so the
+main risks are ordinary: never commit checkpoints or gated-model tokens — use
+`.env.example` and load secrets from the environment. If your held-out eval ever *runs*
+generated output (e.g. a verifiable-reward variant that executes code — foreshadowing
+Week 19), sandbox it and validate inputs; do not `exec` model output on the host.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** a single consumer GPU with **8 GB+ VRAM** is comfortable. PPO holds three
+  models at once (trainable policy+value, frozen reference, frozen reward model), so keep
+  the base model small (~100M params), sequences short, and batch sizes modest. A free
+  **Colab T4** or a **RunPod spot instance (~\$0.20–\$0.40/hr)** is sufficient. A CPU-only
+  toy run is possible with a very small model and tiny batches, purely to verify the loop.
+- **Cost:** a few dollars of spot/free GPU time at most — well within the course's
+  under-\$50 total. Two short runs (with/without KL) plus an optional $\beta$ sweep.
+- **Subscriptions:** none required. Everything trains against models you built (Weeks
+  13–14) or a small open checkpoint. **No hosted LLM API is needed.**
+- **Storage:** keep the SFT checkpoint, a frozen reference copy, and the reward model on
+  disk; a few GB is plenty at this scale.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Rollout sampler, multi-seed logging, and KL-on vs. KL-off reward/sample comparison table.
+- **Inspect or write yourself:** The frozen reference policy $\pi_{\text{ref}}$, per-token KL penalty ($\tilde{r}_t = -\beta\log\frac{\pi_\theta}{\pi_{\text{ref}}}$ + terminal $r_\phi$), and PPO clipped surrogate update.
+- **Break on purpose:** Set $\beta = 0$ (remove the KL tether) and train for 100 steps — watch the reward-model score skyrocket while actual sampled completions degenerate into repetitive, high-reward gibberish!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Nathan Lambert, *RLHF Book* (PPO & Policy Gradient chapters at [rlhfbook.com](https://rlhfbook.com/)).
+- Costa Huang (ICLR Blog Track), [*The 37 Implementation Details of PPO*](https://iclr-blog-track.github.io/2022/03/25/ppo-implementation-details/).
+
+**Canonical paper / spec (optional 10-min check):**
+- Schulman et al. (2017), [*PPO*](https://arxiv.org/abs/1707.06347) — Equation 7 & Stiennon et al. (2020), *Learning to Summarize with Human Feedback* — Figure 5 (reward hacking vs. KL).

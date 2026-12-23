@@ -1,0 +1,189 @@
+---
+id: foundations-week-33
+title: F33. Networking and HTTP Services
+status: active
+source_path: foundations/week33.md
+---
+# F33. Networking and HTTP Services
+
+- **Course:** [Foundations](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Send a document to a local word-count API through a reverse proxy, then deliberately
+break different parts of that request. You will distinguish an unknown hostname, a
+closed port, an untrusted certificate, a rejected request, and a slow server. The
+artifact is a working small service and a request-by-request explanation of failures.
+
+Begin with `POST /count` on localhost. It accepts `{"text": "one two"}` and returns
+`{"words": 2, "request_id": "..."}`. There is no model or database to obscure the
+network behavior being studied.
+
+## Prerequisites and scope
+
+Use the concurrency concepts from [Guide 32](week32.md), Python functions,
+and a terminal. You need Docker Compose, curl, and a lesson-local Python 3.13 environment
+with FastAPI, Uvicorn, HTTPX, and pytest. Pin the resolved Python dependencies in the
+lesson lockfile and record the Caddy image digest used.
+
+The code, configuration, and CLI below describe what to create. No prior implementation
+or portfolio app is required. Container networking is introduced here.
+
+## Deep Mental Models & First Principles
+
+- **The anatomy of a single HTTP request:** Every API call crosses five distinct layers — **(1) DNS resolution** (name → IP), **(2) TCP 3-way handshake** (connection setup), **(3) TLS handshake** (certificate chain verification + encrypted channel), **(4) Reverse proxy / load balancer** (routing, timeouts, header forwarding, buffering), and **(5) Application handler** (validation, business logic, status code). Knowing which layer produced an error turns 2-hour guesswork into a 30-second diagnosis (`NXDOMAIN` vs. `ECONNREFUSED` vs. `CERT_VERIFY_FAILED` vs. `502 Bad Gateway` vs. `504 Gateway Timeout` vs. `422 Unprocessable Entity`).
+- **Connection pooling & HTTP keep-alive:** Opening a fresh TCP + TLS connection for every LLM or DB request adds ~50–150 ms of overhead and exhausts ephemeral ports under load. Reusing persistent HTTP clients (`httpx.AsyncClient` / `aiohttp.ClientSession`) is mandatory in async AI services.
+- **Timeouts are never optional — and come in distinct flavors:** Always separate **connect timeout** (fast, e.g. 2–5s) from **read/first-byte timeout** (longer for LLM streaming) and **total deadline**. Also note reverse-proxy buffering (`proxy_buffering off` in Nginx) — default buffering silently breaks SSE token streaming!
+
+## Follow one request
+
+The client first resolves a hostname into an address. The Domain Name System (**DNS**)
+provides this mapping; a local hosts-file entry is a static override. The client opens
+a Transmission Control Protocol (**TCP**) connection to a port, which identifies a
+service endpoint at that address. Hypertext Transfer Protocol (**HTTP**) defines the
+request method, path, headers, and body sent over the connection.
+
+For HTTPS, Transport Layer Security (**TLS**) negotiates encryption and checks that the
+server certificate matches the hostname and a trusted issuer. These steps happen before
+the application can return an HTTP error. The reverse proxy accepts the client connection
+and makes a separate connection to the API.
+
+```text
+curl / HTTPX
+    -> https://localhost:8443   Caddy (TLS ends here)
+        -> http://api:8000      FastAPI inside the Compose network
+```
+
+Inside a container, `localhost` means that container. Compose's service name `api`
+resolves within its network; it need not resolve from the laptop. **Publishing a port**
+makes a container listener reachable through a host port. For this lab, publish the
+proxy only to `127.0.0.1`; keep the API reachable only inside the Compose network after
+the initial direct-request exercise.
+
+## Minimal service and configuration
+
+Create a bounded text body (at most 4 KB), a readiness endpoint, and one delay parameter
+limited to 0–2 seconds. Validation failures should return a documented 4xx status;
+exceptions represent 5xx failures. A request ID connects client observations to server
+logs. Log start/end times and lengths, not full document content.
+
+```text
+week33/
+├── pyproject.toml
+├── compose.yaml
+├── Caddyfile
+├── network_lab/
+│   ├── __init__.py
+│   ├── api.py
+│   ├── client.py
+│   └── exercise.py
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Observation:
+    request_id: str
+    elapsed_ms: float
+    status: int | None
+    failure_stage: str | None
+
+async def count_words(text: str, delay_ms: int) -> dict: ...
+async def send_request(base_url: str, text: str, timeout_s: float) -> Observation: ...
+def classify_failure(error: Exception) -> str: ...
+```
+
+Use this small proxy configuration as setup scaffolding:
+
+```caddyfile
+https://localhost {
+    tls internal
+    reverse_proxy api:8000
+}
+```
+
+Map host `127.0.0.1:8443` to Caddy's container port 443. Persist Caddy's `/data` directory
+in a named volume. After startup, copy **only** the local root certificate from
+`/data/caddy/pki/authorities/local/root.crt` to `artifacts/local-root.crt` using
+`docker compose cp`. Use curl's `--cacert` option so the test trusts that root without
+changing the laptop's global certificate store. Never copy the private key. Caddy's
+container cannot be assumed to install trust on the host automatically.
+[Caddy local TLS documentation](https://caddyserver.com/docs/caddyfile/directives/tls)
+
+## Build sequence — 16 hours
+
+1. **Direct API, 3 hours.** Implement `/count` and `/ready`, test valid and malformed
+   requests, and record a direct curl response including headers.
+2. **Proxy and TLS, 3 hours.** Containerize the API, add Caddy, export the public local
+   root certificate, and compare direct HTTP with verified proxy HTTPS.
+3. **Failure table, 4 hours.** Exercise each case below independently; restore the
+   working state between cases and save both client output and matching server logs.
+4. **Timeout and connection reuse, 3 hours.** Use a persistent HTTPX client for repeated
+   requests and compare with a new client per request. Give connection, read, write,
+   and pool waits explicit limits; do not describe these as a guaranteed total deadline.
+5. **Tests and explanation, 3 hours.** Add bounded integration tests and explain where
+   the failed requests stopped. Stop the stack after exporting results.
+
+| Case | Controlled change | What to inspect |
+|---|---|---|
+| Resolution | Request an unused `.invalid` hostname | No application request should arrive; disable environment proxy use for this test |
+| Connection | Request a verified unused loopback port | Failure before an HTTP response |
+| TLS trust | Omit the lab root certificate | Certificate validation failure; do not use insecure mode as the fix |
+| Validation | Send a non-string `text` | An HTTP error with an application response |
+| Upstream unavailable | Stop only `api` | Proxy logs and response status distinguish this from a closed proxy port |
+| Slow response | Delay 1500 ms with a 200 ms read timeout | Client stops waiting; inspect whether server later finishes |
+
+Client timeout is not automatic cancellation of application work. Check the server log
+after the timed-out request; networking and application cancellation are different steps.
+
+## Commands and tests
+
+Run from this lesson directory after implementing the files:
+
+```bash
+uv sync
+uv run pytest tests -q
+docker compose up -d --build
+docker compose cp proxy:/data/caddy/pki/authorities/local/root.crt artifacts/local-root.crt
+curl --cacert artifacts/local-root.crt -i https://localhost:8443/ready
+uv run python -m network_lab.exercise --base-url https://localhost:8443 --ca artifacts/local-root.crt --out artifacts/requests.jsonl
+docker compose logs --no-color api proxy
+docker compose down
+```
+
+Name the proxy service `proxy` to match these commands. Create the artifacts directory
+before copying the certificate. Tests cover response shape, body limit, delay limit,
+request ID propagation, and bounded client waits. Failure experiments need a running
+stack and are separate from fast unit tests.
+
+## What to record
+
+Save the URL, request ID, client exception or HTTP status, elapsed time, and server-side
+evidence for each case. A 502 response and a connection-refused exception have different
+causes even if the user sees the same failure screen. Connection reuse may have little
+visible timing impact locally; report that rather than manufacturing a speedup.
+
+## Hardware, cost, and extensions
+
+Laptop, CPU, Docker, and about 2 GB of available memory; target cost $0. Keep the stack
+on loopback. Public DNS, public certificates, cloud firewalls, and IPv6 are extensions;
+[Systems Guide 10](../systems-security/week10.md) covers a real deployment.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Minimal FastAPI service, local reverse-proxy config (Caddy/Nginx), and automated fault-injection log formatter.
+- **Inspect or write yourself:** Reverse-proxy upstream/timeout/TLS config and the client HTTP error-classification mapping each failure mode (`DNS`, `TCP refused`, `TLS`, `502`, `504`, `422`) to its layer.
+- **Break on purpose:** Break each of the 5 layers one at a time and predict the exact HTTP status or socket exception *before* sending the request.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Julia Evans (Wizard Zines), [*Networking, DNS & HTTP Explainers*](https://jvns.ca/blog/) — visual, zero-jargon systems explanations.
+- MDN Web Docs, [*An Overview of HTTP*](https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview).
+
+**Canonical paper / spec (optional 10-min check):**
+- RFC 9110 (*HTTP Semantics*) — skim Section 15 (Status Code semantics: 4xx vs. 5xx).

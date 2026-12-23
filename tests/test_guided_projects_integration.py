@@ -41,7 +41,7 @@ def test_guided_scaffold_resumes_without_curriculum_or_index(tmp_path, capsys):
     assert "ts-lab" in capsys.readouterr().out
 
 
-def test_guided_project_stages_roadmap_curriculum_backlink_and_public_progress(tmp_path, monkeypatch):
+def test_guided_project_stages_one_way_lesson_link_and_public_progress(tmp_path, monkeypatch):
     root_args = ["--root", str(tmp_path)]
     assert main([*root_args, "new", "project", "ts-lab", "--roadmap"]) == 0
     _write(tmp_path, "curriculum.yaml", """
@@ -103,13 +103,14 @@ lessons:
     _write(tmp_path, "projects/ts-lab/milestones/draft.md", "PRIVATE_HANDOUT_MARKER")
     result = presenter.render_project_showcase(tmp_path, "ts-lab", quiet=True)
     assert result.rendered_projects == ["ts-lab"]
-    assert (tmp_path / "build/site/collections/architecture/index.html").is_file()
+    assert (tmp_path / "build/site/curriculum/architecture/index.html").is_file()
+    assert (tmp_path / "build/site/curriculum/architecture/lesson-tracing.html").is_file()
 
     result = presenter.render_all_showcases(tmp_path, quiet=True)
     assert result.rendered_projects == ["ts-lab"]
     staged = tmp_path / "build/quarto-stage"
     project = (staged / "projects/ts-lab/index.qmd").read_text(encoding="utf-8")
-    course = (staged / "collections/architecture/index.qmd").read_text(encoding="utf-8")
+    course = (staged / "curriculum/architecture/index.qmd").read_text(encoding="utf-8")
     assert "(#milestone-architecture)" in project
     assert 'id="milestone-architecture"' in project and 'id="milestone-baseline"' in project
     assert "page-layout: full" in project
@@ -119,8 +120,8 @@ lessons:
     assert 'src="../../assets/eo-circle-green-checkmark.svg"' in project and 'alt="Complete"' in project
     assert "Inspect the configuration." in project
     assert "The starting configuration matches." not in project
-    assert "../../collections/architecture/index.html#lesson-tracing" in project
-    assert "../../projects/ts-lab/index.html#milestone-architecture" in course
+    assert "../../curriculum/architecture/lesson-tracing.html" in project
+    assert "ts-lab" not in course
     assert "https://github.com/example/repo" in project and "a" * 40 in project
     assert "&lt;img src=x onerror=alert(1)&gt;" in project
     assert "<img src=x onerror=alert(1)>" not in project

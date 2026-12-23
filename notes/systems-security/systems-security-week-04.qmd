@@ -1,0 +1,221 @@
+---
+id: systems-security-week-04
+title: SS04. Production Inference Serving
+status: active
+source_path: systems-security/week04.md
+---
+# SS04. Production Inference Serving
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Run one small open model with an established inference server and compare its request
+handling with a supplied bounded baseline scheduler. Send the same seeded requests through
+both, first one at a time and then concurrently. Measure queueing, time to first token,
+output rate, rejection when full, and what happens to generation after a client cancels.
+
+You will adapt and measure servers rather than implement a production scheduler. The
+handmade baseline is deliberately small and supplied as a fixture; continuous batching,
+memory paging, and device kernels remain the established server's responsibility.
+
+## Prerequisites and scope
+
+- Autoregressive decoding and key/value caching from Foundations Guide 4.
+- Quantization concepts from Foundations Guide 6.
+- Request-stage instrumentation from Foundations Guide 22.
+- HTTP streaming, asynchronous clients, and basic accelerator-memory vocabulary.
+
+The continuous-batching and speculative-decoding electives are not prerequisites. Use one
+pinned runtime and model. A CUDA/Linux path may use an established continuous-batching
+server; the CPU path may use an established server for a small GGUF model. Comparing
+several runtimes, quantization modes, or speculative-decoding methods is optional.
+
+## Deep Mental Models & First Principles
+
+- **Why LLM serving breaks classic web-server intuition:** Web requests take uniform time (~10 ms). LLM requests have **two physically distinct phases** ([Foundations Week 38](../foundations/week38.md)): **prefill** (compute-bound, proportional to prompt length) and **decode** (memory-bandwidth-bound, one token at a time, holding a growing KV cache in VRAM).
+- **Prefill–Decode Interference & Chunked Prefill:** A single 8K-token prompt entering prefill monopolizes the GPU for hundreds of milliseconds, stalling inter-token latency (ITL) for every already-streaming user! Modern servers (vLLM/SGLang) use **continuous (iteration-level) batching**, **chunked prefill**, and **PagedAttention** (virtual memory blocks eliminating KV-cache fragmentation) — or even **prefill/decode disaggregation** — to protect ITL.
+- **Throughput vs. Goodput:** Raw `tokens/sec` can be artificially inflated by queueing 200 users until latency hits 30 seconds. **Goodput** counts *only* requests finishing inside both TTFT and ITL SLOs — it is the true capacity number.
+- **Admission control & cancellation propagation:** An unbounded queue destroys latency for *every* user (head-of-line meltdown). Bounded admission control + fast `429` shedding + propagating client disconnects all the way down to free KV-cache blocks keeps the server stable under overload.
+
+## Start with one request
+
+Send a short prompt with a 32-token output limit. Record when the request enters the proxy,
+enters the runtime, produces its first token, produces later tokens, and finishes. Repeat
+the same request through the baseline adapter.
+
+**Time to first token** is the duration from accepted request to first output token.
+**Inter-token latency** is the time between later output tokens. **Throughput** is total
+output tokens divided by elapsed experiment time. **Goodput** counts only requests that
+finish within the stated latency and correctness requirements.
+
+Record the model revision, tokenizer revision, runtime and container versions, launch
+flags, driver, accelerator or CPU description, and request limits. Results apply only to
+that combination.
+
+## Use a bounded baseline
+
+The supplied baseline accepts at most four running requests and queues at most eight. It
+processes each running request with a simple round-robin decode loop. Complete these
+interfaces rather than adding paging, speculative decoding, or a distributed controller:
+
+```python
+from dataclasses import dataclass
+from typing import AsyncIterator, Protocol
+
+@dataclass(frozen=True)
+class GenerationRequest:
+    request_id: str
+    prompt: str
+    max_output_tokens: int
+
+@dataclass(frozen=True)
+class RequestMetrics:
+    queue_ms: float
+    first_token_ms: float | None
+    inter_token_ms: tuple[float, ...]
+    output_tokens: int
+    finish_reason: str
+
+class ModelServer(Protocol):
+    async def generate(self, request: GenerationRequest) -> AsyncIterator[str]: ...
+    async def cancel(self, request_id: str) -> None: ...
+
+def admit(running: int, queued: int, *, max_running: int, max_queued: int) -> bool: ...
+```
+
+The baseline exists to expose queue and cancellation behavior. Do not treat its performance
+as a realistic competitor to an optimized server.
+
+## Put both servers behind one adapter
+
+The adapter validates prompt and output limits, maps server-specific streaming events into
+one token stream, propagates cancellation, and records the same metrics. Readiness becomes
+true only after weights load and a tiny warm-up request succeeds.
+
+Reject work before it enters an unbounded queue. A rejection has a structured reason and
+does not count as zero-latency success. Timeouts, client disconnects, runtime errors, and
+admission rejections remain distinct terminal states.
+
+Do not log raw prompts by default. Use fixture IDs, lengths, hashes, and synthetic text in
+the experiment.
+
+## Run a fixed workload
+
+Create 48 requests across four prompt/output-size buckets. Use the same order, limits, and
+random seed for both servers. Sweep concurrency through 1, 2, 4, 8, and 16, stopping early
+if the safety cap rejects most requests or memory approaches the configured limit.
+
+At concurrency 4, cancel one quarter of requests after their first token. Check whether:
+
+- the client stream closes;
+- queued or running work is removed;
+- token generation stops within a bounded delay;
+- capacity becomes available to later requests.
+
+Measure generated tokens after cancellation. A server that stops rendering but continues
+generation has not propagated cancellation.
+
+## Project shape
+
+```text
+week04/
+├── pyproject.toml
+├── serving_lab/
+│   ├── schema.py
+│   ├── baseline.py
+│   ├── runtime_adapter.py
+│   ├── proxy.py
+│   ├── workload.py
+│   ├── benchmark.py
+│   ├── report.py
+│   └── cli.py
+├── deploy/
+│   └── compose.yml
+├── data/
+│   └── requests.jsonl
+├── tests/
+└── artifacts/
+```
+
+Keep workload generation, admission, server adapters, and metric calculation separate. The
+report consumes saved request rows and never scrapes a running dashboard for its numbers.
+
+## Compare observable behavior
+
+For every concurrency and server, report offered, accepted, rejected, completed, errored,
+and cancelled request counts. For completed requests, report median and 95th-percentile time
+to first token, 95th-percentile inter-token latency, output tokens per second, peak memory,
+and goodput under a written target.
+
+Plot queue time and goodput against concurrency. The point where added concurrency mostly
+increases waiting is the observed saturation region. The established runtime may move that
+region or may not on the chosen CPU/model combination. Either result is valid when the
+environment and counts are complete.
+
+Compare cancellation with a control run in which the same clients disconnect but the
+adapter intentionally does not cancel server work. Report the extra generated tokens and
+time until capacity returns.
+
+## Failure-focused tests
+
+Test input and output limits, queue boundary equality, readiness before and after loading,
+stream order, disconnect propagation, repeated cancellation, unknown request IDs, admission
+rejection, timeout, and complete terminal metrics. A cancelled request cannot later be
+reported as successfully completed.
+
+Use fake token streams for unit tests and one real-server smoke test for the artifact. Cap
+every workload's duration, output tokens, concurrency, and memory use.
+
+## Build sequence — 16 hours
+
+1. **Environment and one request, 3 hours.** Pin one model/runtime and capture a complete
+   streamed trace through each adapter.
+2. **Bounds and readiness, 3 hours.** Add validation, warm-up, admission, and structured
+   terminal states.
+3. **Cancellation, 3 hours.** Propagate client disconnects and measure server work after
+   cancellation.
+4. **Concurrency sweep, 4 hours.** Run the seeded workload on both servers and save every
+   request row.
+5. **Report, 3 hours.** Reconcile counts, plot queue/goodput behavior, and state the tested
+   environment's limits.
+
+## Commands and artifact
+
+```bash
+uv sync
+docker compose -f deploy/compose.yml up -d runtime
+uv run pytest tests -q
+uv run python -m serving_lab.cli benchmark --target baseline --concurrency 1,2,4,8,16 --out artifacts/baseline.jsonl
+uv run python -m serving_lab.cli benchmark --target runtime --concurrency 1,2,4,8,16 --out artifacts/runtime.jsonl
+uv run python -m serving_lab.cli report --runs artifacts --out artifacts/report.md
+```
+
+The report contains environment metadata, workload hash, request accounting, latency and
+goodput plots, cancellation comparison, peak memory, and at least one limitation.
+
+## Hardware, cost, and safety
+
+A CPU-only path demonstrates adapters, queues, cancellation, and measurement but does not
+establish GPU-serving capacity. The preferred measured path uses one 8–16 GB accelerator
+with a small model. Cap rented compute at $10 and stop it immediately after the sweep.
+
+Load weights from a pinned revision and safe serialization format. Run containers without
+root, restrict outbound access after download, and never aim the load generator at a public
+or production endpoint.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** 48-request workload generator, metrics CSV aggregator, and concurrency-vs-goodput plots.
+- **Inspect or write yourself:** Unified `ModelServer` adapter (TTFT/ITL timing, bounded admission control returning structured rejection, and real cancellation propagation down to the inference engine).
+- **Break on purpose:** Remove the admission queue cap at concurrency 16 (watch TTFT explode and goodput crash!) and verify whether tokens keep generating server-side after client cancellation.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- vLLM Engineering Blog, [*vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention*](https://blog.vllm.ai/2023/06/20/vllm.html).
+- Anyscale Blog, *Understanding LLM Serving Metrics: TTFT, ITL, Throughput, and Goodput*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Kwon et al. (2023), [*PagedAttention (vLLM)*](https://arxiv.org/abs/2309.06180) — Figure 1 & Figure 3 (virtual KV memory blocks eliminating fragmentation).

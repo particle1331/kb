@@ -1,0 +1,378 @@
+---
+id: foundations-week-29
+title: F29. Reasoning and Test-Time Compute
+status: active
+source_path: foundations/week29.md
+---
+# F29. Reasoning and Test-Time Compute
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** H — Advanced Agents, Reasoning, and Retrieval
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+A single greedy forward pass is not the only way to spend inference budget. This
+week trades extra compute at generation time — not extra parameters — for
+accuracy on problems that decompose into steps, and measures exactly where that
+trade pays off.
+
+## Abstract
+
+For problems that decompose into intermediate steps, a single greedy decode
+leaves accuracy on the table that additional inference-time compute can recover —
+a lever entirely separate from making the model bigger. This week implements and
+compares test-time strategies on a reasoning benchmark: plain chain-of-thought
+prompting, self-consistency by majority vote over independently sampled chains,
+best-of-N selection scored by a verifier or reward signal, and a simple
+budget-controlled search over reasoning steps. Accuracy is plotted against
+compute spent (tokens or samples), producing a curve that shows where each
+strategy overtakes greedy decoding and where its returns flatten — the budget at
+which self-consistency beats a single chain, and where a verifier-scored best-of-N
+beats majority vote. Test-time compute emerges as a tunable accuracy lever with a
+measured cost curve rather than a mystery, making concrete the mechanism that
+"reasoning models" internalize and giving a principled way to choose how much to
+spend per query.
+
+## Prerequisites
+
+- **Driving multi-step generation** — the action-then-observe loop from the ReAct
+  week (Week 8): you already know how to call a raw chat-completion API, parse a
+  structured response out of free text, and iterate. Here the "loop" is over
+  independent samples rather than tool calls, but the parsing discipline is the
+  same.
+- **Scoring sampled outputs** — basic familiarity with separating a deterministic
+  ground-truth checker (exact answer / unit test) from an LLM-based scorer (the same
+  split formalized further in [Week 12](week12.md) and [Week 40](week40.md)). Both
+  appear here: one as the ground-truth answer checker, the other as a candidate
+  *verifier*.
+- **Reading log-probabilities** — the decoding/quantization arc (Week 6 era) made
+  token-level log-probs a concrete object. A cheap verifier can score a chain by
+  its own sequence log-probability; knowing what that number is and is not helps
+  you avoid trusting it too much.
+- **Practical**: comfortable making concurrent API calls (sampling $N$ chains per
+  question is embarrassingly parallel), basic probability (majority vote,
+  variance of an estimate), and `matplotlib` for the final curve.
+
+## What "test-time compute" actually buys you
+
+Fix the model. The only knob this week turns is *how many tokens you generate per
+question and how you aggregate them*. The claim is that for a problem whose answer
+is the endpoint of a chain of intermediate steps, the model's single most-likely
+continuation is often wrong in a way that is *not* systematic — resample and the
+errors scatter while the correct answer recurs. Aggregation then recovers signal
+the greedy decode threw away.
+
+Three mechanisms explain the gain, and they matter because they predict *when the
+curve flattens*:
+
+- **Marginalization over reasoning paths.** The quantity you actually care about is
+  the answer $a$, but the model factorizes over a full chain $c$. Greedy decoding
+  approximates $\arg\max_a p(a)$ by $\arg\max_{a,c} p(a,c)$ — the single most
+  likely *(chain, answer)* pair — which is not the same thing. Summing over chains,
+
+  $$p(a) = \sum_{c} p(a, c) = \sum_{c} p(c)\, p(a \mid c),$$
+
+  is what self-consistency approximates by Monte-Carlo: sample chains
+  $c_1,\dots,c_N \sim p(c)$ and take the answer they most agree on. Different valid
+  derivations reaching the same $a$ all vote for it, so the mode of the *answer*
+  marginal beats the mode of the *joint*.
+
+- **Generation is harder than verification.** For many tasks, checking a candidate
+  is easier than producing one. Best-of-N leans on this: generate $N$ candidates,
+  score each with a verifier $v(\cdot)$, keep the best. It wins over majority vote
+  exactly when the verifier's ranking correlates with correctness better than raw
+  vote frequency does — and it *loses* when the verifier is miscalibrated and
+  confidently ranks a wrong chain first.
+
+- **Search allocates budget unevenly.** Instead of $N$ independent full chains,
+  spend the same token budget expanding the promising partial chains and pruning
+  the rest. Under a fixed budget this can dominate both, but only when a
+  *per-step* score is available and informative; with a weak step scorer it
+  degenerates to expensive sampling.
+
+### The four strategies, precisely
+
+Let a question $q$ have gold answer $a^\star$, and let `extract(·)` pull a final
+answer out of a chain's text.
+
+- **Greedy CoT (baseline).** One chain at temperature $0$ (or near it). Cost:
+  $1$ sample. This is the line every other strategy must beat.
+
+- **Self-consistency.** Draw $N$ chains at temperature $T>0$, extract each answer,
+  return the plurality:
+
+  $$\hat{a}_{\text{SC}} = \arg\max_{a} \sum_{i=1}^{N} \mathbb{1}\!\left[\text{extract}(c_i) = a\right].$$
+
+  The accuracy of a majority estimate over $N$ i.i.d. samples improves with $N$
+  but with diminishing returns — the standard error of the vote share shrinks like
+  $1/\sqrt{N}$, so doubling $N$ buys progressively less. This is *why* the curve
+  bends.
+
+- **Best-of-N (verifier-scored).** Draw $N$ chains, score each with a verifier
+  $v(c) \in \mathbb{R}$, return $\text{extract}(\arg\max_i v(c_i))$. The
+  verifier can be (a) the chain's own sequence log-prob, (b) an LLM-as-judge that
+  reads the chain and rates it, or (c) a weighted self-consistency where votes are
+  weighted by $v$. Best-of-N and self-consistency cost the *same* $N$ samples — the
+  only difference is aggregation, which makes them a clean A/B.
+
+- **Budget-controlled step search.** Generate a chain a *step at a time*, keeping a
+  beam of the top-$k$ partial chains by a step scorer, expanding each by $b$
+  continuations, and stopping when a token budget is hit. This spends compute where
+  it helps and is where you'll see search either justify its complexity or fail to.
+
+A single scalar makes all four comparable: **compute budget** $B$, measured in
+either samples ($N$) or total generated tokens. Every strategy is a function
+`(question, budget) -> answer`, and the whole week is the plot of accuracy against
+$B$.
+
+## What you're building
+
+A small, well-instrumented harness that runs each strategy over a reasoning
+benchmark at a sweep of budgets, records accuracy *and* actual token cost, and
+emits one comparison figure plus a results table. Nothing here needs a GPU or a
+local model — every call is to a hosted API, and the interesting engineering is in
+the aggregation, the cost accounting, and the honesty of the eval.
+
+Suggested layout (you build all of it — these are targets, not provided files):
+
+```
+week29-test-time-compute/
+├── README.md
+├── pyproject.toml
+├── .env.example              # API_KEY=... (never commit the real .env)
+├── src/
+│   ├── client.py             # cached, concurrent sampling wrapper over the API
+│   ├── dataset.py            # load + normalize the benchmark; answer checker
+│   ├── extract.py            # pull the final answer out of a chain
+│   ├── verifier.py           # logprob / judge / weighted-vote scorers
+│   ├── strategies/
+│   │   ├── base.py           # Strategy protocol + Result dataclass
+│   │   ├── greedy.py
+│   │   ├── self_consistency.py
+│   │   ├── best_of_n.py
+│   │   └── step_search.py
+│   ├── runner.py             # sweep budgets × strategies, collect metrics
+│   └── report.py             # accuracy-vs-compute curve + table
+├── results/
+│   ├── runs.jsonl            # one row per (question, strategy, budget) — cached
+│   ├── summary.csv
+│   └── accuracy_vs_compute.png
+└── tests/
+    └── test_strategies.py
+```
+
+### Stub interfaces
+
+Signatures and shells only — fill the bodies yourself. The point is to re-derive
+the aggregation logic, not to receive it.
+
+```python
+# src/strategies/base.py
+from dataclasses import dataclass, field
+from typing import Protocol
+
+@dataclass
+class Sample:
+    """One sampled chain and its bookkeeping."""
+    text: str
+    answer: str | None          # extract(text), or None if unparseable
+    tokens: int                 # generated tokens, for the cost axis
+    logprob: float | None = None
+
+@dataclass
+class Result:
+    """A strategy's decision for one question, with its full cost."""
+    answer: str | None
+    samples: list[Sample] = field(default_factory=list)
+    total_tokens: int = 0       # SUM over all samples — the real budget spent
+
+class Strategy(Protocol):
+    name: str
+    def solve(self, question: str, budget: int) -> Result:
+        """Return an answer for `question` spending at most `budget`
+        (samples or tokens — pick one unit and keep it consistent)."""
+        ...
+```
+
+```python
+# src/client.py
+class SamplingClient:
+    """Thin wrapper over a hosted chat API. Responsibilities:
+    - draw n samples for a prompt at temperature T (concurrently)
+    - return per-sample token counts (for the cost axis)
+    - cache by (prompt, T, seed) so re-runs are free and deterministic-ish
+    """
+    def sample(self, prompt: str, n: int, temperature: float) -> list[Sample]:
+        ...  # TODO: fan out n requests, attach token counts, cache to disk
+```
+
+```python
+# src/verifier.py
+from typing import Protocol
+from .strategies.base import Sample
+
+class Verifier(Protocol):
+    def score(self, question: str, sample: Sample) -> float:
+        """Higher = more trustworthy. Implementations:
+        - LogProbVerifier: length-normalized sequence log-prob
+        - JudgeVerifier:   LLM-as-judge rating in [0, 1]
+        """
+        ...
+
+def majority_vote(samples: list[Sample]) -> str | None:
+    ...  # TODO: plurality over sample.answer, ignoring None
+
+def weighted_vote(samples: list[Sample], scores: list[float]) -> str | None:
+    ...  # TODO: argmax over answers of summed verifier weight
+```
+
+```python
+# src/dataset.py
+from dataclasses import dataclass
+
+@dataclass
+class Item:
+    question: str
+    gold: str
+
+def load_benchmark(name: str, k: int | None = None) -> list[Item]:
+    """Load a small reasoning set (e.g. grade-school word problems or a
+    multi-step QA set). Keep it small — a few hundred items is plenty and
+    keeps API spend to a few dollars."""
+    ...
+
+def is_correct(pred: str | None, gold: str) -> bool:
+    ...  # TODO: normalize numbers/strings before comparing; this is the
+         #       rule-based scorer — get it right, everything downstream trusts it
+```
+
+Everything else (`runner.py`, `report.py`, the four strategy bodies) you write
+against these. Note the two deliberately unfinished spots that decide whether your
+whole week is honest: `is_correct` (a loose checker inflates every strategy
+equally and hides real differences) and `Result.total_tokens` (if you count
+*samples* instead of *tokens*, self-consistency and step-search look artificially
+comparable — a long chain and a short chain are not the same spend).
+
+## A path through the build
+
+1. **Client + cache first.** Nothing else is measurable until sampling is
+   concurrent and cached. Verify that re-running a sweep hits the cache and costs
+   \$0, and that `Sample.tokens` is populated from the API's usage field, not
+   estimated.
+2. **Dataset + `is_correct`.** Load a few hundred items. Write the answer checker
+   and unit-test it on hand-picked tricky cases (trailing units, `1/2` vs `0.5`,
+   whitespace). A wrong checker poisons every curve.
+3. **Greedy baseline.** Run it end-to-end, log to `runs.jsonl`, get one accuracy
+   number and its total token cost. This is the origin point of every later curve.
+4. **Self-consistency.** Add temperature sampling and `majority_vote`. Sweep
+   $N \in \{1, 2, 4, 8, 16, 32\}$. You should already see the accuracy climb then
+   flatten.
+5. **Best-of-N.** Reuse the *same* samples from step 4 (they cost the same $N$) and
+   only change aggregation to verifier-scored selection and weighted vote. This
+   isolates aggregation as the sole variable.
+6. **Step search.** Add a per-step scorer and a small beam. Hold total tokens fixed
+   and compare against self-consistency at the *same* token budget, not the same
+   $N$.
+7. **Report.** Emit the curve and table (below).
+
+## Benchmarks — accuracy vs. compute
+
+This is the checkable artifact. It must be reproducible from `runs.jsonl` alone
+(no new API calls), so the figure and the cache define the deliverable.
+
+**Methodology.**
+
+- **X-axis: compute actually spent.** Prefer *mean generated tokens per question*
+  over *number of samples*, because strategies with different chain lengths spend
+  differently at the same $N$. Report both if you like, but the token axis is the
+  honest one.
+- **Y-axis: accuracy** on the held-out benchmark via `is_correct`, with a
+  bootstrap 95% confidence band (resample questions, recompute accuracy) so the
+  crossover claims are not noise.
+- **Curves:** one per strategy — greedy (a single point / horizontal reference),
+  self-consistency, best-of-N (each verifier variant), step search — over the
+  budget sweep.
+- **Controls:** fix the model, temperature, prompt template, and question set
+  across strategies. The only thing varying within a strategy's curve is the
+  budget.
+
+**Expected shape of the result** (what you're trying to reproduce, not a number to
+hit):
+
+- Greedy is a flat, low reference line.
+- Self-consistency rises steeply for small $N$ then bends toward a plateau — the
+  $1/\sqrt{N}$ vote-share story made visible. There is a concrete budget at which
+  it first overtakes greedy; name it.
+- Verifier-scored best-of-N tracks self-consistency at first and, *if the verifier
+  is any good*, pulls above it — at equal sample count, since aggregation is the
+  only difference. If your verifier is weak (e.g. raw un-normalized log-prob
+  favoring short chains), best-of-N will sit *below* majority vote, and that
+  negative result is worth reporting.
+- Step search should win per *token* budget or clearly fail to; either outcome is
+  a valid, reportable finding — the point is the measured curve, not a guaranteed
+  victory.
+
+A companion `summary.csv` — rows of `(strategy, budget, accuracy, mean_tokens,
+ci_low, ci_high)` — is the table backing the figure, and a two-sentence written
+takeaway naming the crossover budgets is the "Results" your abstract promises.
+
+**Suggested ablations** (cheap, high-signal):
+
+- Vary temperature $T$ for self-consistency; too low collapses diversity (chains
+  agree on the same wrong answer), too high adds noise. There is a sweet spot.
+- Swap the verifier (log-prob vs. judge vs. weighted vote) with the *same* samples
+  — this is the clean isolation of "aggregation quality" as a variable.
+
+## Running and testing it
+
+- `python -m src.runner --strategy all --sweep 1,2,4,8,16,32` populates
+  `runs.jsonl` (cached, so safe to re-run).
+- `python -m src.report` reads the cache and writes the figure + CSV — no API
+  calls, so this is the command a grader runs to reproduce the artifact.
+- **Tests** (`tests/test_strategies.py`) should pin the aggregation logic with
+  *no* network: feed `self_consistency` and `best_of_n` hand-built `Sample` lists
+  and assert the plurality / argmax outcomes, including tie-breaking and the
+  all-`None` (nothing parsed) edge case. Test `is_correct` against a table of
+  tricky pairs. The strategies must be unit-testable offline — if they aren't,
+  sampling and aggregation are too entangled; split them.
+
+## Security & practical notes
+
+- The API key lives in `.env`; commit `.env.example` with a placeholder and
+  git-ignore the real file. Never hard-code or log the key.
+- You are executing model *text*, not model *code* — but if any strategy parses a
+  chain into something evaluated (e.g. arithmetic), do not `eval()` raw model
+  output. Use a safe numeric parser or a whitelisted expression evaluator, and
+  treat every extracted answer as untrusted input.
+- Cache aggressively and cap `N` and question count from a config, so a mistyped
+  sweep can't silently spend real money. Log cumulative token spend per run.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only, no GPU.** Every strategy is repeated hosted-API calls plus cheap
+  local aggregation; there is no training, quantization, or local serving this
+  week.
+- **One hosted LLM API key** (OpenAI / Anthropic / Azure / Bedrock / a free-tier
+  provider such as Groq or Together). Sampling many chains per question is the main
+  cost driver, so budget slightly more than a single-call week — but a few hundred
+  benchmark items × modest $N$, with disk caching so re-runs are free, keeps this
+  to **a few dollars**. A generous free tier can bring it to \$0.
+- Keep the model, question set, and budget sweep small and configurable; the
+  learning is in the *shape* of the accuracy-vs-compute curve, not in scale.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Concurrent cached API sampler, dataset loader, answer extractor, and accuracy-vs-compute plots.
+- **Inspect or write yourself:** Self-consistency majority vote, Best-of-N verifier aggregation, and budget-controlled beam/step search over partial reasoning chains.
+- **Break on purpose:** Use a *miscalibrated* verifier (e.g., raw length-biased sequence logprob) in Best-of-N and watch it lose to simple majority vote at the exact same token budget.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face Blog, [*Scaling Test-Time Compute with Open Models*](https://huggingface.co/spaces/HuggingFaceH4/blogpost-scaling-test-time-compute) — extraordinary visual walkthrough of Best-of-N, beam search, and compute-optimal curves.
+- Sebastian Raschka, [*Understanding Reasoning LLMs*](https://magazine.sebastianraschka.com/p/understanding-reasoning-llms).
+
+**Canonical paper / spec (optional 10-min check):**
+- Wang et al. (2022), [*Self-Consistency*](https://arxiv.org/abs/2203.11171) — Figure 1.
+- Snell et al. (2024), [*Scaling LLM Test-Time Compute Optimally*](https://arxiv.org/abs/2408.03314) — Figure 1 & Section 5.

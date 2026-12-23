@@ -1,0 +1,225 @@
+---
+id: foundations-week-35
+title: F35. Authentication and Document Permissions
+status: active
+source_path: foundations/week35.md
+---
+# F35. Authentication and Document Permissions
+
+- **Course:** [Foundations](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a local document search service for employees and human-resources (HR) staff in
+two fictional organizations. The same salary question should retrieve different documents
+for different users. A restricted document must be absent from the context passed to
+the answer generator, even when it is the best textual match.
+
+Begin with the user/document matrix below and a test that records the generator's input.
+You will then add login, permission-constrained retrieval, and a database policy that
+catches an accidentally unfiltered document query. No paid model call is needed.
+
+## Prerequisites and scope
+
+You understand the request path from [Guide 33](week33.md), SQL from
+[Guide 34](week34.md), and a small API from [Guide 18](../optional_electives/week132.md).
+Only concepts carry over. Create a fresh FastAPI service, PostgreSQL database, and
+lesson-local environment with Authlib, HTTPX, Psycopg, and pytest. Use Python 3.13;
+lock dependencies and record container digests.
+
+Give PostgreSQL a readiness check and wait for the identity provider's discovery endpoint
+to respond before attempting login; a running container alone does not establish readiness.
+
+The directory and commands below are implementation targets. Identity-provider setup
+and the tiny corpus are specified here; no portfolio app or prior retrieval engine is
+assumed. The full vector-search lesson comes later.
+
+## Deep Mental Models & First Principles
+
+- **Authentication (AuthN) vs. Authorization (AuthZ):** **AuthN** answers *"Who is calling?"* (verified via cryptographically signed session cookie or JWT/OIDC token from an established identity provider — never a raw `user_id` header or request-body field!). **AuthZ** answers *"Is this verified principal allowed to perform action $A$ on resource $R$?"*
+- **Multi-tenant isolation (IDOR / BOLA is #1 in OWASP API Security):** Checking only `user.role == "member"` without scoping to `document.org_id == user.org_id` lets a user in Org A read Org B's documents simply by guessing an ID (**Broken Object-Level Authorization**).
+- **Defense in depth with PostgreSQL Row-Level Security (RLS):** Enforcing permissions in application code is necessary, but one forgotten `WHERE org_id = ...` clause leaks another tenant's data. **RLS** attaches the tenant/permission predicate directly to the database table policy — so even a buggy query or SQL-generating AI agent cannot read forbidden rows!
+- **Why RAG makes authorization harder:** An LLM blends retrieved chunks into one fluent paragraph. If *one* unauthorized chunk enters the retrieval context, the model will happily summarize its secrets to an unauthorized user — permissions must be enforced **before or inside retrieval**, never as a post-hoc prompt instruction.
+
+## One concrete permission model
+
+Use four users: Acme employee Alice, Acme HR user Hannah, Birch employee Ben, and Birch
+HR user Bea. Each has exactly one membership for this exercise. Roles are scoped to an
+organization, not globally attached to a user.
+
+| Document | Organization | Minimum role | Alice | Hannah | Ben | Bea |
+|---|---|---|---|---|---|---|
+| A1 handbook | Acme | employee | yes | yes | no | no |
+| A2 salary policy | Acme | HR | no | yes | no | no |
+| B1 handbook | Birch | employee | no | no | yes | yes |
+| B2 salary policy | Birch | HR | no | no | no | yes |
+
+Put the word `salary` once in each handbook and ten times in each HR document. Rank
+documents by the number of case-insensitive query-token matches, breaking ties by ID.
+Apply the permission predicate before ranking and limiting the results. This exact
+search makes the access decision visible without approximate-search complications.
+
+**Authentication** establishes who is making the request. **Authorization** decides
+what that identity may do. **Role-based access control (RBAC)** grants actions through
+roles; here the action is document reading, and organization membership constrains the
+resource scope. A successful login alone grants no right to read an arbitrary document.
+
+Use `(issuer, subject)` from a verified login as the stable external identity, mapped to
+a local user ID. Email is display data, not the authorization key. Memberships and role
+changes come from the database on each request; a stale role in a browser or token must
+not override them. Missing membership denies access.
+
+## Login through an established implementation
+
+Use a local Keycloak realm `week35`, a confidential web client `document-lab`, and an exact
+callback URL `http://localhost:8000/auth/callback`. Run its development mode on loopback
+only, create the four users, and export realm configuration without credentials. The
+[Keycloak Docker quickstart](https://www.keycloak.org/getting-started/getting-started-docker)
+provides the provider bootstrap; do not expose this development provider publicly.
+
+Use Authlib's OpenID Connect (**OIDC**) integration. OIDC supplies a verified identity
+on top of an authorization flow. Configure discovery, the `openid` scope, a checked
+redirect URI, state, nonce, and Proof Key for Code Exchange (**PKCE**) with S256 through
+the library. These checks bind a response to the login request and help prevent code
+interception; do not implement signing or token verification yourself.
+[Authlib client documentation](https://docs.authlib.org/en/v1.7.0/oauth2/client/web/index.html)
+
+Store login state in a server-side session with a random cookie identifier. Keep tokens
+out of URLs and readable cookie payloads. Use HttpOnly and SameSite cookie settings;
+the loopback HTTP lab may need Secure disabled locally, while an HTTPS deployment needs
+it enabled. Logout clears the local session. Normal API calls use that session rather
+than accepting a caller-supplied `user_id`, `org_id`, or `role` as authority.
+
+## Database enforcement and retrieval
+
+Create `users`, `memberships(user_id, org_id, role)`, and
+`documents(id, org_id, min_role, title, body)`. Application code first filters with the
+same explicit permission predicate used in tests. The HR role includes handbook access;
+membership in another organization does not.
+
+Add PostgreSQL **row-level security (RLS)**: database policies deciding which rows a
+query may see. Separate a migration owner from a restricted application role. Grant the
+application only needed operations, enable RLS on documents, and evaluate membership
+using a transaction-local identity set by trusted server code. Missing identity must
+evaluate to denial. Do not grant the app ownership, superuser status, or `BYPASSRLS`.
+Owners normally bypass RLS, so tests using only the migration role are insufficient.
+[PostgreSQL row-security documentation](https://www.postgresql.org/docs/17/ddl-rowsecurity.html)
+
+At each request, begin a transaction, set its local identity, perform reads, then commit
+or roll back before returning the connection to the pool. Use transaction-local
+`set_config(..., true)` through parameters. Test reused connections after both normal
+completion and an exception. A custom identity setting is trusted input from application
+code, not protection against an attacker who can execute arbitrary SQL as that role.
+
+For this bounded lab, each retrieval decision uses one database statement and its
+snapshot. Define revocation as denying requests whose authorization statement starts
+after the revocation commit. Do not claim that revocation recalls already returned text
+or cancels an in-progress request that authorized before the change.
+
+## Project shape and incomplete interfaces
+
+```text
+week35/
+├── pyproject.toml
+├── compose.yaml           # postgres and local Keycloak
+├── realm.json            # configuration, no secrets or real accounts
+├── schema.sql            # tables, role grants, row policy
+├── permissions_lab/
+│   ├── __init__.py
+│   ├── auth.py
+│   ├── store.py
+│   ├── retrieval.py
+│   ├── api.py
+│   └── cli.py
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Identity:
+    user_id: int
+    issuer: str
+    subject: str
+
+async def current_identity(request) -> Identity: ...
+def can_read(conn, identity: Identity, document_id: str) -> bool: ...
+def retrieve_visible(conn, identity: Identity, query: str, limit: int) -> list[dict]: ...
+def build_context(visible_documents: list[dict]) -> str: ...
+```
+
+Expose `/login`, `/auth/callback`, `/logout`, `/documents/{id}`, and `/search`.
+The answer generator is a test double: record the input document IDs and text, then
+return a fixed response with those IDs as citations. Every direct document or citation
+lookup repeats authorization. Denied IDs use a consistent 404 response in this lab;
+missing authentication uses 401. Search returns an empty set when nothing visible matches.
+
+## Build sequence — 19 hours
+
+1. **Corpus and permission oracle, 3 hours.** Seed the four users/documents and encode
+   the expected matrix independently in tests. Implement exact search over a filtered set.
+2. **Login and local identity, 4 hours.** Configure Keycloak and Authlib, map identities,
+   and demonstrate login/logout with two users. Keep permission rules out of the model.
+3. **Protected API, 3 hours.** Implement direct reads, search, and context capture. Run
+   the same query under all four identities, including a guessed restricted ID.
+4. **Row policy and pooled identity, 4 hours.** Add RLS, deliberately omit the application
+   filter in a test query, and verify the application role still cannot read forbidden
+   rows. Alternate users through a pool of size one, including a failed transaction.
+5. **Revocation and evidence, 3 hours.** Remove Hannah's HR role, commit, and repeat
+   search/read requests. Verify the handbook remains visible and the salary policy does not.
+6. **Boundary checks, 2 hours.** Test missing sessions, a tampered cookie, a mismatched
+   login state, and an unmapped identity. Save the access report and stop the containers.
+
+## Commands and tests
+
+Implement the CLI below. Fast permission tests may inject an already verified identity;
+label them as authorization tests. They do not substitute for a real login smoke test.
+
+```bash
+uv sync
+docker compose up -d --wait
+uv run python -m permissions_lab.cli init-db
+uv run python -m permissions_lab.cli seed
+uv run pytest tests -q
+uv run uvicorn permissions_lab.api:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, complete the four-user browser demonstration and record results
+with `uv run python -m permissions_lab.cli report --out artifacts/access-report.json`.
+The report reads saved experiment results; it must not invent a login success from
+unit-test identity injection. Run `docker compose down` after finishing.
+
+Assertions must inspect the exact generator input, snippets, and citation lookups, not
+just the final answer. Include a request with forged identity fields and verify those
+fields cannot elevate access. Check all allowed cases too: blocking everyone is not
+correct authorization. Authorization should be checked on each request.
+[OWASP authorization guidance](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
+
+## Results, cost, and optional depth
+
+Save the matrix results, verified-login smoke notes, role/grant configuration, revocation
+timeline, and one limitation. Use synthetic identities and avoid recording credentials,
+session cookies, or tokens. A laptop with Docker and roughly 4 GB of available memory
+is enough; target cost $0, with no hosted model or cloud requirement.
+
+External directory synchronization, cached answers, document inheritance, and approximate
+vector search are later topics. This week's evidence covers this permission model and
+its tested paths, not every possible application data leak.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Two-organization synthetic document fixture, FastAPI endpoints, and test suite runner.
+- **Inspect or write yourself:** Session/JWT principal verification (never trusting request-body `user_id`), the authorization policy matrix, and PostgreSQL **Row-Level Security (`CREATE POLICY`)**.
+- **Break on purpose:** Remove the application `WHERE org_id = ...` filter while RLS is enabled vs. disabled — prove RLS catches cross-tenant queries even when application code has a bug!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- OWASP, [*Authorization Cheat Sheet*](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html) & [*OWASP API1: BOLA*](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/).
+- PostgreSQL Docs, [*Row Security Policies*](https://www.postgresql.org/docs/current/ddl-rowsecurity.html).
+
+**Canonical paper / spec (optional 10-min check):**
+- RFC 9700 (*OAuth 2.0 Security Best Current Practice*) — skim Section 2 for modern auth invariants.

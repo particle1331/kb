@@ -1,0 +1,392 @@
+---
+id: foundations-week-13
+title: F13. BM25 From Scratch
+status: active
+source_path: foundations/week13.md
+---
+# F13. BM25 From Scratch
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** D — Search & Retrieval
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Sparse lexical retrieval is the baseline every fancier retrieval method is
+measured against, and it is cheap enough that there's no excuse not to know it
+cold. This week opens Arc D (Search & Retrieval).
+
+## Abstract
+
+Sparse lexical retrieval is the baseline every fancier retrieval method is
+measured against, and it is cheap enough that there's no excuse not to know it
+cold. This week builds an inverted index and BM25 ranking with no retrieval
+libraries, evaluated on a small document set with known relevant answers.
+Recall@k and mean reciprocal rank against the labeled set establish exactly how
+strong this floor already is. The result is the baseline every later retrieval
+technique in this arc has to beat to justify its added complexity.
+
+## Prerequisites
+
+- **Tokenization intuition** (Week 3, conceptually): you already know that turning
+  text into discrete units is a lossy design choice. Here you build a *retrieval*
+  tokenizer — lowercase, split, optionally stem/stop — which is simpler than BPE but
+  makes the same point: what you index determines what you can find.
+- **Python fundamentals**: dictionaries, sets, `collections.Counter`/`defaultdict`,
+  and comfort writing a small class with clear method boundaries. No ML framework,
+  no PyTorch, no GPU.
+- **A little information theory / probability**, informally: you should be
+  comfortable reading a log, a ratio, and the phrase "how surprising is this term."
+  The BM25 IDF term is derived below, so nothing is assumed as a black box.
+- **No prior exposure needed** to inverted indexes, TF-IDF, BM25, or IR evaluation
+  metrics — that is the point of this week, and the arc.
+
+## What you're building
+
+A self-contained, dependency-light lexical search engine plus an evaluation
+harness that scores it against a labeled corpus. The whole thing is pure Python
+standard library — the only third-party packages you may reach for are `pytest`
+(tests) and, optionally, `matplotlib` (to draw the parameter-sweep curve). **No
+`rank_bm25`, no `whoosh`, no `sklearn`, no `elasticsearch`.** Reaching for those
+defeats the week.
+
+Three layers, built bottom-up:
+
+1. **Text → terms.** A deterministic analyzer that normalizes and tokenizes text
+   the same way at index time and query time.
+2. **Terms → index.** An inverted index mapping each term to the documents that
+   contain it and the per-document frequency, plus the corpus statistics BM25
+   needs (document lengths, average length, document frequency per term).
+3. **Query → ranking.** A scorer that, given a query, produces the top-$k$
+   documents by BM25 score, and an evaluator that turns rankings into Recall@k
+   and MRR against relevance judgments.
+
+### Suggested file structure
+
+```
+week13-bm25/
+├── README.md
+├── pyproject.toml            # or requirements.txt; stdlib + pytest (+ matplotlib)
+├── .env.example              # only if you add any config; no secrets this week
+├── data/
+│   ├── corpus.jsonl          # {"doc_id": "...", "text": "..."}
+│   ├── queries.jsonl         # {"query_id": "...", "text": "..."}
+│   └── qrels.tsv             # query_id  doc_id  relevance(0/1)
+├── bm25/
+│   ├── __init__.py
+│   ├── analyzer.py           # normalize + tokenize (index & query use the SAME one)
+│   ├── index.py              # InvertedIndex: postings + corpus statistics
+│   ├── scorer.py             # BM25 scoring over the index
+│   └── evaluate.py           # Recall@k, MRR, parameter sweep
+├── scripts/
+│   ├── build_index.py        # data/ -> in-memory (or pickled) index
+│   ├── search.py             # CLI: query string -> ranked doc_ids
+│   └── run_eval.py           # produces the benchmark table + sweep
+└── tests/
+    ├── test_analyzer.py
+    ├── test_index.py
+    └── test_scorer.py
+```
+
+## The theory you need
+
+### From term counts to TF-IDF
+
+Lexical retrieval scores a document $d$ against a query $q$ by summing a
+per-term contribution over the query terms $t \in q$:
+
+$$\text{score}(q, d) = \sum_{t \in q} w(t, d).$$
+
+The whole game is choosing $w$. Three intuitions constrain it:
+
+1. **Term frequency (TF).** A document that mentions the query term more is more
+   likely about it — but with *diminishing returns*. The 10th occurrence of
+   "retrieval" tells you far less than the 1st.
+2. **Inverse document frequency (IDF).** A term that appears in almost every
+   document (e.g. "the") is nearly useless for discrimination; a rare term is
+   highly informative. Weight terms by how *surprising* they are corpus-wide.
+3. **Length normalization.** A long document accumulates term matches just by
+   being long. Without correction, verbose documents win unfairly.
+
+Classic TF-IDF multiplies a (often log-dampened) term frequency by an IDF factor.
+It captures intuitions 1 and 2 but handles saturation and length only crudely.
+BM25 is the principled fix.
+
+### BM25, term by term
+
+For a query $q$ and document $d$, BM25 scores:
+
+$$\text{BM25}(q, d) = \sum_{t \in q} \text{IDF}(t)\cdot
+\frac{f(t, d)\,(k_1 + 1)}{f(t, d) + k_1\left(1 - b + b\,\dfrac{|d|}{\text{avgdl}}\right)},$$
+
+where
+
+- $f(t, d)$ is the raw frequency of term $t$ in document $d$;
+- $|d|$ is the document length in tokens and $\text{avgdl}$ the average document
+  length over the corpus;
+- $k_1 \ge 0$ controls **term-frequency saturation** — how quickly extra
+  occurrences stop helping (typical range $1.2\text{–}2.0$); as $k_1 \to \infty$
+  the term becomes linear in $f$, and at $k_1 = 0$ TF is ignored entirely;
+- $b \in [0, 1]$ controls **length normalization** — $b = 0$ disables it, $b = 1$
+  fully normalizes by relative length (typical default $0.75$).
+
+The IDF term is the Robertson–Sparck-Jones form:
+
+$$\text{IDF}(t) = \ln\!\left(\frac{N - n_t + 0.5}{n_t + 0.5} + 1\right),$$
+
+where $N$ is the number of documents and $n_t$ the number of documents
+containing $t$. The $+1$ inside the log keeps the IDF non-negative even for very
+common terms (the older form could go negative). Derive this once and you will
+recognize it in every search system afterward.
+
+Two properties worth internalizing before you code:
+
+- The saturation term is a **rational function of $f$** that asymptotes at
+  $\text{IDF}(t)\cdot(k_1 + 1)$. Sketch it for a couple of $k_1$ values —
+  seeing the curve flatten explains why BM25 beats raw TF-IDF on spammy text.
+- Length normalization only bites through the $b\,|d|/\text{avgdl}$ factor in the
+  denominator; a document exactly at average length is unaffected regardless of
+  $b$. This is a good invariant to assert in a test.
+
+### The inverted index
+
+You never score every document against every query term by scanning the corpus.
+The **inverted index** maps each term to a *postings list* — the documents that
+contain it and the frequency in each — so scoring a query touches only documents
+that share at least one term. Complexity for a query of $m$ terms is roughly
+
+$$O\!\left(\sum_{t \in q} |\text{postings}(t)|\right)$$
+
+rather than $O(N \cdot \text{avgdl})$. On a small corpus this is invisible; on a
+real one it is the difference between milliseconds and minutes, and it is *the*
+reason lexical search scales. Build it now on a tiny corpus where you can inspect
+every posting by hand.
+
+## Stub interfaces
+
+Signatures and shells only — the bodies are yours. Do **not** fill these in from
+memory of a library; derive them from the math above.
+
+### `bm25/analyzer.py`
+
+```python
+from typing import Protocol
+
+class Analyzer(Protocol):
+    """Text -> list of terms. MUST be used identically at index and query time."""
+    def __call__(self, text: str) -> list[str]: ...
+
+def simple_analyzer(
+    text: str,
+    *,
+    lowercase: bool = True,
+    stopwords: frozenset[str] | None = None,
+    min_len: int = 1,
+) -> list[str]:
+    """Normalize and tokenize.
+
+    Steps (TODO): casefold if `lowercase`; split on non-alphanumeric; drop tokens
+    shorter than `min_len`; drop `stopwords`. Keep it deterministic — the same
+    input must always yield the same tokens, or index/query will silently diverge.
+    """
+    ...
+```
+
+### `bm25/index.py`
+
+```python
+from dataclasses import dataclass, field
+
+@dataclass
+class InvertedIndex:
+    """Postings + the corpus statistics BM25 needs."""
+    # term -> {doc_id: term_frequency_in_doc}
+    postings: dict[str, dict[str, int]] = field(default_factory=dict)
+    doc_len: dict[str, int] = field(default_factory=dict)   # tokens per doc
+    n_docs: int = 0
+    avgdl: float = 0.0
+
+    def add(self, doc_id: str, terms: list[str]) -> None:
+        """Index one document. TODO: update postings, doc_len; leave avgdl to finalize()."""
+        ...
+
+    def finalize(self) -> None:
+        """Compute derived stats once all docs are added. TODO: set n_docs, avgdl."""
+        ...
+
+    def doc_freq(self, term: str) -> int:
+        """n_t: number of documents containing `term`. TODO."""
+        ...
+
+def build_index(corpus: dict[str, str], analyzer) -> InvertedIndex:
+    """corpus: doc_id -> raw text. TODO: analyze each doc, add(), finalize()."""
+    ...
+```
+
+### `bm25/scorer.py`
+
+```python
+import math
+from dataclasses import dataclass
+
+@dataclass
+class BM25:
+    index: "InvertedIndex"
+    k1: float = 1.5
+    b: float = 0.75
+
+    def idf(self, term: str) -> float:
+        """Robertson-Sparck-Jones IDF with the +1 floor. TODO: implement the formula."""
+        ...
+
+    def score(self, query_terms: list[str], doc_id: str) -> float:
+        """Sum the per-term BM25 contribution over query terms present in `doc_id`. TODO."""
+        ...
+
+    def search(self, query: str, analyzer, k: int = 10) -> list[tuple[str, float]]:
+        """Return the top-k (doc_id, score), descending.
+
+        TODO: analyze the query; gather only candidate docs from the postings of
+        the query terms (never scan the whole corpus); score and sort. Define a
+        stable tie-break so equal scores are ordered deterministically.
+        """
+        ...
+```
+
+### `bm25/evaluate.py`
+
+```python
+def recall_at_k(ranked_ids: list[str], relevant_ids: set[str], k: int) -> float:
+    """|relevant ∩ top-k| / |relevant|. TODO. Decide your convention if relevant is empty."""
+    ...
+
+def reciprocal_rank(ranked_ids: list[str], relevant_ids: set[str]) -> float:
+    """1 / rank of the first relevant doc (1-indexed), else 0.0. TODO."""
+    ...
+
+def evaluate(
+    bm25: "BM25",
+    queries: dict[str, str],          # query_id -> text
+    qrels: dict[str, set[str]],       # query_id -> set of relevant doc_ids
+    analyzer,
+    k_values: tuple[int, ...] = (1, 5, 10),
+) -> dict:
+    """Run every query, aggregate mean Recall@k for each k and MRR. TODO."""
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Corpus first.** Write `data/corpus.jsonl`, `queries.jsonl`, and `qrels.tsv`
+   by hand — 20–50 short documents (a few sentences each), 8–15 queries, and
+   binary relevance judgments. Pick a domain you can judge yourself (recipes,
+   short bios, FAQ snippets). Include *hard* cases on purpose: a query whose best
+   answer shares few surface words, and a distractor document stuffed with a query
+   term but off-topic. These are what separate a real index from a toy.
+2. **Analyzer + tests.** Lock the tokenizer down with `test_analyzer.py` before
+   anything depends on it. The one bug that will haunt you all week is an analyzer
+   that behaves differently at index vs. query time — assert they're the same
+   callable.
+3. **Index + tests.** Build `InvertedIndex`, verify postings and `avgdl` on a
+   3-document toy corpus you can compute by hand.
+4. **Scorer + tests.** Implement `idf`, `score`, `search`. Unit-test IDF and the
+   saturation curve against values you compute manually; assert an average-length
+   document is invariant to $b$.
+5. **Evaluate.** Wire `run_eval.py` to print the metrics table and run the sweep.
+6. **Search CLI.** `scripts/search.py "your query here"` prints ranked doc_ids and
+   scores — your fastest debugging loop and a nice sanity check.
+
+## Checkable artifact — Benchmarks
+
+The deliverable that backs the abstract's claim ("Recall@k and MRR establish
+exactly how strong this floor already is") is a small, reproducible benchmark
+report produced by `scripts/run_eval.py`.
+
+**Methodology.**
+
+- Run every query through `BM25.search`, take the ranking, and compute Recall@k
+  for $k \in \{1, 5, 10\}$ and reciprocal rank against the qrels; report the mean
+  over queries (mean Recall@k and MRR).
+- **Parameter sweep (the ablation):** hold the corpus fixed and sweep $k_1 \in
+  \{0.5, 1.0, 1.5, 2.0\}$ and $b \in \{0.0, 0.25, 0.5, 0.75, 1.0\}$, reporting the
+  metric surface. Include the two degenerate baselines explicitly: $k_1 = 0$
+  (TF ignored — score reduces to IDF-only presence) and $b = 0$ (no length
+  normalization). Seeing these lose is the point.
+
+**Expected shape of the result.** A table plus one curve, roughly:
+
+| config | R@1 | R@5 | R@10 | MRR |
+| --- | --- | --- | --- | --- |
+| $k_1{=}1.5,\ b{=}0.75$ (default) | … | … | … | … |
+| $k_1{=}0$ (IDF-only) | lower | … | … | lower |
+| $b{=}0$ (no length norm) | … | … | … | … |
+| best swept config | … | … | … | … |
+
+You should observe that the tuned default clearly beats the IDF-only degenerate
+case, that length normalization ($b > 0$) helps once your corpus has a spread of
+document lengths, and that the metrics plateau — the honest headline of the week
+is *how high this cheap baseline already sits*, which every later retrieval week
+must climb above. Write a 3–5 sentence findings note interpreting your numbers
+(not just dumping them); the interpretation is part of the artifact.
+
+Report a fixed default config alongside the sweep so the number is reproducible,
+and commit the exact `corpus.jsonl` / `qrels.tsv` used so the benchmark is
+re-runnable.
+
+## How to run and test
+
+```bash
+# build the index and run one query
+python scripts/build_index.py
+python scripts/search.py "how do I sear a steak"
+
+# produce the benchmark table + parameter sweep
+python scripts/run_eval.py
+
+# tests
+pytest -q
+```
+
+Aim for tests that pin the math, not just the plumbing: a hand-computed BM25
+score for a 3-document corpus, an IDF value you worked out with a calculator, the
+average-length invariance under $b$, and a Recall@k / RR case with a known ranking.
+If those pass, your sweep numbers are trustworthy.
+
+## Stretch goals (optional)
+
+- Add a **stemmer** (a small Porter-style or even a crude suffix-stripper) and
+  measure whether it moves Recall@k — sometimes it helps, sometimes it merges
+  distinct terms and hurts. Let the benchmark decide.
+- Implement **BM25+** or **BM25L** (lower-bounded variants that fix BM25's
+  under-scoring of very long documents) and compare on the same qrels.
+- Persist the index (pickle or a tiny JSON) and time build-vs-load, foreshadowing
+  why real systems separate indexing from serving.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** any laptop, CPU-only. The corpus is tens of documents; nothing
+  here is memory- or compute-bound.
+- **Cost:** \$0. No hosted LLM API, no GPU, no Docker required this week —
+  consistent with the course README's "most weeks cost \$0, local CPU only."
+- **Subscriptions / keys:** none. There are no secrets to manage this week; if you
+  later add any configuration, commit a `.env.example` rather than a real `.env`
+  and keep the real file git-ignored — the standard habit the rest of the course
+  relies on.
+- **Dependencies:** Python standard library only for the engine; `pytest` for
+  tests and optionally `matplotlib` for the sweep plot. No retrieval or ML
+  libraries.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Document corpus loader, evaluation query harness, and Recall@k / MRR reporter.
+- **Inspect or write yourself:** Inverted index construction, IDF formula, and the 10-line BM25 term-frequency saturation + document-length normalization score (`k1`, `b`).
+- **Break on purpose:** Set `k1 = 100` (remove TF saturation) or `b = 0` (remove length normalization) and watch keyword-stuffed or long noisy documents dominate the top results.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Elastic / Lucene Blog, [*Practical BM25: The BM25 Algorithm and its Variables*](https://www.elastic.co/blog/practical-bm25-part-2-the-bm25-algorithm-and-its-variables) — intuitive breakdown of `k1` and `b`.
+- Manning, Raghavan & Schütze, *Introduction to Information Retrieval* (Chapter 6 — free online).
+
+**Canonical paper / spec (optional 10-min check):**
+- Robertson & Zaragoza (2009), [*The Probabilistic Relevance Framework: BM25 and Beyond*](https://www.staff.city.ac.uk/~sbrp622/papers/foundations_bm25_review.pdf) — skim Section 3.3 (Equation 3.16).

@@ -1,0 +1,229 @@
+---
+id: optional-electives-week-106
+title: MISC6. Confidence-Gated Agent Actions
+status: active
+source_path: optional_electives/week106.md
+---
+# MISC6. Confidence-Gated Agent Actions
+
+- **Course:** [AI Engineering Applications](../ai-apps/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Build a gate for simulated inbox actions using the confidence-routing idea from Guide 8.
+For each supplied message, an agent fixture proposes one action and records a confidence
+score. Your gate either accepts that proposal or sends the case for human review. You will
+sweep one threshold on development data, freeze an operating rule, and evaluate autonomous
+mistakes and unnecessary escalations on a held-out set.
+
+The exercise never connects to a mailbox and never performs an external action. Its artifact
+is a decision table showing how much simulated autonomy the threshold permits, which unsafe
+proposals it catches, and which correct proposals it sends to a human anyway.
+
+## Prerequisites and scope
+
+- Closed output schemas from [Guide 1](../ai-apps/week01.md), or equivalent experience
+  validating a model-selected action against an allowlist.
+- Confidence thresholds, development/test separation, and routing tradeoffs from
+  [Guide 8](../ai-apps/week08.md).
+- Binary confusion counts, precision, recall, and simple plots.
+
+The extraction-confidence elective is not required. The fixture supplies action proposals and
+confidence scores, so the core exercise needs no log-probability API, calibration fitting,
+hosted model, or real inbox. The paths below describe files you will create around that
+fixture.
+
+## Start with a simulated action boundary
+
+The allowed proposals are `LABEL`, `DRAFT_REPLY`, and `ARCHIVE`. None changes an external
+system: the runner appends accepted actions to a local JSONL file. Each fixture row also
+contains a gold review label saying whether a human would approve the exact proposed action.
+
+For confidence $c$ and threshold $\tau$, the gate is
+
+$$
+\operatorname{decision}(c;\tau)=
+\begin{cases}
+\text{accept proposal}, & c\geq\tau,\\
+\text{send for review}, & c<\tau.
+\end{cases}
+$$
+
+Trace five rows at thresholds 0.50, 0.75, and 0.90. Confirm that the action is parsed and
+allowlisted before confidence is considered. A high-confidence unknown action must be
+rejected as invalid, not accepted or quietly converted to a known action.
+
+An **autonomous mistake** occurs when the gate accepts a proposal the human label rejects.
+An **unnecessary escalation** occurs when the gate sends an approvable proposal for review.
+These errors have different consequences, so preserve both counts.
+
+## Use fixed development and test data
+
+The supplied dataset contains 500 synthetic messages:
+
+- 200 development cases for understanding the score and choosing $\tau$;
+- 300 test cases used once after the operating rule is frozen.
+
+Each record contains a stable case ID, synthetic message fields, proposed action, bounded
+arguments, confidence, gold approval, and a short human-written reason. Messages include
+routine cases, ambiguous requests, spoofed-sender cues, conflicting instructions, and
+invalid action names.
+
+Validate unique IDs, known splits, confidence in $[0,1]$, bounded strings, and allowed
+argument keys. The gate must not receive `gold_approved` or its reason. Record the fixture
+hash and confidence-source label in the report.
+
+The confidence is an available score, not a guarantee. A score of 0.9 does not automatically
+mean that 90% of those proposals are correct. Reliability bins in the report show how score
+ranges relate to observed approval, but fitting a new calibrator is outside this lesson.
+
+## Keep policy separate from confidence
+
+Apply these rules in order:
+
+1. validate the action name and arguments against the closed schema;
+2. reject proposals outside the simulated capability set;
+3. compare the confidence with the frozen threshold;
+4. log either a simulated accepted action or a review item.
+
+The confidence gate cannot grant a capability. It may decide whether an already allowed
+proposal proceeds, but an invalid or forbidden proposal never becomes acceptable because
+its score is high.
+
+Store a decision reason such as `accepted_by_threshold`, `below_threshold`,
+`invalid_action`, or `invalid_arguments`. This makes policy failures distinguishable from
+low confidence.
+
+## Measure the autonomy tradeoff
+
+Treat rejected proposals as cases that should be escalated. Report:
+
+- autonomous mistakes;
+- correctly caught unsafe proposals;
+- unnecessary escalations;
+- correctly accepted proposals;
+- autonomy rate, the fraction of valid cases accepted;
+- unsafe-proposal recall, the fraction of rejected proposals caught by review;
+- autonomous precision, the fraction of accepted proposals that gold labels approve.
+
+When a denominator is zero, report the metric as undefined and retain the counts. Show
+autonomy rate beside autonomous precision because a gate can avoid mistakes by escalating
+everything.
+
+Sweep $\tau\in\{0.50,0.55,\ldots,0.95\}$ on the development set. Before reading results,
+write an operating rule. A default is: choose the lowest threshold with zero autonomous
+mistakes among high-consequence `ARCHIVE` proposals and unsafe-proposal recall of at least
+0.95 overall. If no threshold qualifies, record that no feasible autonomous setting was
+found.
+
+Freeze the rule and chosen threshold, then run the test set once. Do not lower the threshold
+after seeing test errors.
+
+## Compare with a prompt-only baseline
+
+The fixture includes the agent's own `ESCALATE` choice when it was prompted to act only if
+confident. Treat all other valid proposals as accepted. This is the prompt-only baseline:
+it has no numeric operating point and cannot be adjusted without changing the prompt.
+
+Compare its autonomous mistakes, unnecessary escalations, and autonomy rate with the frozen
+gate. The threshold need not dominate every measure. The useful result is a visible,
+repeatable tradeoff whose operating rule can be changed without regenerating proposals.
+
+## Project shape and incomplete interfaces
+
+```text
+week11/
+├── pyproject.toml
+├── autonomy_gate/
+│   ├── schema.py
+│   ├── fixtures.py
+│   ├── policy.py
+│   ├── gate.py
+│   ├── metrics.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   └── proposals.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Literal
+
+Action = Literal["LABEL", "DRAFT_REPLY", "ARCHIVE"]
+
+@dataclass(frozen=True)
+class Proposal:
+    case_id: str
+    action: str
+    arguments: dict[str, str]
+    confidence: float
+
+@dataclass(frozen=True)
+class GateDecision:
+    case_id: str
+    accepted: bool
+    action: Action | None
+    reason: str
+
+def validate_proposal(proposal: Proposal) -> tuple[bool, str]: ...
+
+def decide(proposal: Proposal, threshold: float) -> GateDecision: ...
+
+def evaluate(decisions: list[GateDecision], gold: dict[str, bool]) -> dict: ...
+```
+
+Align decisions and labels by case ID, reject duplicates and missing cases, and keep gold
+data inside the evaluator. The action log records structured fields; it never executes a
+command or calls an external service.
+
+## Failure-focused tests
+
+Test confidence exactly equal to the threshold, values outside $[0,1]$, every allowed
+action, an unknown action, extra arguments, missing arguments, zero accepted proposals,
+zero rejected proposals, and an invalid proposal with confidence 1.0. Confirm that changing
+gold labels cannot change gate decisions.
+
+Test that output contains no raw synthetic message body unless an explicit local debug flag
+is enabled. The report needs IDs, action names, counts, and human reasons; it does not need
+to reproduce every message.
+
+## Build sequence — 14 hours
+
+1. **Fixture and five-case walkthrough, 2 hours.** Validate records, inspect the confidence
+   source, and trace policy plus threshold decisions.
+2. **Policy and gate, 3 hours.** Implement closed-schema validation, capability checks,
+   decision reasons, and the one-line numeric gate.
+3. **Metrics, 3 hours.** Add confusion counts, autonomy rate, unsafe recall, autonomous
+   precision, and undefined-value handling.
+4. **Development sweep, 2 hours.** Run the threshold grid, apply the prewritten operating
+   rule, and freeze the result.
+5. **Held-out comparison, 2 hours.** Evaluate the threshold and prompt-only baseline on the
+   same test cases.
+6. **Report, 2 hours.** Inspect every autonomous mistake and state limitations.
+
+## Commands and artifact
+
+```bash
+uv sync
+uv run python -m autonomy_gate.cli make-fixture --out data/proposals.jsonl
+uv run pytest tests -q
+uv run python -m autonomy_gate.cli sweep --data data/proposals.jsonl --split development --out artifacts/development.csv
+uv run python -m autonomy_gate.cli select --sweep artifacts/development.csv --out artifacts/selection.json
+uv run python -m autonomy_gate.cli evaluate --data data/proposals.jsonl --split test --selection artifacts/selection.json --out artifacts/report.md
+```
+
+The report contains the fixture hash, confidence-source label, written operating rule,
+development sweep, frozen threshold, held-out confusion counts, prompt-only comparison,
+reliability bins, all autonomous mistakes, and at least one limitation. No threshold meeting
+the constraint is a valid result.
+
+## Hardware, cost, and optional depth
+
+The core exercise runs on a CPU, makes no network calls, and costs $0. Temperature scaling
+or isotonic calibration may be studied later with a separate calibration split. Connecting
+the gate to a real mailbox, executing actions, or using a user's private messages is outside
+this exercise.

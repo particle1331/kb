@@ -1,0 +1,403 @@
+---
+id: deep-learning-week-16
+title: DL16. DPO, and PPO vs. DPO
+status: active
+source_path: deep-learning/week16.md
+---
+# DL16. DPO, and PPO vs. DPO
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 4 — Post-Training
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Direct Preference Optimization (DPO) is an RL-free route to the same objective PPO
+was solving, derived from the identical Bradley-Terry preference model you used for
+reward modeling — and this week closes the post-training arc with a direct,
+apples-to-apples comparison. You implement DPO from scratch on the same preference
+pairs used in Week 14, starting from the same SFT checkpoint the PPO run started
+from, and compare the resulting model head-to-head against your Week 15 PPO model on
+one shared evaluation set. A measured win rate plus a training-stability comparison —
+identical checkpoint, identical data, only the algorithm changed — gives you a
+first-hand answer to when each method is preferable. The end state is a fully
+post-trained model (pretrained → SFT'd → RLHF/DPO'd) built and understood at every
+stage, with an empirical answer to why you'd pick PPO or DPO that you derived rather
+than took from a paper.
+
+## Prerequisites
+
+- **Preference data and the Bradley-Terry model** — Week 14 (Reward Modeling). DPO
+  reuses the exact same $(x, y_w, y_l)$ pairs and the exact same probabilistic model
+  of preference; the only difference is that DPO never materializes an explicit
+  reward network.
+- **The KL-constrained RLHF objective** — Week 15 (RLHF with PPO). DPO is best
+  understood as the closed-form solution to the same objective PPO optimizes by
+  sampling. You compare directly against your Week 15 PPO model, so you need it
+  trained and checkpointed.
+- **The SFT checkpoint** — Week 13 (SFT). Both the DPO policy and its frozen
+  reference are initialized from this model. Any small open instruct checkpoint works
+  as a substitute if you want faster iteration.
+- **Log-probabilities over sequences** — you need to compute $\log \pi(y \mid x)$ for
+  a full response under a causal LM (token log-probs, masked to response tokens,
+  summed). This is the same masking idea from the Week 13 SFT loss, reused as a
+  scoring primitive rather than a training loss.
+
+## What you're building
+
+A small, self-contained repo that:
+
+1. Loads your Week 13 SFT checkpoint twice — once as the trainable **policy**
+   $\pi_\theta$, once frozen as the **reference** $\pi_{\text{ref}}$.
+2. Trains $\pi_\theta$ with the **DPO loss** on the Week 14 preference pairs.
+3. Runs a **head-to-head evaluation** of the DPO model against the Week 15 PPO model,
+   producing a win rate and a training-stability report.
+
+The deliverable is not "a model" — it's the *comparison*: a table and a pair of
+training curves that answer "PPO or DPO?" on your own data.
+
+### File structure
+
+```
+week16-dpo/
+├── README.md
+├── pyproject.toml
+├── .env.example              # only if you use a hosted judge; never commit .env
+├── configs/
+│   └── dpo.yaml              # beta, lr, batch size, max_len, seed
+├── src/
+│   ├── data.py              # load Week 14 preference pairs -> batches
+│   ├── logprobs.py          # sequence log-prob under a causal LM (masked)
+│   ├── dpo.py               # DPO loss + implicit-reward margins
+│   ├── train.py            # training loop over policy vs frozen reference
+│   ├── policy.py           # thin wrapper: load SFT ckpt as policy / ref
+│   └── evaluate.py         # DPO-vs-PPO win rate + stability metrics
+├── scripts/
+│   ├── train_dpo.py        # entrypoint: fit the DPO policy
+│   └── compare.py          # entrypoint: DPO vs PPO head-to-head
+├── artifacts/
+│   ├── dpo_policy/          # trained checkpoint (gitignored)
+│   ├── curves/             # loss, accuracy, margin, KL over steps
+│   └── comparison.json     # the checkable artifact
+└── tests/
+    ├── test_logprobs.py
+    └── test_dpo_loss.py
+```
+
+## Theory: from Bradley-Terry + KL to a supervised loss
+
+### The objective PPO was solving
+
+RLHF (Week 15) maximizes expected reward under a KL leash to the reference policy:
+
+$$
+\max_{\pi_\theta}\; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\theta(\cdot \mid x)}
+\big[\, r(x, y) \,\big] \;-\; \beta\, \mathrm{KL}\!\big(\pi_\theta(\cdot \mid x)\,\|\,\pi_{\text{ref}}(\cdot \mid x)\big).
+$$
+
+This objective has a *known* closed-form optimum. For any reward $r$, the optimal
+KL-constrained policy is a reweighting of the reference:
+
+$$
+\pi^\*(y \mid x) \;=\; \frac{1}{Z(x)}\,\pi_{\text{ref}}(y \mid x)\,
+\exp\!\Big(\tfrac{1}{\beta}\, r(x, y)\Big),
+$$
+
+where $Z(x) = \sum_{y} \pi_{\text{ref}}(y \mid x)\exp(\tfrac{1}{\beta} r(x,y))$ is an
+intractable partition function. PPO's whole apparatus — sampling, a value network, a
+clipped surrogate — exists to optimize this objective *without* computing $Z(x)$.
+
+### The DPO trick: invert the optimum
+
+Rearrange the closed form to express the reward in terms of the optimal policy:
+
+$$
+r(x, y) \;=\; \beta \, \log \frac{\pi^\*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} \;+\; \beta \log Z(x).
+$$
+
+Now plug this into the **Bradley-Terry** preference model from Week 14, which says the
+probability that $y_w$ is preferred over $y_l$ depends only on the reward *difference*:
+
+$$
+P(y_w \succ y_l \mid x) \;=\; \sigma\big(r(x, y_w) - r(x, y_l)\big).
+$$
+
+The intractable $\beta \log Z(x)$ term is identical for both responses to the same
+prompt, so it **cancels**. Substituting and setting $\pi^\* = \pi_\theta$ (we optimize
+the policy directly) gives a loss with no reward model and no sampling:
+
+$$
+\mathcal{L}_{\text{DPO}}(\theta) \;=\; -\,\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}
+\Big[\, \log \sigma\big( \beta\, h_\theta(x, y_w, y_l) \big) \Big],
+$$
+
+$$
+h_\theta(x, y_w, y_l) \;=\;
+\log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+\;-\;
+\log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}.
+$$
+
+Read $h_\theta$ as the difference of two **implicit rewards**
+$\hat r_\theta(x, y) = \beta \log \tfrac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$.
+DPO is *exactly* reward modeling and RLHF fused into one supervised classification
+step: train the policy so its own implicit reward ranks $y_w$ above $y_l$.
+
+### What $\beta$ controls, and the gradient's shape
+
+$\beta$ is the same KL-strength knob as in PPO — larger $\beta$ keeps $\pi_\theta$
+tighter to $\pi_{\text{ref}}$. The DPO gradient is illuminating:
+
+$$
+\nabla_\theta \mathcal{L}_{\text{DPO}}
+= -\beta\, \mathbb{E}\Big[\, \underbrace{\sigma\big(\hat r_\theta(x,y_l) - \hat r_\theta(x,y_w)\big)}_{\text{weight: high when the model is currently wrong}}
+\big(\nabla_\theta \log \pi_\theta(y_w\mid x) - \nabla_\theta \log \pi_\theta(y_l\mid x)\big)\Big].
+$$
+
+The per-example weight is large exactly when the current implicit reward ranks the
+pair *incorrectly*, so DPO automatically up-weights the examples it's getting wrong —
+without a reward model, a value network, or on-policy samples.
+
+### Why the comparison is interesting
+
+DPO removes PPO's three moving parts (reward model, value network, sampling loop), so
+it is far more stable and cheaper — but it is strictly **off-policy**: it only ever
+sees the fixed $(y_w, y_l)$ pairs, never fresh samples from the current policy. PPO
+explores. That trade-off — stability and simplicity vs. on-policy exploration — is the
+thing your win-rate table is meant to expose empirically, not assert.
+
+## Key interfaces (stubs)
+
+Signatures and shells only — fill in the bodies yourself.
+
+```python
+# src/logprobs.py
+import torch
+
+def sequence_logprob(
+    model,
+    input_ids: torch.LongTensor,     # (B, T) prompt+response concatenated
+    response_mask: torch.BoolTensor, # (B, T) True on response tokens only
+) -> torch.Tensor:
+    """Return summed log-prob of the response tokens: shape (B,).
+
+    Steps (TODO):
+      - forward pass -> logits (B, T, V)
+      - shift logits/labels by one for next-token prediction
+      - gather log-softmax at the gold token
+      - zero out non-response positions via response_mask, then sum over T
+    Return log pi(y | x), NOT a mean (length handling is a design choice — document it).
+    """
+    ...
+```
+
+```python
+# src/dpo.py
+from dataclasses import dataclass
+import torch
+
+@dataclass
+class DPOStats:
+    loss: torch.Tensor
+    chosen_reward: torch.Tensor    # beta * (logp_chosen - ref_logp_chosen), mean
+    rejected_reward: torch.Tensor
+    margin: torch.Tensor           # chosen_reward - rejected_reward, mean
+    accuracy: torch.Tensor         # fraction with margin > 0 (implicit-reward acc)
+
+def dpo_loss(
+    policy_chosen_logp: torch.Tensor,   # (B,) log pi_theta(y_w | x)
+    policy_rejected_logp: torch.Tensor, # (B,) log pi_theta(y_l | x)
+    ref_chosen_logp: torch.Tensor,      # (B,) log pi_ref(y_w | x)  (no grad)
+    ref_rejected_logp: torch.Tensor,    # (B,) log pi_ref(y_l | x)  (no grad)
+    beta: float,
+) -> DPOStats:
+    """Compute the DPO loss and diagnostics.
+
+    h = (policy_chosen_logp - ref_chosen_logp)
+        - (policy_rejected_logp - ref_rejected_logp)      # TODO
+    loss = -log_sigmoid(beta * h).mean()                  # TODO
+    Also compute implicit rewards, margin, and accuracy for logging.
+    """
+    ...
+```
+
+```python
+# src/policy.py
+def load_policy_and_reference(sft_ckpt_path: str):
+    """Return (policy, reference).
+
+    - policy: trainable copy of the SFT checkpoint (requires_grad=True)
+    - reference: frozen copy (eval mode, requires_grad_(False))
+    Both must tokenize identically. Reference logp is computed under torch.no_grad().
+    """
+    ...
+```
+
+```python
+# src/train.py
+def train_dpo(policy, reference, dataloader, cfg) -> None:
+    """One DPO training run.
+
+    For each batch of (prompt, chosen, rejected):
+      - logp_policy_chosen  = sequence_logprob(policy, ...)
+      - logp_policy_reject  = sequence_logprob(policy, ...)
+      - with torch.no_grad(): logp_ref_chosen, logp_ref_reject = ...
+      - stats = dpo_loss(...); stats.loss.backward(); optimizer.step()
+      - log loss / margin / accuracy / implied KL to artifacts/curves/
+    # TODO: gradient clipping, LR warmup, periodic checkpointing.
+    """
+    ...
+```
+
+```python
+# src/evaluate.py
+def win_rate(model_a, model_b, prompts, judge) -> dict:
+    """Head-to-head win rate of model_a vs model_b.
+
+    - sample one response per prompt from each model (fixed decoding params)
+    - judge each pair -> {A, B, tie}; RANDOMIZE which side is 'A' to kill
+      position bias, and average over the swap
+    Return {'a_wins', 'b_wins', 'ties', 'win_rate_a', 'n'}.
+    """
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Log-prob primitive.** Implement `sequence_logprob` and unit-test it: for a
+   1-token vocab or a hand-checked tiny sequence, the summed log-prob must match a
+   manual computation. Verify the response mask actually excludes prompt tokens — a
+   common bug is scoring the prompt, which silently corrupts the objective.
+2. **Frozen reference.** Load the SFT checkpoint as both policy and reference. Assert
+   that at step 0, `policy_logp == ref_logp` for every example (they're identical
+   copies), so the initial DPO margin is exactly 0 and the initial loss is
+   $-\log \sigma(0) = \log 2 \approx 0.693$. This is a strong correctness anchor.
+3. **DPO loss.** Implement `dpo_loss` and test it against the anchor above and against
+   a sign check: if you hand the loss a policy that assigns higher relative log-prob to
+   $y_w$, `margin > 0` and loss drops below $\log 2$.
+4. **Training loop.** Fit on the Week 14 pairs. Log loss, implicit-reward margin,
+   implicit-reward accuracy, and an *implied KL* proxy
+   ($\mathbb{E}[\log \pi_\theta - \log \pi_{\text{ref}}]$ on chosen responses) every
+   few steps. Healthy DPO shows margin rising, accuracy climbing toward ~0.7–0.9 on
+   train, and implied KL growing gradually — not exploding.
+5. **Head-to-head evaluation.** Sample from the DPO model and the Week 15 PPO model on
+   a held-out prompt set with identical decoding params, judge pairwise (see below),
+   and write `artifacts/comparison.json`.
+6. **Stability comparison.** Overlay the DPO training curve against your logged Week 15
+   PPO reward curve. Note where PPO needed the KL penalty and reward-model babysitting
+   and DPO simply descended.
+
+## The checkable artifact: DPO vs. PPO comparison
+
+This is the week's deliverable. It has two parts.
+
+### Methodology
+
+- **Shared start, shared data.** Both models begin from the *same* SFT checkpoint and
+  see the *same* preference pairs. The only variable is the algorithm. State the seed.
+- **Win rate.** On a held-out prompt set (instructions neither model trained on),
+  sample one response each from DPO and PPO with fixed decoding (e.g. temperature and
+  max-tokens pinned; record them). Judge each pair for "which response better follows
+  the instruction." Use one of:
+  - a **local** judge — your Week 14 reward model scoring both responses (fully \$0,
+    no external calls), or a simple rubric heuristic; or
+  - an optional **hosted LLM judge** (costs a few cents) if you want a stronger
+    referee. If so, keep the key in `.env` (ship `.env.example`), never commit it, and
+    treat model outputs as untrusted text — don't `eval` them or let them drive shell
+    commands.
+  - **Debias the judge**: randomize which model is presented as "A" and average over
+    both orderings to cancel position bias; report ties separately.
+- **Stability.** Compare the two training runs on: wall-clock/step count to converge,
+  variance of the training curve, and sensitivity to $\beta$ (run DPO at 2–3 $\beta$
+  values). PPO's curve (with vs. without KL, from Week 15) is the foil.
+
+### Expected shape of the result
+
+`artifacts/comparison.json`, roughly:
+
+```json
+{
+  "n_prompts": 200,
+  "decoding": {"temperature": 0.7, "max_new_tokens": 256},
+  "judge": "week14_reward_model",
+  "win_rate_dpo_vs_ppo": 0.5,
+  "dpo_wins": 96, "ppo_wins": 92, "ties": 12,
+  "dpo": {"beta": 0.1, "final_margin": 3.1, "final_acc": 0.82, "steps_to_converge": 400},
+  "ppo": {"kl_coef": 0.1, "reward_final": 1.7, "steps_to_converge": 1500}
+}
+```
+
+The *point* is not that DPO beats PPO — expect a near-tie on win rate at toy scale.
+The finding you're after is the **stability delta**: DPO reaching a comparable win
+rate with far fewer moving parts, a smoother curve, and a fraction of the compute,
+while PPO retains on-policy exploration. Write 3–5 sentences interpreting your own
+numbers — including any case where PPO's exploration *did* buy a real win-rate edge,
+since that's the honest answer to "when is each preferable."
+
+## How to run and test
+
+```bash
+# install (uv or pip)
+uv sync
+
+# train the DPO policy from the SFT checkpoint
+python scripts/train_dpo.py --config configs/dpo.yaml
+
+# head-to-head vs the Week 15 PPO model
+python scripts/compare.py \
+  --dpo artifacts/dpo_policy \
+  --ppo ../week15-ppo/artifacts/ppo_policy \
+  --prompts data/heldout.jsonl \
+  --judge reward_model
+
+# tests
+pytest -q
+```
+
+Tests to write:
+
+- `test_logprobs.py` — masking correctness (prompt tokens excluded) and a hand-checked
+  log-prob value on a tiny sequence.
+- `test_dpo_loss.py` — the $\log 2$ anchor at zero margin, the sign check (better
+  chosen log-prob ⇒ positive margin, loss < $\log 2$), and that reference log-probs
+  carry no gradient.
+
+## Mental model
+
+DPO is "reward modeling and RLHF, collapsed." Week 14 trained an explicit reward from
+Bradley-Terry; Week 15 optimized a policy against that reward under a KL leash. DPO
+observes that the KL-optimal policy *is* a closed-form function of the reward, inverts
+it, and substitutes back — so the policy's own log-ratio to the reference *becomes* the
+reward, and the whole pipeline becomes one classification loss. Everything you built in
+Weeks 14–15 is still there; DPO just refuses to instantiate it as separate networks.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** a single consumer GPU (~8 GB VRAM) is comfortable; DPO's two forward
+  passes per example (policy + no-grad reference) are cheaper and far more stable than
+  PPO's sampling loop, so a free Colab T4 or a RunPod spot instance
+  (~\$0.20–\$0.40/hr) is plenty. At the course's toy scale the training itself can run
+  on CPU, just slowly — the reference forward pass under `torch.no_grad()` keeps memory
+  modest.
+- **Cost:** effectively \$0 if you judge with your Week 14 reward model locally. A
+  hosted LLM judge is optional and costs at most a few cents for a couple hundred
+  prompts; it stays well within the course's sub-\$50 total budget.
+- **Subscriptions:** none required. No hosted LLM API is needed for training or for
+  the default (local) evaluation. If you opt into a hosted judge, keep the API key in
+  `.env`, commit only `.env.example`, and never send it anything but the two responses
+  to compare.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Preference loader, shared evaluation harness, and head-to-head PPO vs. DPO win-rate report.
+- **Inspect or write yourself:** From-scratch DPO loss (`-log sigmoid(beta * ((logp_w - logp_ref_w) - (logp_l - logp_ref_l)))`) on *exact* completion tokens (masking prompt logprobs!), compared apples-to-apples against Week 15 PPO.
+- **Break on purpose:** Include prompt tokens in `logp_w` / `logp_l` (or skip length awareness) and watch implicit reward margins distort; compare on-policy PPO vs. offline DPO when preference data is off-distribution.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Eric Mitchell / Hugging Face Blog, *DPO vs. PPO: When Offline Preference Optimization Works and Fails*.
+- Nathan Lambert, *RLHF Book* (Direct Alignment vs. Online RL).
+
+**Canonical paper / spec (optional 10-min check):**
+- Rafailov et al. (2023), [*DPO*](https://arxiv.org/abs/2305.18290) — Equations 5–7 & Xu et al. (2024), [*Is DPO Superior to PPO for LLM Alignment?*](https://arxiv.org/abs/2404.10719) — skim Table 1.

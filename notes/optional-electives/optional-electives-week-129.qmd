@@ -1,0 +1,323 @@
+---
+id: optional-electives-week-129
+title: MISC29. The Full Transformer Block
+status: active
+source_path: optional_electives/week129.md
+---
+# MISC29. The Full Transformer Block
+
+- **Course:** [Language Models: From Scratch to Post-Training](../deep-learning/README.md)
+- **Arc:** 2 — Attention & Transformers
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+The residual stream is the backbone that every later architectural variant —
+mixture-of-experts, adapters, LoRA — reads from and writes to, and it is worth
+building once with full understanding of every sublayer. This week assembles both
+an encoder-only and a causal decoder-only transformer block from the Week 6
+attention primitives, then trains the decoder-only version as a tiny
+character-level language model. A training-stability comparison between pre-norm
+and post-norm sublayer placement, at matched learning rates, shows pre-norm
+training measurably more reliably. The residual stream you establish here is the
+architectural fact every later transformer variant is a modification of.
+
+## Prerequisites
+
+- **Week 6 (Multi-Head Attention + Positional Encoding)** — you have multi-head
+  attention and at least one positional scheme (sinusoidal and/or RoPE). The block
+  wires these in; you should be able to call multi-head attention with a causal
+  mask.
+- **Weeks 1–3 (autograd, optimizers, normalization)** — you rely on your
+  reverse-mode autograd engine, an Adam/AdamW optimizer, and a LayerNorm you can
+  differentiate through. If your Week 3 LayerNorm is solid, reuse it verbatim.
+- Comfort with the chain rule through composed functions and with reading a
+  softmax/cross-entropy loss as an equation, not just an API call.
+
+## What "the block" actually is
+
+A transformer block is two sublayers — attention and a position-wise feed-forward
+network (FFN) — each wrapped in a residual connection and a normalization. The
+*residual stream* is the running sum: each sublayer reads the current stream,
+computes a delta, and adds it back. Formally, with hidden state $x \in \mathbb{R}^{T \times d}$,
+one **pre-norm** block is
+
+$$
+\begin{aligned}
+x' &= x + \text{MHA}\!\big(\text{LN}(x)\big) \\
+y  &= x' + \text{FFN}\!\big(\text{LN}(x')\big)
+\end{aligned}
+$$
+
+and the **post-norm** variant (the original 2017 formulation) moves the norm
+outside the residual add:
+
+$$
+\begin{aligned}
+x' &= \text{LN}\!\big(x + \text{MHA}(x)\big) \\
+y  &= \text{LN}\!\big(x' + \text{FFN}(x')\big)
+\end{aligned}
+$$
+
+The difference looks cosmetic and is not. In pre-norm the residual path is an
+*unnormalized identity* from input to output — gradients flow straight through the
+`+` without passing through a normalization Jacobian — so deep stacks stay stable
+without a warmup schedule. In post-norm every residual add is immediately squashed
+by $\text{LN}$, and the gradient must traverse that normalization at every
+layer; without a carefully tuned warmup this compounds into instability. The
+central claim you will *measure* this week is exactly this: at matched learning
+rate, pre-norm trains more reliably.
+
+### The feed-forward sublayer
+
+The FFN is a per-position two-layer MLP that expands then contracts:
+
+$$
+\text{FFN}(x) = W_2\,\phi\!\left(W_1 x + b_1\right) + b_2,
+\qquad W_1 \in \mathbb{R}^{d_{ff}\times d},\; W_2 \in \mathbb{R}^{d\times d_{ff}}
+$$
+
+with $d_{ff} = 4d$ conventionally and $\phi$ a GELU or ReLU. It is applied
+identically at every sequence position — no mixing across time happens here; all
+cross-token communication is the attention sublayer's job. This division of labor
+(attention mixes across positions, FFN transforms each position) is the mental
+model to hold.
+
+### Causal masking
+
+For the decoder-only LM, position $t$ may attend only to positions $\le t$. Inside
+attention you add a mask $M$ to the pre-softmax scores:
+
+$$
+M_{ij} = \begin{cases} 0 & j \le i \\ -\infty & j > i \end{cases},
+\qquad
+A = \text{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right)
+$$
+
+In practice use a large negative constant (e.g. $-10^{9}$), not literal
+`-inf`, so a fully-masked row can't produce `NaN`. The encoder-only block simply
+omits $M$ (bidirectional attention).
+
+## What you are building
+
+A small, self-contained repo: the two block variants, a decoder-only LM that
+stacks the causal block, a char-level data pipeline, a training loop, and a
+harness that runs the pre-norm/post-norm comparison and emits a report.
+
+```
+week07-transformer-block/
+├── README.md
+├── pyproject.toml              # or requirements.txt; depends on your Wk1 autograd pkg
+├── .env.example                # only if you add optional logging keys; commit no secrets
+├── src/
+│   └── transformer/
+│       ├── __init__.py
+│       ├── layers.py           # LayerNorm (reuse Wk3), FeedForward, residual helpers
+│       ├── block.py            # EncoderBlock, DecoderBlock (pre/post-norm switch)
+│       ├── model.py            # DecoderLM: embed + stack of DecoderBlocks + head
+│       ├── mask.py             # causal_mask(T)
+│       └── config.py           # BlockConfig dataclass
+├── data/
+│   └── input.txt               # tiny corpus (e.g. Tiny Shakespeare or any public-domain text)
+├── scripts/
+│   ├── train.py                # single-run trainer (CLI: --norm pre|post, --lr, ...)
+│   └── compare_norm.py         # runs both variants, writes report + curves
+├── reports/
+│   └── prenorm_vs_postnorm.md  # generated artifact (see Benchmarks)
+└── tests/
+    ├── test_shapes.py          # forward-pass shape contracts
+    ├── test_causal_mask.py     # no future-token leakage
+    └── test_residual_grad.py   # gradient flows through the residual path
+```
+
+### Stub interfaces
+
+Signatures and shells only — fill in the bodies yourself.
+
+```python
+# src/transformer/config.py
+from dataclasses import dataclass
+
+@dataclass
+class BlockConfig:
+    d_model: int = 128
+    n_heads: int = 4
+    d_ff: int = 512          # conventionally 4 * d_model
+    dropout: float = 0.0     # keep 0.0 at this scale unless you overfit
+    norm: str = "pre"        # "pre" or "post"
+    vocab_size: int = 0      # set from the tokenizer/charset
+    max_seq_len: int = 128
+    n_layers: int = 4
+```
+
+```python
+# src/transformer/layers.py
+class FeedForward:
+    """Position-wise two-layer MLP: d_model -> d_ff -> d_model."""
+    def __init__(self, d_model: int, d_ff: int, dropout: float = 0.0):
+        ...  # TODO: init W1, b1, W2, b2 as autograd params; pick GELU or ReLU
+
+    def __call__(self, x):
+        ...  # TODO: W2 @ phi(W1 @ x + b1) + b2, applied per position
+```
+
+```python
+# src/transformer/mask.py
+def causal_mask(seq_len: int):
+    """Return an additive (seq_len, seq_len) mask: 0 on/below diagonal, large-negative above."""
+    ...  # TODO: build with your tensor type; use ~ -1e9, never literal -inf
+```
+
+```python
+# src/transformer/block.py
+from .config import BlockConfig
+
+class DecoderBlock:
+    """One causal transformer block. Honors config.norm ('pre' | 'post')."""
+    def __init__(self, cfg: BlockConfig):
+        ...  # TODO: MultiHeadAttention (Wk6), FeedForward, two LayerNorms (Wk3)
+
+    def __call__(self, x, mask):
+        # pre-norm:  x = x + MHA(LN(x), mask); x = x + FFN(LN(x))
+        # post-norm: x = LN(x + MHA(x, mask)); x = LN(x + FFN(x))
+        ...  # TODO: branch on self.cfg.norm
+
+class EncoderBlock:
+    """Bidirectional variant: identical wiring, no causal mask."""
+    def __init__(self, cfg: BlockConfig):
+        ...
+    def __call__(self, x):
+        ...  # TODO: same residual structure, mask=None
+```
+
+```python
+# src/transformer/model.py
+from .config import BlockConfig
+
+class DecoderLM:
+    """Token embedding + positional encoding + N DecoderBlocks + tied output head."""
+    def __init__(self, cfg: BlockConfig):
+        ...  # TODO: embedding, pos-encoding (Wk6), [DecoderBlock(cfg) for _ in n_layers], final LN, lm_head
+
+    def __call__(self, idx):
+        """idx: (B, T) int tokens -> logits: (B, T, vocab_size)."""
+        ...  # TODO: embed -> add positions -> blocks(mask=causal) -> final LN -> project
+
+    def loss(self, idx, targets):
+        """Next-token cross-entropy; shift by one."""
+        ...  # TODO: logits[:, :-1] vs targets[:, 1:], mean over B*T
+```
+
+## How to build it (milestones)
+
+1. **Layers first.** Port your Week 3 LayerNorm in unchanged, then write
+   `FeedForward`. Unit-test that `FFN(x)` preserves shape `(T, d_model)` and that
+   gradients reach `W1` and `W2`.
+2. **Causal mask.** Implement `causal_mask` and write a leakage test: perturb a
+   token at position $t$ and confirm logits at positions $< t$ do not change.
+   This single test catches the most common decoder bug.
+3. **DecoderBlock with the norm switch.** Wire attention + FFN + residuals, and
+   make `config.norm` select the pre/post arrangement. Keep the two code paths
+   visibly parallel so the only difference is *where* the LN sits.
+4. **EncoderBlock.** Same wiring, `mask=None`. You won't train it, but building it
+   makes the encoder/decoder distinction concrete (bidirectional vs causal) and
+   costs almost nothing given the shared parts.
+5. **DecoderLM + data.** Add a char-level dataset (map each unique char to an id),
+   a batcher that yields contiguous `(B, T)` windows, embeddings, positional
+   encoding from Week 6, the block stack, a final LN, and the output projection.
+   Overfit a single batch first — loss should approach $-\log(1/V)$ then drop
+   toward zero. If it can't overfit one batch, stop and debug before scaling.
+6. **Training loop.** AdamW, gradient clipping (global-norm clip at ~1.0 is worth
+   having for the post-norm runs), a fixed step budget, periodic held-out loss.
+7. **The comparison harness.** `compare_norm.py` runs both variants from matched
+   seeds/LRs and writes the report (next section).
+
+A useful sanity check on scale: with $d=128$, $4$ heads, $d_{ff}=512$, $4$ layers
+and a ~65-char vocab, the model is well under a million parameters and trains on
+CPU in minutes. Parameter count per block is dominated by the FFN:
+$2 \cdot d \cdot d_{ff} \approx 131\text{k}$ vs attention's $4 d^2 \approx 66\text{k}$.
+
+## Benchmarks: pre-norm vs post-norm stability
+
+The checkable artifact is a **training-stability comparison** that substantiates
+the abstract's claim. Methodology:
+
+- **Controlled variables.** Identical corpus, identical batches (same seed and
+  data order), identical model config *except* `norm`, identical optimizer and
+  step budget. The only independent variable is pre- vs post-norm placement.
+- **Independent variable of interest — learning rate.** Sweep a small LR grid
+  (e.g. $\{3\times10^{-4},\ 1\times10^{-3},\ 3\times10^{-3},\ 1\times10^{-2}\}$),
+  *without* a warmup schedule (warmup is exactly the crutch post-norm needs; omit
+  it so the difference is visible). Run each `(norm, lr)` cell with 3 seeds.
+- **Metrics per run.** Final held-out loss; whether the run *diverged* (loss
+  became `NaN`/`Inf` or exceeded its initial value); and the gradient-norm trace
+  over steps.
+- **Expected result shape.** A table indexed by learning rate with columns for
+  pre-norm and post-norm, plus divergence counts:
+
+  | LR       | pre-norm final loss | post-norm final loss | post-norm diverged (of 3) |
+  |----------|---------------------|----------------------|---------------------------|
+  | 3e-4     | ~low, stable        | ~comparable          | 0                         |
+  | 1e-3     | low, stable         | slightly higher/noisier | 0–1                    |
+  | 3e-3     | still stable        | unstable             | 1–2                       |
+  | 1e-2     | may degrade         | diverges             | 3                         |
+
+  The expected shape is a **widening stability envelope for pre-norm**: it keeps
+  training across a broader LR range, while post-norm's usable LR band is narrower
+  and it diverges first as LR grows. Accompany the table with two loss-curve plots
+  (one per variant, curves colored by LR) and a gradient-norm plot showing
+  post-norm's early spikes. Exact numbers are corpus- and seed-dependent; the
+  *relationship* is the result, and it should reproduce across seeds.
+
+Write the report to `reports/prenorm_vs_postnorm.md` with the table, the plots (or
+their data), the config used, and one paragraph interpreting the envelope in terms
+of the residual-path gradient argument above.
+
+## How to run and test
+
+```bash
+# single run
+python scripts/train.py --norm pre  --lr 1e-3 --steps 2000
+python scripts/train.py --norm post --lr 1e-3 --steps 2000
+
+# the full comparison + report
+python scripts/compare_norm.py --lrs 3e-4 1e-3 3e-3 1e-2 --seeds 0 1 2 --steps 2000
+
+# tests
+pytest -q
+```
+
+Tests to keep green:
+
+- **`test_shapes.py`** — `DecoderLM(idx)` returns `(B, T, vocab_size)`; each block
+  preserves `(B, T, d_model)`.
+- **`test_causal_mask.py`** — future tokens cannot influence earlier logits (the
+  perturbation test from milestone 2).
+- **`test_residual_grad.py`** — after a backward pass, parameters in *both*
+  sublayers receive non-zero gradients, and the residual identity path carries
+  gradient even when a sublayer's output is zeroed (confirms you added, not
+  replaced).
+
+Also validate qualitatively: sample from the trained pre-norm model and confirm it
+produces plausible character n-grams from the corpus (not uniform noise). This is a
+smoke test, not a metric.
+
+## Security & hygiene
+
+This week runs entirely locally on a small text file and exposes no network
+service, so the surface is minimal. Still: use only public-domain or your own text
+in `data/input.txt`, keep any optional logging tokens (e.g. a W&B key) out of the
+repo via `.env.example` + a git-ignored `.env`, and never commit a real `.env`. If
+you later sample text into a shared context, treat model output as untrusted and
+don't `eval`/exec it.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The toy config (≤1M params, ≤65-char vocab, `T`≈128)
+  trains each run in minutes on a laptop; the full sweep is a handful of short
+  runs. No GPU required.
+- **Cost:** \$0. No hosted LLM API, no cloud compute, no paid services.
+- **Subscriptions:** none required. Docker is optional (only for a reproducible
+  environment); a plain virtualenv over your Week 1 autograd package is enough.
+- **Time budget:** ~15–20 hours — most of it in the block/mask correctness tests
+  and the norm-comparison harness, not in raw training time.

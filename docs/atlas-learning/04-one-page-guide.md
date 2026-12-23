@@ -12,7 +12,7 @@
 
 ### 1 · Start or resume
 
-On **Home → Continue learning**, pick any school. Each remembers its own place. **Curriculum** shows the full paths; **Board** shows what’s up next, underway, ready for review or done.
+On **Home → Continue learning**, pick any school. Each remembers its own place. Under **Curriculum**, skim a course’s abstracts, then open a lesson for the walkthrough and exercise. **Board** shows what’s up next, underway, ready for review or done.
 
 **First visit?** Try *ML101 → One training step*. Predict which tensors and weights change before you run the code.
 
@@ -54,4 +54,4 @@ The site displays saved progress. The **activity grid** counts sessions. **Cover
 1. From a clean full build, verify Home, Curriculum/Board, a course, a notebook, a project and its Source Explorer. Repeat for `kb show <existing-project-id> --no-open` from a clean fixture. Each has exactly one accessible **(?)** next to theme, identical guide text, working dismissal, and no broken local resources.
 2. Test both themes, 320 px width, desktop, 200% zoom, keyboard-only navigation, and long page scroll. Verify neighboring controls retain their boxes and still work. Confirm no clipping, lost source selection or focus escaping into a background search field. Add focused tests in `tests/test_presenter.py` and `tests/test_source_explorer.py` for integration; verify interaction in a browser.
 3. Without reading developer docs, use the guide to start a 20-minute lesson, request a hint, log an actual result, refresh, find the same next action and explain why that activity did not automatically award mastery. If any step needs private knowledge, revise the guide or the UI.
-4. Run the integrated checks in [00-start-here.md](00-start-here.md). Finish with a short user handoff pointing to **(?)** and the first suggested lesson, rather than a second manual.
+4. Run the integrated checks in [00-start-here.md](00-start-here.md). Finish with a short user handoff pointing to **(?)** and lesson 1 of the starting course, rather than a second manual.

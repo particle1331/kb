@@ -1,0 +1,10 @@
+id: foundations-week01-lab
+title: Attention, Multi-Head Attention & RoPE
+summary: Differentiable soft lookup, $1/\sqrt{d}$ scaling, causal masks & relative-offset RoPE
+status: active
+featured: false
+source_path: foundations/week01
+notes:
+- foundations-week-01
+test:
+  cmd: [pytest, tests]

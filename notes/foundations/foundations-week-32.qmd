@@ -1,0 +1,187 @@
+---
+id: foundations-week-32
+title: F32. Python Execution, Concurrency, and Debugging
+status: active
+source_path: foundations/week32.md
+---
+# F32. Python Execution, Concurrency, and Debugging
+
+- **Course:** [Foundations](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Process 40 synthetic documents with the same transformation using sequential code,
+threads, processes, and asynchronous tasks. Some documents take time to arrive; others
+take time to compute. You will measure the difference, deliberately block a concurrent
+run, and investigate a wrong shared count. The result is a small batch processor and
+a report explaining which execution model fits each workload on your machine.
+
+The first action is to write a deterministic document generator and a sequential
+processor. That gives every later comparison an output to check, not just a stopwatch.
+
+## Prerequisites and scope
+
+You know Python functions, exceptions, collections, files, and basic tests. No networking
+or operating-systems course is assumed. Use Python 3.13 and pytest in a lesson-local
+environment. This guide describes code you will implement; the directory tree and CLI
+commands below are target interfaces, not files already supplied by the repository.
+
+No earlier lesson implementation or portfolio project is required.
+
+## Deep Mental Models & First Principles
+
+- **Two fundamentally different kinds of work:**
+  - **I/O-bound work** (waiting on LLM APIs, HTTP calls, Postgres queries, disk): the CPU sits idle >95% of the time waiting for network packets. **Threads** or **`asyncio` coroutines** give massive speedups (10×–100×) by overlapping waits!
+  - **CPU-bound work** (tokenizing large texts, embedding math, parsing JSON/PDFs, heavy Python loops): the CPU is busy 100% of the time. Because of CPython's **Global Interpreter Lock (GIL)**, Python threads cannot execute Python bytecode in parallel on multiple cores — you need **multiprocessing** (or C/Rust/NumPy/PyTorch native extensions that release the GIL!).
+- **`asyncio` is cooperative, not preemptive:** An event loop runs *thousands* of coroutines on **one single thread**, switching only at `await` points. Calling one synchronous blocking call (`time.sleep`, `requests.get`, or a 200 ms CPU loop) inside an `async def` freezes *every other concurrent request* on that worker!
+- **Shared mutable state & race conditions:** Even with the GIL, `counter += 1` is three bytecode instructions (`LOAD`, `ADD`, `STORE`) — threads can interleave mid-update and lose increments without a `Lock`. Never confuse "Python has a GIL" with "Python is thread-safe."
+
+## One workload, two reasons for waiting
+
+Generate 40 records with `id`, `text`, and `delay_ms`. Repeat a short sentence to make
+each text about 16 KB; derive delays of 20–80 milliseconds deterministically from the ID.
+Keep input generation outside timed runs.
+
+For the waiting experiment, a blocking loader uses `time.sleep`, while an asynchronous
+loader uses `asyncio.sleep`. These simulate input/output (I/O) latency without requiring
+an HTTP server before the networking lesson. For the computing experiment, repeatedly
+count character categories in pure Python. Calibrate a fixed repetition count so one
+document takes roughly 20–50 milliseconds, then freeze it for all variants.
+
+A **process** has its own Python interpreter and memory. **Threads** execute within
+one process and can share objects. **Concurrency** means multiple operations can be
+in progress; **parallelism** means work actually executes simultaneously. An **event
+loop** schedules asynchronous tasks, giving another task a turn when the current one
+awaits an operation that has not finished. Merely adding `async def` does not make
+CPU work yield.
+
+The usual CPython build has a Global Interpreter Lock (GIL) that limits simultaneous
+execution of Python bytecode in threads. Native libraries may release it, and
+free-threaded builds change the situation. Record the interpreter build and use the
+pure-Python transform so a native numerical library does not silently change this test.
+
+Processes add startup and data-transfer costs. Put worker functions in an importable
+module and guard the CLI entry point with `if __name__ == "__main__"`; do not define
+process workers only inside a notebook. Executor cancellation does not stop work that
+is already running. [Python executor documentation](https://docs.python.org/3.13/library/concurrent.futures.html)
+
+## Project shape and interfaces
+
+```text
+week32/
+├── pyproject.toml
+├── execution_lab/
+│   ├── __init__.py
+│   ├── fixtures.py       # deterministic records
+│   ├── work.py           # blocking/async loaders and pure-Python transform
+│   ├── runners.py        # sequential, thread, process, async variants
+│   ├── faults.py         # counter race and event-loop blockage
+│   ├── measure.py        # timers, memory, outcomes
+│   └── cli.py
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Literal
+
+@dataclass(frozen=True)
+class Document:
+    id: int
+    text: str
+    delay_ms: int
+
+def transform(doc: Document, repeats: int) -> dict[str, int]: ...
+
+def run_batch(
+    docs: list[Document],
+    mode: Literal["sequential", "threads", "processes", "async"],
+    workload: Literal["wait", "compute"],
+    workers: int,
+) -> dict[int, dict[str, int]]: ...
+
+async def cancel_batch(after_s: float) -> list[dict]: ...
+```
+
+Use a bounded set of workers or tasks, not one unbounded task for every possible input.
+Return results by document ID so completion order does not look like output corruption.
+Record each task's start, finish, failure, and cancellation acknowledgement separately.
+
+## Build sequence — 17 hours
+
+1. **Fixture and baseline, 3 hours.** Generate the records, implement the transform,
+   and check sequential output against two hand-computed short strings.
+2. **Three execution variants, 4 hours.** Add threads, processes, and async tasks.
+   Compare each to sequential output. Keep the async CPU variant as a demonstration
+   of blocking; do not hide its transform in a thread for this comparison.
+3. **Measurement, 3 hours.** Sweep 1, 2, and 4 workers for both workloads. Repeat each
+   run three times; report the individual runs and median. Include process startup
+   in the first comparison and label a warmed comparison separately if you add one.
+4. **Two failures, 3 hours.** Split a shared counter increment into read and write,
+   with a barrier between them so two threads read the same old value. Repair with
+   a lock. Separately run a 10 ms async heartbeat alongside a blocking sleep and
+   compare heartbeat gaps after replacing it with an asynchronous wait.
+5. **Cancellation and report, 4 hours.** Cancel a batch with work waiting and running.
+   Stop submitting new work, request cooperative shutdown, and drain/close resources.
+   Explain any work that continues after the caller stops waiting.
+
+A **barrier** pauses participants until both have arrived. Give it a timeout so a failed
+test does not hang. A **lock** allows only one thread at a time into the protected
+read/change/write section. The intentionally separated counter operations expose the
+race; do not claim every ordinary increment will fail on every Python version.
+
+Async cancellation is delivered at opportunities where a coroutine can yield. Cleanup
+belongs in `finally`; after cleanup, propagate cancellation rather than treating it as
+a successful result. [Python task documentation](https://docs.python.org/3.13/library/asyncio-task.html)
+
+## Commands and tests
+
+From this lesson directory, create its `pyproject.toml` with Python 3.13 and pytest,
+then implement these commands before using them as reproduction instructions:
+
+```bash
+uv sync
+uv run pytest tests -q
+uv run python -m execution_lab.cli compare --documents 40 --workers 1,2,4 --repeats 3 --out artifacts/runs.jsonl
+uv run python -m execution_lab.cli faults --out artifacts/faults.json
+uv run python -m execution_lab.cli cancel --after-seconds 0.1 --out artifacts/cancellation.json
+uv run python -m cProfile -o artifacts/compute.prof -m execution_lab.cli profile
+```
+
+Tests cover equal outputs, empty input, a worker exception, bounded active work, timeout
+of the controlled race, counter correctness after repair, and resource cleanup. Check
+outcomes rather than asserting a fragile machine-specific speedup.
+
+## Evidence and interpretation
+
+Save wall-clock time, worker count, outcome counts, interpreter/build, CPU count, fixture
+settings, and one profile observation. Use `tracemalloc` for Python allocations and state
+its limits: it is not total process memory and does not automatically include children.
+If reporting resident memory, measure worker processes separately and explain aggregation.
+
+Threads or async tasks may help waiting without helping this CPU workload. Processes
+may lose on small inputs. Either is a meaningful observation when results are correct
+and the timing boundary is clear. Keep one unresolved question in `artifacts/report.md`.
+
+## Hardware, cost, and optional depth
+
+A laptop and CPU are enough; target cost is $0. No hosted model is used. An HTTP loader,
+native-array workload, or free-threaded interpreter comparison is an optional extension.
+Choose at most one after completing the bounded core.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic document generator, timing harness, and sequential/thread/process/asyncio comparison table.
+- **Inspect or write yourself:** The 4 execution runners (`ThreadPoolExecutor`, `ProcessPoolExecutor`, `asyncio.gather`), the intentional event-loop blocker, and the unguarded vs. `Lock`-guarded shared counter.
+- **Break on purpose:** Put a synchronous `time.sleep(0.2)` or CPU loop inside `async def` and watch 50 concurrent coroutines serialize completely; remove `threading.Lock` on the shared counter and observe lost updates.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Real Python, [*Speed Up Your Python Program With Concurrency*](https://realpython.com/python-concurrency/) & [*Async IO in Python*](https://realpython.com/async-io-python/).
+- Python Docs, [`asyncio` & `concurrent.futures`](https://docs.python.org/3/library/asyncio.html).
+
+**Canonical paper / spec (optional 10-min check):**
+- Python PEP 703 (*Making the Global Interpreter Lock Optional*) — skim Abstract & Motivation.

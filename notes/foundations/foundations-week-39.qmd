@@ -1,0 +1,120 @@
+---
+id: foundations-week-39
+title: F39. Modern Transformer Anatomy (GQA, RMSNorm, SwiGLU, RoPE Scaling & Hybrid
+  SSMs)
+status: active
+source_path: foundations/week39.md
+---
+# F39. Modern Transformer Anatomy (GQA, RMSNorm, SwiGLU, RoPE Scaling & Hybrid SSMs)
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** A — Transformer Mechanics
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+The transformer you built in [Week 1](week01.md) and [Week 2](week02.md) — vanilla Multi-Head Attention, `LayerNorm`, GELU FFN, and standard RoPE — is the 2017–2020 blueprint. Almost every frontier open-weight model released since 2023 (Llama 3, Qwen, Mistral, Gemma, DeepSeek) replaced four specific subcomponents for concrete hardware and training-stability reasons: **GQA/MLA** (to crush KV-cache bandwidth), **RMSNorm** (cheaper, equally stable normalization), **SwiGLU** (stronger gated FFNs per FLOP), and **RoPE context-length extension** (to reach 128K+ contexts without retraining from scratch) — alongside **linear attention / State-Space Models (Mamba)** that trade exact lookup for $O(1)$ per-step memory. This week upgrades your tiny decoder-only transformer component by component and runs an ablation showing what each swap actually buys in KV-cache bytes, perplexity, and long-context extrapolation.
+
+## Prerequisites
+
+- [Week 1 (Attention + RoPE)](week01.md), [Week 2 (Transformer Block)](week02.md), and [Week 38 (Roofline & FlashAttention)](week38.md) conceptually.
+
+## Concepts and theory
+
+### 1. From MHA to MQA, GQA, and MLA — Shrinking the KV-Cache Bottleneck
+
+Recall from [Week 38](week38.md) that long-context autoregressive decode is bottlenecked by reading the **KV cache** from HBM on every token:
+
+$$
+\text{KV bytes per token per layer} = 2 \cdot H_{\text{kv}} \cdot d_h \cdot \text{bytes\_per\_elem}.
+$$
+
+In vanilla **Multi-Head Attention (MHA)**, $H_{\text{kv}} = H$ (e.g., 64 query heads and 64 K/V heads). Three evolutions shrink $H_{\text{kv}}$ directly:
+
+- **Multi-Query Attention (MQA, $H_{\text{kv}} = 1$):** All $H$ query heads share a *single* $\mathbf{K}$ and $\mathbf{V}$ head. Cuts KV cache by $H\times$, but can slightly degrade quality and complicate tensor-parallel sharding.
+- **Grouped-Query Attention (GQA, $1 < H_{\text{kv}} < H$):** Partition the $H$ query heads into $H_{\text{kv}}$ groups (e.g., Llama 3 8B uses $H=32, H_{\text{kv}}=8$, an $4\times$ KV reduction; 70B uses $H=64, H_{\text{kv}}=8$, an $8\times$ reduction). Nearly matches MHA quality while slashing decode HBM bandwidth by $4\text{–}8\times$.
+- **Multi-Head Latent Attention (MLA, DeepSeek-V2/V3):** Instead of caching full $\mathbf{K}$ and $\mathbf{V}$, project the residual stream into a **single low-rank compressed latent vector** $\mathbf{c}_t^{\text{KV}} \in \mathbb{R}^{d_c}$ ($d_c \ll H \cdot d_h$), cache *only* $\mathbf{c}_t^{\text{KV}}$, and mathematically absorb the up-projection matrices into $\mathbf{W}_Q$ and $\mathbf{W}_O$ at inference time! Result: even smaller KV cache than GQA with *higher* expressivity per head.
+
+### 2. RMSNorm — Why Mean-Centering Was Redundant
+
+Standard `LayerNorm` computes mean $\mu$ and variance $\sigma^2$ across $d_{\text{model}}$, subtracting $\mu$ and dividing by $\sqrt{\sigma^2 + \varepsilon}$. **Root Mean Square Layer Normalization (RMSNorm)** drops mean-centering completely:
+
+$$
+\mathrm{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\frac{1}{d_{\text{model}}}\sum_{i=1}^{d_{\text{model}}} x_i^2 + \varepsilon}} \odot \mathbf{g}.
+$$
+
+Empirically, re-scaling invariance (controlling activation norm) provides almost all of `LayerNorm`'s stability benefit, while skipping the mean pass cuts reduction overhead and memory reads by ~10–30% per norm kernel. Many modern models also add **QK-Norm** (normalizing $\mathbf{Q}$ and $\mathbf{K}$ before dot-product attention) to stop attention logits from exploding at large scale.
+
+### 3. SwiGLU — Gated Feed-Forward Sublayers
+
+A standard FFN applies one linear expansion and one nonlinearity: $\mathbf{W}_2\,\mathrm{GELU}(\mathbf{W}_1 \mathbf{x})$. **SwiGLU** introduces a multiplicative gate using *three* matrices:
+
+$$
+\mathrm{SwiGLU}(\mathbf{x}) = \mathbf{W}_{\text{down}}\Big(\mathrm{SiLU}(\mathbf{W}_{\text{gate}} \mathbf{x}) \odot (\mathbf{W}_{\text{up}} \mathbf{x})\Big),
+$$
+
+where $\mathrm{SiLU}(u) = u \cdot \sigma(u)$. Because there are 3 matrices instead of 2, to keep parameter count and FLOPs matched to a $4\,d_{\text{model}}$ FFN, $d_{\text{ff}}$ is scaled to $\frac{2}{3} \cdot 4\,d_{\text{model}} = \frac{8}{3}\,d_{\text{model}}$ (rounded to a hardware-friendly multiple of 128 or 256). Across nearly every scaling study, SwiGLU consistently achieves lower loss per FLOP than ReLU or GELU FFNs.
+
+### 4. RoPE Context Extension (How 4K Models Become 128K Models)
+
+Standard RoPE rotates coordinate pair $r$ by angle $t \cdot \omega_r$ with $\omega_r = \theta^{-2r/d_h}$. If a model trained up to $T_{\text{train}} = 4096$ is suddenly evaluated at $T = 32768$, attention sees out-of-distribution rotation angles and perplexity explodes. Three progressively smarter fixes:
+
+1. **Position Interpolation (PI):** Scale positions down by $t' = t \cdot \frac{T_{\text{train}}}{T_{\text{target}}}$ so angles stay inside the trained range — works after brief fine-tuning, but compresses high-frequency local precision (blurring adjacent tokens).
+2. **NTK-Aware RoPE Scaling:** Increase the base $\theta$ (e.g., from $10{,}000$ to $500{,}000$ or $1{,}000{,}000$ as in Llama 3 / Qwen) so **low-frequency** (long-range) dimensions stretch while **high-frequency** (local token-order) dimensions stay sharp.
+3. **YaRN:** Partition RoPE dimensions into three frequency bands (leave high frequencies untouched, interpolate low frequencies, ramp smoothly in between) + rescale attention temperature $\sqrt{d_h}$ slightly for longer contexts.
+
+### 5. Beyond Quadratic Attention: Linear Attention & State-Space Models (SSMs / Mamba)
+
+Standard attention is a **growing key-value memory** ($O(S)$ cache per token, $O(S)$ decode work per step) — which makes exact retrieval ("what was the 10-digit code 50,000 tokens ago?") trivial, at the cost of unbounded KV cache.
+
+**Recurrent / State-Space Models (Mamba, RWKV, Gated DeltaNet)** compress the entire prefix into a **fixed-size state matrix** $\mathbf{h}_t \in \mathbb{R}^{d \times N}$ updated via an input-dependent ("selective") recurrence:
+
+$$
+\mathbf{h}_t = \bar{\mathbf{A}}_t \mathbf{h}_{t-1} + \bar{\mathbf{B}}_t \mathbf{x}_t, \qquad \mathbf{y}_t = \mathbf{C}_t \mathbf{h}_t.
+$$
+
+- **Strength:** $O(1)$ memory and $O(1)$ compute per decode token regardless of sequence length!
+- **Fundamental tradeoff:** A fixed-size state *must* forget/compress — pure SSMs struggle on arbitrary exact needle-in-a-haystack copying compared to attention.
+- **The modern convergence (Hybrid architectures — Jamba, Zamba, Qwen3-Next, Nemotron-H):** Interleave ~75% cheap SSM / sliding-window-attention layers with ~25% full global attention layers to get near-$O(1)$ memory *and* strong exact retrieval.
+
+## What you will build & measure
+
+Upgrade your tiny decoder-only LM from [Week 2](week02.md) into a modern "Llama-style" block and run three clean, parameter-matched ablations on CPU or single GPU:
+
+1. **Block Swap Ablation:** At matched total parameter count and training steps on a small text corpus, compare:
+   - *Baseline (GPT-2 style):* MHA + LayerNorm + GELU FFN ($4d$)
+   - *Modern (Llama style):* GQA ($H_{\text{kv}} = H/4$) + RMSNorm + SwiGLU ($\frac{8}{3}d$)
+   Measure validation perplexity, parameter count, and **exact KV-cache size per token** across $H_{\text{kv}} \in \{H, H/2, H/4, 1\}$.
+2. **RoPE Context Extrapolation Sweep:** Train on sequence length $T=128$, then evaluate perplexity at $T \in \{128, 256, 512\}$ comparing (a) vanilla RoPE ($\theta=10{,}000$), (b) linear position interpolation, and (c) NTK base scaling (with brief 50-step adaptation).
+3. **Architecture Anatomy Audit (Real Model Inspection):** Write a 30-line script that downloads *only* the `config.json` (no weights!) of 4 real open models (e.g., Llama-3-8B, Qwen2.5-7B, Mistral-7B, DeepSeek-V3) and computes from first principles: total params, active params, KV-cache GB at 32K context & batch 16, and GQA compression ratio.
+
+## Checkable artifacts
+
+- **Ablation table (`modern_block_ablation.csv`):** Validation loss/perplexity, step time, and KV-cache bytes/token for MHA vs. GQA vs. MQA and GELU vs. SwiGLU.
+- **RoPE extrapolation plot (`rope_scaling.png`):** Perplexity vs. evaluation length ($1\times, 2\times, 4\times$ training context) for vanilla RoPE vs. PI vs. NTK scaling.
+- **Model config audit table (`open_models_audit.md`):** Computed KV cache and parameter breakdown of 4 real frontier open-weight architectures directly from their `config.json`.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Training loop harness, `config.json` fetcher/calculator script, dataset loader, and comparison plots.
+- **Inspect or write yourself (~50 lines):** `RMSNorm`, `SwiGLU`, the `repeat_kv` broadcasting inside `GroupedQueryAttention`, and the 5-line NTK-aware RoPE frequency adjustment.
+- **Break on purpose:**
+  1. Set SwiGLU's $d_{\text{ff}}$ to $4\,d_{\text{model}}$ instead of $\frac{8}{3}\,d_{\text{model}}$ and confirm your parameter count jumps by ~50% (invalidating any parameter-matched comparison).
+  2. Evaluate vanilla RoPE at $4\times$ training length without scaling and watch perplexity spike sharply — then turn on NTK scaling and observe the difference.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Sebastian Raschka, [*The Big LLM Architecture Comparison*](https://magazine.sebastianraschka.com/p/the-big-llm-architecture-comparison) — visual side-by-side anatomy of Llama, Qwen, DeepSeek, Gemma, and hybrid SSM models.
+- EleutherAI / Bloc97, [*NTK-Aware Scaled RoPE*](https://www.reddit.com/r/LocalLLaMA/comments/14lz7j5/ntkaware_scaled_rope_allows_llama_models_to_have/) and Maarten Grootendorst, [*A Visual Guide to Mamba and State Space Models*](https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-mamba-and-state) — intuitive explanations with zero wall-of-equations friction.
+
+**Canonical papers (optional 10-min check):**
+- Ainslie et al. (2023), [*GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints*](https://arxiv.org/abs/2305.13245) — skim Figure 2 (MHA vs. GQA vs. MQA diagram) and Figure 3 (quality vs. speed).
+- Shazeer (2020), [*GLU Variants Improve Transformer*](https://arxiv.org/abs/2002.05202) — 4 pages total; skim Equations 1–6 and Table 1.
+- Peng et al. (2023), [*YaRN: Efficient Context Window Extension of Large Language Models*](https://arxiv.org/abs/2309.00071) — skim Section 3.2 (the three frequency bands).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU (tiny char/subword LM); optional single GPU for faster sweeps.
+- **Cost:** $0.

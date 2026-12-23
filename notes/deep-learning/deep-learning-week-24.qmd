@@ -1,0 +1,104 @@
+---
+id: deep-learning-week-24
+title: 'DL24. Parallelism at Scale: Memory Math & 5D Distributed Training (DP,
+  FSDP, TP, PP, CP)'
+status: active
+source_path: deep-learning/week24.md
+---
+# DL24. Parallelism at Scale: Memory Math & 5D Distributed Training (DP, FSDP, TP, PP, CP)
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 3 — Pretraining Pipeline (Scale Extension)
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+Even if you never personally train a 70B model from scratch, **knowing the exact memory math and the 5 dimensions of distributed parallelism** lets you size GPU clusters on a napkin, debug OOM crashes immediately, choose the right serving sharding (`tensor_parallel_size` in vLLM/SGLang), and read frontier training reports without guessing. Why does a 7B model in BF16 take **14 GB for inference** yet **112+ GB for AdamW training** before activations? Why does Tensor Parallelism stay strictly *inside* one NVLink node while Data/FSDP and Pipeline Parallelism cross nodes? This week builds an exact analytical memory & communication calculator and simulates the core **Megatron Column/Row Tensor-Parallel matmul** and **ZeRO/FSDP sharding** semantics locally so every parallelism axis becomes concrete.
+
+## Prerequisites
+
+- [Week 10 (Training Loop Engineering)](week10.md) and [Foundations Week 38 (GPU Architecture & Roofline)](../foundations/week38.md).
+
+## Concepts and theory
+
+### 1. The Exact Training Memory Equation ($16\Psi$ Bytes + Activations)
+
+Suppose a model has $\Psi$ parameters trained in **BF16/FP16 mixed precision** with **AdamW** (which keeps FP32 master weights and two FP32 momentum/variance states to prevent underflow):
+
+| Component | Precision | Bytes per Parameter | For $\Psi = 7\text{B}$ |
+|---|---|---|---|
+| Model weights (compute copy) | BF16 | $2\Psi$ | 14 GB |
+| Gradients | BF16 | $2\Psi$ | 14 GB |
+| Optimizer: FP32 master weights | FP32 | $4\Psi$ | 28 GB |
+| Optimizer: Adam $m$ (1st moment) | FP32 | $4\Psi$ | 28 GB |
+| Optimizer: Adam $v$ (2nd moment) | FP32 | $4\Psi$ | 28 GB |
+| **Total static model state** | — | **$16\Psi$ bytes** | **112 GB!** |
+
+And that's *before* **activations** (saved from forward pass for backprop), which scale with $B \cdot T \cdot L \cdot d_{\text{model}}$ and quickly exceed static state at long context!
+- **Activation checkpointing (gradient checkpointing):** Discard intermediate activations inside each transformer block and recompute them during backward — trades ~33% extra FLOPs to slash activation VRAM by $5\text{–}10\times$.
+
+### 2. The Four Collective Primitives You Need to Recognize
+
+Almost all distributed AI reduces to four communication ops across $P$ GPUs:
+- **All-Reduce:** Every GPU starts with a tensor $\mathbf{x}_i$; every GPU ends up with $\sum_i \mathbf{x}_i$ (e.g., averaging gradients in DDP). Implemented as **Reduce-Scatter + All-Gather** ($2\frac{P-1}{P} M$ bytes per GPU).
+- **All-Gather:** Every GPU holds a $1/P$ shard; every GPU gets the full reconstructed tensor.
+- **Reduce-Scatter:** Every GPU holds a full tensor; each GPU ends up with the summed $1/P$ shard it owns.
+- **All-to-All:** Every GPU sends distinct slices to every other GPU (used for MoE **Expert Parallelism** token routing!).
+
+### 3. The 5D Parallelism Map (What Each Axis Shards & Where It Lives)
+
+| Dimension | What It Shards Across $P$ GPUs | Communication Pattern | Topology Rule |
+|---|---|---|---|
+| **1. Data Parallelism (DDP)** | Batch $B$ (replicates full $16\Psi$ model state on every GPU) | All-Reduce gradients once per step | Works across nodes, fails if $16\Psi > \text{VRAM}$ |
+| **2. ZeRO / FSDP** | Shards optimizer states (ZeRO-1: $4\Psi + \frac{12\Psi}{P}$), + gradients (ZeRO-2: $2\Psi + \frac{14\Psi}{P}$), + weights (ZeRO-3 / FSDP: $\frac{16\Psi}{P}$) | All-Gather weights just-in-time before each layer; Reduce-Scatter grads after | High memory savings; overlaps comm with compute; works across nodes |
+| **3. Tensor Parallelism (TP — Megatron)** | Splits individual weight matrices ($\mathbf{W}_1$ column-wise, $\mathbf{W}_2$ row-wise) and attention heads | **Two All-Reduces per transformer layer** on the critical path! | **Must stay intra-node over fast NVLink** (~900 GB/s), almost never across InfiniBand (~50 GB/s) — also the primary sharding for multi-GPU **inference serving**! |
+| **4. Pipeline Parallelism (PP)** | Splits layers $L$ sequentially across GPUs (stage 0: layers 1–8, stage 1: layers 9–16…) | Tiny point-to-point activation transfers between adjacent stages | Cross-node friendly, but suffers **pipeline bubble** idle time (mitigated by micro-batching **1F1B** schedules) |
+| **5. Context / Sequence Parallelism (CP / Ring Attention) & Expert Parallelism (EP)** | **CP:** splits sequence length $T$ across GPUs (passing K/V blocks in a ring). **EP:** places distinct MoE experts on distinct GPUs. | Ring P2P (CP) or All-to-All token dispatch (EP) | Required for 128K–1M context training (CP) and giant sparse MoE models (EP) |
+
+### 4. Why Megatron Tensor Parallelism Needs Only *One* All-Reduce per Sublayer
+
+Look at the elegance of a 2-layer MLP $\mathbf{Y} = \phi(\mathbf{X}\mathbf{W}_1)\mathbf{W}_2$ split across 2 GPUs:
+1. Split $\mathbf{W}_1 = [\mathbf{W}_{1a} \;\|\; \mathbf{W}_{1b}]$ **column-wise**. Each GPU computes $\mathbf{H}_a = \phi(\mathbf{X}\mathbf{W}_{1a})$ and $\mathbf{H}_b = \phi(\mathbf{X}\mathbf{W}_{1b})$ independently because $\phi$ (`GELU`/`SiLU`) is elementwise — **zero communication!**
+2. Split $\mathbf{W}_2 = \begin{bmatrix} \mathbf{W}_{2a} \\ \mathbf{W}_{2b} \end{bmatrix}$ **row-wise**. Each GPU computes its partial sum $\mathbf{Y}_a = \mathbf{H}_a \mathbf{W}_{2a}$ and $\mathbf{Y}_b = \mathbf{H}_b \mathbf{W}_{2b}$.
+3. **One single All-Reduce** sums $\mathbf{Y} = \mathbf{Y}_a + \mathbf{Y}_b$ — bit-for-bit identical (up to FP rounding) to the unsharded MLP! Attention does the exact same trick: split Q/K/V heads column-wise across GPUs, compute local heads independently, split $\mathbf{W}_O$ row-wise, and do one All-Reduce!
+
+## What you will build & measure
+
+Two local, CPU-runnable exercises that make 5D parallelism completely transparent (zero multi-node cluster required):
+
+1. **Exact 5D Memory & Communication Sizing Calculator (`cluster_planner.py`):**
+   - Given model spec ($\Psi, L, d_{\text{model}}, H, H_{\text{kv}}, d_{\text{ff}}, T, B$) and hardware spec (GPU VRAM, NVLink GB/s, Inter-node InfiniBand GB/s), compute per-GPU memory under: (a) DDP, (b) ZeRO-1/2/3 (FSDP), (c) TP + FSDP + PP, with and without activation checkpointing — plus communication time vs. compute time (exposure ratio) and pipeline bubble fraction $\frac{P_{\text{pp}} - 1}{M + P_{\text{pp}} - 1}$ as micro-batches $M$ vary.
+   - Use it to design a valid parallelism layout for training **Llama-3-8B** and **Llama-3-70B** on 8×80GB H100s vs. 64×80GB H100s and prove why DDP OOMs while FSDP/TP/PP fits.
+2. **Local Megatron TP + ZeRO Sharding Equivalence Lab (`tp_sim.py`):**
+   - Implement a simulated 2-rank / 4-rank **Column-Parallel + Row-Parallel MLP & Attention block** in pure PyTorch (simulating ranks as explicit tensor lists + an explicit `all_reduce` helper) and assert exact forward **and backward gradient** parity against a standard unsharded transformer block (`torch.allclose`).
+   - Also simulate **ZeRO-3 / FSDP** (`all_gather` weights → forward → free weights → `all_gather` in backward → `reduce_scatter` grads) and log peak simulated per-rank parameter memory vs. DDP.
+
+## Checkable artifacts
+
+- **Cluster sizing report (`parallelism_plan.md` & `memory_breakdown.csv`):** Per-GPU VRAM breakdown (weights, grads, optimizer, activations) and comm-to-compute ratios for 7B and 70B models across DDP, ZeRO-1/2/3, TP, and PP.
+- **Exact TP & FSDP parity tests (`test_parallelism.py`):** Passing unit tests proving forward output and backward gradients of your column/row-sharded MLP + MHA match the single-device module, plus peak per-rank memory comparison.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** CLI sizing table formatter, pipeline bubble plotter, and multi-config comparison scripts.
+- **Inspect or write yourself (~50 lines):** The $16\Psi$ + activation memory formulas, the 20-line Megatron **Column-Parallel → Row-Parallel + All-Reduce** MLP & MHA implementation, and the backward pass verification.
+- **Break on purpose:**
+  1. Split $\mathbf{W}_1$ *row-wise* instead of column-wise before `GELU` and watch parity fail (because $\phi(a + b) \neq \phi(a) + \phi(b)$!).
+  2. Plug InfiniBand bandwidth (50 GB/s) instead of NVLink (900 GB/s) into your TP communication calculator for a 70B model and watch communication time dwarf compute time — proving why TP never crosses nodes.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Hugging Face, [*The Ultra-Scale Playbook: Training LLMs on GPU Clusters*](https://huggingface.co/spaces/nanotron/ultrascale-playbook) — the single best visual, interactive guide to DP, ZeRO/FSDP, TP, PP, CP, EP, and memory math.
+- JAX / Google TPU Team, [*How to Scale Your Model: Sharding & Parallelism*](https://jax-ml.github.io/scaling-book/training/) — first-principles communication vs. compute math for every parallelism strategy.
+- Lilian Weng (Lil'Log), [*How to Train Really Large Models on Many GPUs?*](https://lilianweng.github.io/posts/2021-09-25-train-large/) — clean conceptual summary of 3D parallelism and ZeRO.
+
+**Canonical papers (optional 10-min check):**
+- Rajbhandari et al. (2020), [*ZeRO: Memory Optimizations Toward Training Trillion Parameter Models*](https://arxiv.org/abs/1910.02054) — skim Figure 1 (the famous $16\Psi$ memory bars across Baseline, $P_{\text{os}}$, $P_{\text{os+g}}$, $P_{\text{os+g+p}}$).
+- Shoeybi et al. (2019), [*Megatron-LM*](https://arxiv.org/abs/1909.08053) — skim Figure 3 (Column/Row TP for MLP and Self-Attention).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only (analytical planner + simulated multi-rank PyTorch parity tests). Optional: 2 rented GPUs to pair with [Systems Week 3 (Distributed Training)](../systems-security/week03.md).
+- **Cost:** $0.

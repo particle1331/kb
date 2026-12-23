@@ -1,0 +1,283 @@
+---
+id: optional-electives-week-121
+title: MISC21. Generalized Advantage Estimation (GAE)
+status: active
+source_path: optional_electives/week121.md
+---
+# MISC21. Generalized Advantage Estimation (GAE)
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 3 — Modern Policy Optimization
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Generalized Advantage Estimation is a tunable dial between TD(0) and full Monte
+Carlo advantage estimates, and the tradeoff it controls is worth seeing swept
+rather than just read about. This week adds GAE to your Week 9 PPO
+implementation and sweeps the λ parameter across its range. The resulting
+bias–variance tradeoff and final-performance curve, plotted across the sweep,
+make the dial's effect concrete. GAE emerges as a continuously tunable dial
+between two estimator extremes, rather than a fixed architectural choice.
+
+## Prerequisites
+
+Conceptual only — you build all the code yourself. You should be comfortable
+with the following ideas (references are conceptual; do not open other weeks'
+code):
+
+- **PPO's clipped surrogate objective (Week 9).** You are extending a working
+  PPO agent. You need to know that PPO collects a batch of on-policy
+  transitions, computes an advantage estimate per timestep, and optimizes a
+  clipped ratio objective over several epochs on that batch. This week only
+  changes *how the advantage is computed*; the surrogate loss, clipping, and
+  optimizer loop stay put.
+- **The advantage function.** $A(s_t, a_t) = Q(s_t, a_t) - V(s_t)$ — how much
+  better an action was than the value baseline predicted for that state. Policy
+  gradients weight the log-prob of each action by its advantage.
+- **Value functions and a learned critic.** You have a critic $V_\phi(s)$
+  trained to predict returns. GAE consumes its predictions.
+- **The bias–variance tradeoff in return estimation (Weeks 3 and 8).** Monte
+  Carlo returns are unbiased but high variance; bootstrapped TD estimates trade
+  bias for a large variance reduction. GAE is the continuous knob on exactly
+  that axis.
+- **Discounting.** The discount factor $\gamma$ and why it appears in every
+  return.
+
+## Concept: GAE as a continuous dial
+
+Start from the one-step **TD residual** at timestep $t$:
+
+$$\delta_t = r_t + \gamma\, V(s_{t+1}) - V(s_t)$$
+
+This is a one-step, bootstrapped estimate of the advantage: the observed reward
+plus the discounted value of where you landed, minus the value of where you
+started. If the critic $V$ were exact, $\mathbb{E}[\delta_t] = A(s_t, a_t)$. It
+is low variance (only one real reward sample enters) but biased whenever the
+critic is imperfect — which it always is during training.
+
+GAE forms the advantage as an exponentially weighted sum of these residuals
+looking forward from $t$:
+
+$$\hat{A}^{\text{GAE}(\gamma,\lambda)}_t = \sum_{l=0}^{\infty} (\gamma\lambda)^l\, \delta_{t+l}$$
+
+The parameter $\lambda \in [0, 1]$ controls how far forward the estimate trusts
+actual observed residuals versus leaning on the critic's bootstrap. Read off the
+two endpoints:
+
+- **$\lambda = 0$** collapses the sum to a single term:
+
+  $$\hat{A}_t = \delta_t = r_t + \gamma\, V(s_{t+1}) - V(s_t)$$
+
+  This is the **TD(0)** advantage — maximally bootstrapped, low variance, biased
+  by the critic.
+
+- **$\lambda = 1$** gives $(\gamma\lambda)^l = \gamma^l$, and the telescoping sum
+  of residuals reduces to the **Monte Carlo** advantage:
+
+  $$\hat{A}_t = \sum_{l=0}^{\infty} \gamma^l\, r_{t+l} - V(s_t)$$
+
+  The discounted return minus the baseline — unbiased (no reliance on the
+  critic's future predictions), but high variance because every future reward's
+  noise accumulates.
+
+Every $\lambda$ between them interpolates continuously: raising $\lambda$ adds
+more real future residuals (lower bias, higher variance); lowering it leans
+harder on the critic's bootstrap (higher bias, lower variance). That is the
+entire idea — one scalar slides you along the bias–variance axis you first met
+in Weeks 3 and 8, now inside a policy-gradient advantage rather than a value
+estimate.
+
+**Practical form.** You never sum to infinity. Over a finite rollout you compute
+GAE with a single backward pass using the recurrence:
+
+$$\hat{A}_t = \delta_t + \gamma\lambda\,(1 - d_{t+1})\,\hat{A}_{t+1}$$
+
+where $d_{t+1}$ is the done flag that zeroes the bootstrap across episode
+boundaries. The value target for the critic is then $\hat{A}_t + V(s_t)$ (the
+"returns-to-go" used to fit $V_\phi$).
+
+## What you're building
+
+Two things, layered on top of your Week 9 PPO agent:
+
+1. **A GAE advantage computation** that replaces whatever advantage estimator
+   your PPO used, parameterized by `gae_lambda`. Everything downstream (the
+   clipped surrogate, the critic loss, the optimizer) is unchanged.
+2. **A λ-sweep harness** that trains the agent at several λ values, logs an
+   advantage-variance proxy and a bias proxy alongside the learning curve, and
+   emits the plots that are this week's checkable artifact.
+
+### Suggested file tree
+
+```
+courses/reinforcement-learning/week10/
+├── README.md              # this guide
+├── gae.py                 # GAE computation (the core new code)
+├── ppo_agent.py           # your Week 9 PPO, with advantage wired to gae.py
+├── sweep.py               # λ-sweep harness: train across λ values, log metrics
+├── plots.py               # bias/variance + final-performance curves from logs
+├── config.py              # hyperparameters (env, seeds, λ grid, budget)
+├── tests/
+│   └── test_gae.py        # endpoint + shape + boundary checks
+└── runs/                  # logged metrics + generated figures (gitignored)
+```
+
+### Stub interfaces
+
+Signatures and contracts only — you fill in the bodies.
+
+```python
+# gae.py
+import numpy as np
+
+def compute_gae(
+    rewards: np.ndarray,      # (T,)  reward at each step
+    values: np.ndarray,       # (T+1,) critic V(s_t) for t=0..T (last = bootstrap)
+    dones: np.ndarray,        # (T,)  1.0 if episode ended at step t, else 0.0
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (advantages, returns), each shape (T,).
+
+    advantages[t] = delta_t + gamma*lambda*(1-done)*advantages[t+1]  (computed
+    backward). returns[t] = advantages[t] + values[t] is the critic target.
+
+    Invariants worth asserting in tests:
+      - gae_lambda == 0  -> advantages[t] == delta_t exactly.
+      - gae_lambda == 1  -> advantages match discounted MC returns minus V(s_t).
+      - a done at step t zeroes the bootstrap into step t+1.
+    """
+    ...
+```
+
+```python
+# sweep.py
+def run_lambda_sweep(
+    lambda_grid: list[float],   # e.g. [0.0, 0.5, 0.9, 0.95, 0.97, 1.0]
+    seeds: list[int],           # multiple seeds so curves are trustworthy
+    total_steps: int,
+) -> dict:
+    """Train the PPO+GAE agent once per (lambda, seed).
+
+    For each run log, per update:
+      - mean episodic return (final-performance signal)
+      - variance of the batch advantages BEFORE normalization (variance proxy)
+      - a bias proxy: mean |advantage_estimate - empirical_return_advantage|,
+        i.e. distance from the lambda=1 MC advantage on the same rollout
+    Return a nested dict keyed by lambda -> seed -> metric arrays.
+    """
+    ...
+```
+
+```python
+# ppo_agent.py  (only the advantage hookup shown)
+class PPOAgent:
+    def compute_advantages(self, batch) -> tuple:
+        # was: your Week 9 advantage; now delegate to compute_gae(...)
+        return compute_gae(
+            batch.rewards, batch.values, batch.dones,
+            self.cfg.gamma, self.cfg.gae_lambda,
+        )
+```
+
+## How to build it
+
+Work in small, verifiable steps rather than wiring everything at once.
+
+1. **Write `compute_gae` against the recurrence, not the infinite sum.** A single
+   reverse loop over the rollout. Get the done-masking right first — a bootstrap
+   that leaks across episode boundaries is the classic silent GAE bug.
+2. **Pin it with unit tests before touching PPO.** Feed hand-computed toy
+   rollouts and assert the two endpoints: at $\lambda = 0$ the advantages equal
+   the raw TD residuals; at $\lambda = 1$ they equal discounted returns minus
+   $V(s_t)$. Check shapes and that a mid-episode `done` zeroes the carry.
+3. **Swap it into PPO.** Replace the Week 9 advantage call with `compute_gae`.
+   Keep advantage normalization (mean/std over the batch) if you had it — but log
+   the *pre-normalization* variance, since normalization would hide the very
+   effect you're studying.
+4. **Add the sweep harness.** Loop over a small λ grid × several seeds. Keep every
+   other hyperparameter fixed and identical across runs — this is an ablation, so
+   only λ may vary.
+5. **Add logging for the two proxies.** Advantage variance (pre-normalization) as
+   the variance signal; distance from the $\lambda=1$ advantage on the same
+   rollout as the bias signal. Both are cheap to compute inside the update.
+6. **Plot.** Produce the curves described below from the logged runs.
+
+Keep a fixed compute budget: a small continuous-control or classic-control env
+(the same one your Week 9 PPO already solves), a modest `total_steps`, and 3–5
+seeds so the curves are not seed-noise.
+
+## The checkable artifact — the λ sweep
+
+**Claim under test:** λ trades bias for variance continuously, and there is an
+interior λ (typically ≈ 0.9–0.97) that beats both endpoints on final
+performance.
+
+**Methodology.**
+
+- Fix the environment, network, and every PPO hyperparameter. Vary only
+  `gae_lambda` over a grid spanning the full range, e.g. `[0.0, 0.5, 0.9, 0.95,
+  0.97, 1.0]`. Include both endpoints explicitly — they are your TD(0) and MC
+  reference points.
+- Run each λ across the same set of 3–5 seeds. Report mean and a spread band
+  (std or IQR) across seeds; never a single-seed curve.
+- Log three things per run: episodic return over training, pre-normalization
+  advantage variance, and the bias proxy (mean absolute gap to the $\lambda=1$
+  advantage on the identical rollout).
+
+**Expected result shape** (you are checking the *shape*, not hitting a target
+number):
+
+- **Variance vs. λ:** monotonically increasing. $\lambda = 0$ lowest, $\lambda =
+  1$ highest, a smooth ramp between.
+- **Bias proxy vs. λ:** monotonically decreasing toward zero as $\lambda \to 1$
+  (by construction the gap to MC vanishes at $\lambda = 1$).
+- **Final performance vs. λ:** an inverted-U / hump. The endpoints
+  underperform — $\lambda = 0$ is too biased, $\lambda = 1$ too noisy to
+  optimize stably — and an interior λ is best. A monotonic performance curve, or
+  $\lambda = 0$ winning outright, is a signal of a bug (often broken done-masking
+  or accidentally normalizing away the variance signal).
+
+Save the three figures and a short results table to `runs/`. The week is "done"
+when the variance curve rises, the bias curve falls, and the performance curve
+humps — the dial made visible.
+
+## How to run and test it
+
+```bash
+# fast correctness gate — must pass before any training run
+python -m pytest tests/test_gae.py -q
+
+# a single sanity run at the canonical lambda before the full sweep
+python sweep.py --lambda_grid 0.95 --seeds 0 --total_steps 50000
+
+# the full artifact
+python sweep.py            # runs the configured grid x seeds
+python plots.py            # writes bias/variance + performance figures to runs/
+```
+
+Order matters: the unit tests gate the endpoints cheaply, a single short run
+confirms PPO still learns with GAE wired in, and only then do you spend budget on
+the full grid. If the single run fails to learn at $\lambda = 0.95$ (a setting
+that should just work), fix that before sweeping — a broken agent produces
+plausible-looking but meaningless sweep curves.
+
+**What each check buys you:** the endpoint unit tests prove your GAE reduces to
+TD(0) and MC correctly, so the sweep's endpoints are trustworthy references; the
+sanity run proves the PPO integration is intact; the sweep itself is the
+empirical payoff — the bias–variance dial you can now point at rather than
+recite.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** Runs on CPU end to end — this is the same small env your Week 9
+  PPO already handles. A free Colab T4 or similar GPU speeds up the λ sweep
+  (several runs × seeds) but is not required.
+- **Time budget:** ~15–20 hours AI-assisted: a few hours on `compute_gae` and its
+  tests, the rest on the sweep harness, plotting, and interpreting the curves.
+- **Cost:** \$0. Gymnasium (or equivalent) environments run locally; no hosted
+  API calls anywhere.
+- **Subscriptions:** None required. No Docker or cloud account needed unless you
+  choose to rent a GPU to shorten the sweep's wall-clock time.

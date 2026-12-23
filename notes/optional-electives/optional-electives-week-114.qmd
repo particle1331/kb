@@ -1,0 +1,391 @@
+---
+id: optional-electives-week-114
+title: MISC14. SLA-Driven Reliability and Rollback
+status: active
+source_path: optional_electives/week114.md
+---
+# MISC14. SLA-Driven Reliability and Rollback
+
+- **Course:** [Enterprise AI Engineering](../enterprise-ai/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** This combined reliability exercise is outside the 99-build core. Release,
+> capacity, debugging, and recovery practice now have separate Systems and Security guides.
+
+## Abstract
+
+Enterprise reliability is judged on how a system degrades and recovers, not on
+whether it ever fails. This week builds a service with a defined latency/uptime
+SLA, implements graceful degradation (falling back to a smaller model or a cached
+response) and alerting tied to a business metric, then simulates a failure and
+executes a rollback per a written playbook. A recorded incident-response run shows
+the failure injected, degradation triggered, rollback executed per the playbook,
+and SLA impact measured. Reliability engineering is judged by degradation and
+recovery quality, with a rehearsed playbook to prove it rather than an uptime
+number alone.
+
+## Prerequisites
+
+- **Course-level:** see the [Enterprise prerequisites](../enterprise-ai/README.md#prerequisites)
+  — comfort standing up a Dockerized service and wiring one hosted LLM API key.
+- **Conceptual, not code:** you should already be able to build a small request
+  service that calls an LLM (any earlier week's service is a natural target to
+  wrap). This week adds the reliability layer *around* it; it does not teach you to
+  build the service from scratch.
+- Basic familiarity with **percentiles and rates** (p95/p99, requests per second,
+  error ratio) — the SLA math below is elementary but assumed comfortable.
+- A rough grasp of **observability primitives** (a counter, a histogram, a log
+  line) at a "I've emitted a metric before" level. No prior instrumentation
+  framework required.
+
+## The one idea this week
+
+An enterprise buyer does not ask "will it ever break?" — everything breaks. They
+ask three concrete questions: *how bad does it get when a dependency fails, how
+fast do you notice, and how fast do you get back to normal?* Those three map onto
+the three artifacts you build: an **SLA/SLO with an error budget** (the promise),
+**graceful degradation + alerting** (the automatic response), and a **rehearsed
+rollback playbook** (the manual response). The deliverable is not "high uptime" —
+it is *a recorded rehearsal proving the degrade-and-recover loop actually works*.
+
+Treat this like a fire drill, not a fire-suppression system. You are not trying to
+make the service unbreakable; you are trying to prove that when it breaks, a person
+following your written steps restores the SLA within a known time, without losing
+data or leaking anything.
+
+## Concepts & definitions
+
+- **SLA vs. SLO vs. SLI.** An **SLI** (indicator) is a measured number — e.g. p95
+  latency, or the fraction of successful requests. An **SLO** (objective) is your
+  internal target for that SLI — e.g. "p95 < 800 ms, 99.5% success monthly." An
+  **SLA** (agreement) is the externally promised subset of your SLOs, usually with
+  consequences attached. You build SLIs, set SLOs, and write one SLA down.
+- **Error budget.** The allowed amount of failure. If your uptime SLO is $99.5\%$,
+  your error budget is $0.5\%$ of requests (or of time). It is a *budget you are
+  allowed to spend* — degradation events, deploys, and chaos experiments draw it
+  down. When it's exhausted, you stop shipping risk and stabilize.
+- **Latency percentiles.** Averages hide tail pain; enterprises price the tail.
+  p95/p99 are the latency values below which 95%/99% of requests fall. A p99
+  regression is what a downstream team actually feels.
+- **Graceful degradation.** When the primary path is slow or failing, return a
+  *worse-but-acceptable* answer instead of an error: a smaller/cheaper model, or a
+  cached response for a seen-before request. Degraded ≠ down.
+- **Circuit breaker.** A state machine (closed → open → half-open) that stops
+  hammering a failing dependency. Once failures cross a threshold it "opens" and
+  short-circuits straight to the fallback, then periodically probes recovery.
+- **Business-metric alerting.** Alert on what the business feels — "successful
+  answers per minute dropped" or "degraded-response ratio > X%" — not only on CPU
+  or raw 500s. A page should mean *a user is being hurt*, not *a graph twitched*.
+- **Rollback playbook.** A written, numbered procedure a second person can execute
+  under stress: how to detect, how to decide, the exact rollback command, and how
+  to confirm recovery. The script is only half of it; the decision criteria are the
+  other half.
+- **Chaos / failure injection.** Deliberately breaking a dependency (kill it, add
+  latency, force errors) to *rehearse* the response. The controlled break is the
+  whole point — you learn the recovery path before a real incident forces you to.
+
+## The SLA math you'll write down
+
+Pick concrete numbers for your service and commit them in an `SLA.md`. The formulas
+below are the ones your metrics code and your artifact will actually compute.
+
+**Success-ratio SLI over a window.** For $N$ requests in the window with $S$
+successful (a well-formed, non-error response — degraded responses still count as
+*successful* unless you decide otherwise):
+
+$$
+\text{availability} = \frac{S}{N}, \qquad
+\text{error budget consumed} = \frac{N - S}{(1 - \text{SLO}) \, N}.
+$$
+
+An error-budget-consumed value $> 1$ means you blew the budget for the window.
+
+**Uptime target → allowed downtime.** For an uptime SLO $u$ over a period $T$,
+allowed downtime is $(1 - u)\,T$. Internalize the canonical rungs:
+
+| Uptime SLO | Allowed downtime / 30-day month |
+| --- | --- |
+| 99% ("two nines") | ~7.2 hours |
+| 99.5% | ~3.6 hours |
+| 99.9% ("three nines") | ~43 minutes |
+| 99.95% | ~22 minutes |
+
+**Latency percentile.** With sorted latencies $x_{(1)} \le \dots \le x_{(N)}$, the
+$p$-th percentile is $x_{(\lceil p\,N \rceil)}$ (nearest-rank; good enough here — no
+need for interpolation). Your SLA states a p95 *and* a p99 ceiling, because
+degradation typically wrecks the tail long before it moves the median.
+
+**Degradation as budget spend.** Define a degraded response as a partial success.
+If in the window $D$ of the $S$ successes were served degraded, report both the raw
+availability and an SLA-weighted one, e.g.
+
+$$
+\text{quality-adjusted availability} = \frac{S - (1-\alpha) D}{N}, \quad \alpha \in [0,1],
+$$
+
+where $\alpha$ is how much credit a degraded answer gets ($\alpha = 1$: degraded
+counts fully; $\alpha = 0$: degraded counts as a failure). Choosing $\alpha$ *is* a
+business decision — write down why you picked it.
+
+## What you're building & how it's organized
+
+A small **reliability wrapper** around an LLM-backed request endpoint, plus the
+harness and documents that let you rehearse an incident end to end. The LLM call
+itself is deliberately thin — the interesting code is the router, the breaker, the
+metrics, and the rollback tooling. Everything below is yours to build from the
+stubs; nothing is provided finished.
+
+```
+week06/
+├── README.md
+├── pyproject.toml
+├── docker-compose.yml          # service + a metrics/log sink you can read
+├── .env.example                # LLM_API_KEY=, FALLBACK_MODEL=, no real secrets
+├── SLA.md                      # the written SLA/SLO/error-budget definition
+├── PLAYBOOK.md                 # numbered incident-response + rollback procedure
+├── src/
+│   └── rel_week06/
+│       ├── __init__.py
+│       ├── app.py              # the HTTP service exposing /answer + /healthz
+│       ├── sla.py              # SLO config + SLI computation (percentiles, budget)
+│       ├── router.py           # FallbackRouter: primary -> smaller -> cache
+│       ├── breaker.py          # CircuitBreaker state machine
+│       ├── cache.py            # response cache for the degraded path
+│       ├── metrics.py          # counters/histograms + business-metric derivation
+│       ├── alerting.py         # AlertSink: fires on a business metric, redacts
+│       └── version.py          # which deployment "version" is live (rollback target)
+├── chaos/
+│   └── inject.py               # failure-injection CLI: kill / latency / error-rate
+├── scripts/
+│   └── rollback.sh             # rollback skeleton (pin previous version, verify)
+├── incident/                   # the recorded artifact lands here (git-ignored)
+│   └── .gitkeep
+└── tests/
+    ├── test_sla.py
+    ├── test_router.py
+    └── test_breaker.py
+```
+
+### Stub interfaces
+
+Signatures and docstrings only — bodies left as `...`/`# TODO`. Fill them in; do not
+paste a finished resilience library.
+
+```python
+# sla.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class SLO:
+    """The promise, as numbers. Loaded once; referenced everywhere."""
+    p95_latency_ms: float
+    p99_latency_ms: float
+    availability_target: float      # e.g. 0.995
+    window_seconds: int             # rolling window the SLIs are computed over
+    degraded_credit: float = 1.0    # alpha in the quality-adjusted formula
+
+def percentile(latencies_ms: list[float], p: float) -> float:
+    """Nearest-rank p-th percentile (0 < p < 100). No interpolation needed."""
+    ...  # TODO: sort, take ceil(p/100 * N)-th sample
+
+def error_budget_consumed(total: int, failed: int, slo: SLO) -> float:
+    """(failed) / ((1 - availability_target) * total). >1.0 means budget blown."""
+    ...
+```
+
+```python
+# breaker.py
+import enum, time
+
+class State(enum.Enum):
+    CLOSED = "closed"        # normal: calls flow to the primary
+    OPEN = "open"            # failing: short-circuit to fallback
+    HALF_OPEN = "half_open"  # probing: allow one trial call
+
+class CircuitBreaker:
+    def __init__(self, *, fail_threshold: int, reset_after_s: float) -> None:
+        """Open after `fail_threshold` consecutive failures; after `reset_after_s`
+        move OPEN -> HALF_OPEN and allow a single probe."""
+        ...
+
+    def allow(self) -> bool:
+        """True if a primary call should be attempted right now."""
+        ...  # TODO: state transitions based on time + counters
+
+    def record(self, *, ok: bool) -> None:
+        """Feed each primary-call outcome back to update state."""
+        ...
+```
+
+```python
+# router.py
+from dataclasses import dataclass
+
+@dataclass
+class Answer:
+    text: str
+    path: str          # "primary" | "fallback_model" | "cache"
+    degraded: bool     # True for fallback_model / cache
+
+class FallbackRouter:
+    def __init__(self, breaker: "CircuitBreaker", cache: "ResponseCache") -> None:
+        ...
+
+    async def answer(self, prompt: str) -> Answer:
+        """Try primary (guarded by the breaker). On open/failure/timeout, fall back
+        to the smaller model; if that also fails, serve a cached response for a
+        seen-before prompt. Never raise to the caller for an expected failure —
+        degrade instead. Record path + degraded for the metrics layer."""
+        ...  # TODO: primary -> fallback_model -> cache, each guarded
+```
+
+```python
+# alerting.py
+class AlertSink:
+    def maybe_fire(self, *, metric: str, value: float, threshold: float) -> None:
+        """Fire when a BUSINESS metric breaches threshold (e.g. successful answers
+        per minute, or degraded ratio) — not on raw infra noise. The alert payload
+        must contain NO prompt text, NO API keys, NO PII: metric name, numbers,
+        version, and a request-count only. Redact by construction, not by hoping."""
+        ...  # TODO: build a payload that is safe-by-shape, then emit
+```
+
+Two non-negotiable properties to keep in mind while filling these in: the router
+**never lets an expected dependency failure reach the user as a 500** (it degrades),
+and the alert payload is **safe by construction** — it can only carry numbers,
+names, and counts, so there is no code path that could put a prompt or a key into an
+alert.
+
+## How to build it — milestones
+
+1. **Write `SLA.md` first.** Pick p95/p99 ceilings, an availability target, a
+   window, and one business metric. This is the spec everything else is measured
+   against; do it before any resilience code so you have something to fail.
+2. **Metrics + SLI computation (`sla.py`, `metrics.py`).** Emit per-request latency
+   and outcome; compute rolling p95/p99, availability, and error-budget consumed
+   over the window. Verify the percentile math against a hand-worked list.
+3. **Fallback router (`router.py`, `cache.py`).** Primary LLM call → smaller
+   fallback model → cached response. Confirm each hop triggers under the right
+   condition and that `Answer.path`/`degraded` are set correctly.
+4. **Circuit breaker (`breaker.py`).** Wire it in front of the primary; confirm it
+   opens after N consecutive failures, short-circuits to the fallback, and half-opens
+   to probe recovery.
+5. **Business-metric alerting (`alerting.py`).** Derive one business metric (e.g.
+   successful-answers-per-minute or degraded-ratio) and fire an alert on breach.
+   Assert in a test that the payload contains no prompt/secret/PII.
+6. **Chaos harness (`chaos/inject.py`).** A CLI that can (a) kill the primary
+   dependency, (b) inject fixed latency, and (c) force an error rate. This is how
+   you *cause* the incident you'll rehearse.
+7. **Rollback tooling (`PLAYBOOK.md`, `scripts/rollback.sh`, `version.py`).** Make
+   the live "version" explicit and switchable. The script pins the previous version
+   and verifies health; the playbook wraps it in detect → decide → act → confirm
+   steps a second person can follow.
+8. **Rehearse and record.** Run the full incident-response drill (the artifact
+   below) and capture the timeline and SLI impact into `incident/`.
+
+## Checkable artifact — Incident-response rehearsal
+
+The deliverable is a **recorded incident-response run** that a reviewer can read and
+confirm the loop worked. It lives in `incident/` (git-ignored raw data; a short
+written summary committed at the bottom of this README or in `incident/SUMMARY.md`).
+
+**Methodology.** With the service under a steady synthetic load (a fixed request
+rate for a few minutes so the SLIs are meaningful):
+
+1. **Baseline.** Record p95/p99 latency, availability, and the business metric over
+   a clean window. This is your "before."
+2. **Inject failure.** Use `chaos/inject.py` to break the primary path (kill it, or
+   force a high error rate / latency spike). Log the injection timestamp.
+3. **Degradation triggers.** Show the circuit breaker opening and the router
+   shifting traffic to the fallback model / cache — the degraded-response ratio
+   should climb while user-visible errors stay near zero.
+4. **Alert fires.** Show the business-metric alert firing, with its payload, and
+   confirm the payload carries **no** prompt text, key, or PII.
+5. **Rollback per playbook.** Execute `PLAYBOOK.md` step by step (ideally have the
+   commands come only from the written playbook, to prove it's followable). Record
+   the rollback timestamp.
+6. **Recovery.** Show the breaker closing and SLIs returning to baseline. Record the
+   recovery timestamp.
+7. **Measure SLA impact.** Compute availability and error-budget consumed for the
+   incident window, and time-to-detect (inject → alert) and time-to-recover (inject
+   → baseline).
+
+**Expected shape of the result.** A timeline table plus two before/during/after SLI
+rows — something like:
+
+| phase | p95 (ms) | p99 (ms) | availability | degraded ratio | user-visible errors |
+| --- | --- | --- | --- | --- | --- |
+| baseline | low | low | ≥ target | ~0 | ~0 |
+| during failure (degraded) | may rise | may rise | **near target** | **high** | **still ~0** |
+| after rollback | back to baseline | back to baseline | ≥ target | ~0 | ~0 |
+
+The headline claim your run must support: **during the failure, user-visible errors
+stayed near zero because the system degraded**, and **the error budget consumed over
+the incident window stayed below 1.0** thanks to a rollback executed within your
+stated recovery target. Also report the two durations:
+
+$$
+\text{TTD} = t_{\text{alert}} - t_{\text{inject}}, \qquad
+\text{TTR} = t_{\text{recovered}} - t_{\text{inject}}.
+$$
+
+A rehearsal where errors spiked, or where the rollback needed a step not in the
+playbook, is a *useful* result — note the gap and fix the playbook. That correction
+is exactly the point of rehearsing.
+
+## How to run & test
+
+CPU-only. Requires Docker and one hosted LLM API key (plus a smaller/cheaper
+fallback model — or a local/cached stub if you want to stay near \$0).
+
+```bash
+# from within courses/enterprise-ai/week06/
+cp .env.example .env            # fill in LLM_API_KEY + FALLBACK_MODEL locally
+docker compose up -d            # service + metrics/log sink
+uv sync                         # or: pip install -e .
+
+# drive steady load in one terminal, then in another:
+uv run python -m chaos.inject --mode error-rate --value 1.0   # break the primary
+uv run bash scripts/rollback.sh                               # roll back per playbook
+uv run pytest
+```
+
+What the tests assert (behavior, not just "it ran"):
+
+- `test_sla.py`: `percentile` matches a hand-computed list; `error_budget_consumed`
+  crosses 1.0 exactly at the SLO boundary.
+- `test_router.py`: on primary failure the router returns a **degraded** `Answer`
+  (never raises); path is `fallback_model`, then `cache` when the fallback also
+  fails; a fresh unseen prompt with everything down fails *closed and logged*, not
+  silently.
+- `test_breaker.py`: opens after the configured consecutive failures, short-circuits
+  while open, and transitions to half-open after the reset interval.
+- An alerting test asserts the alert payload contains **no** prompt text, API key, or
+  PII field — only metric name, numbers, version, and counts.
+
+## Security & safety notes
+
+- **Alerts must not leak.** The alert payload is numbers/names/counts only — assert
+  it in a test. No prompt bodies, no keys, no user identifiers.
+- **Safe rollback = no data loss.** Rolling back a *version* must not drop or corrupt
+  in-flight data (e.g. the audit/metrics store). Prefer a version pin + health check
+  over anything that mutates persisted state; if state migrates, make the rollback
+  path explicitly reversible.
+- **No secrets committed.** Ship `.env.example` with empty placeholders; keep the
+  real `.env` git-ignored. The chaos CLI must not require or print secrets.
+- **Chaos stays contained.** Failure injection targets your own service/dependency
+  only, runs locally, and is trivially reversible — never point it at anything you
+  don't own.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. This week is reliability engineering and process design
+  around a model, not model compute; a GPU would not help.
+- **Cost:** a few dollars at most — a small hosted LLM allowance for the primary path
+  plus a cheaper fallback model. Substitute a local or cached stub for the fallback
+  to stay at or near \$0. Well within the course's under-\$50 target.
+- **Subscriptions / secrets:** one hosted LLM API key (OpenAI / Anthropic / Azure
+  OpenAI / Bedrock) and a smaller fallback model id. Docker required (the service and
+  its metrics/log sink run as containers). Keep keys in a git-ignored `.env`; commit
+  only `.env.example`.

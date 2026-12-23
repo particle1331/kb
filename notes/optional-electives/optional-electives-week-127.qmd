@@ -1,0 +1,355 @@
+---
+id: optional-electives-week-127
+title: MISC27. Attention From Scratch
+status: active
+source_path: optional_electives/week127.md
+---
+# MISC27. Attention From Scratch
+
+- **Course:** [Deep Learning → Post-Training](../deep-learning/README.md)
+- **Arc:** 2 — Attention & Transformers
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+This week reinforces and extends the attention mechanism from Foundations, this
+time built on top of your own autograd engine rather than a framework's. Scaled
+dot-product attention over queries, keys, and values is implemented by hand on a
+toy sequence-to-sequence alignment task such as copying or reversing a sequence,
+with attention weights visualized directly. The resulting heatmaps match the
+task's true alignment structure — every gradient in the computation traced by
+hand rather than delegated to a library. Attention re-emerges as a learned,
+differentiable lookup table, only now fully derived rather than partially
+assumed.
+
+## Prerequisites
+
+- **Autograd (Week 1, this course)** — the whole point of the week is that
+  attention runs on *your* reverse-mode engine. You need working `add`, `mul`,
+  `matmul`, a broadcasting story, and at least one nonlinearity, each with a
+  verified backward pass. If your Week 1 engine only did scalars, you'll extend
+  it to small 2‑D tensors here (see "Milestone 0").
+- **MLP + optimizers (Week 2, this course)** — you'll reuse an optimizer (SGD or
+  Adam) and the training-loop shape from that week to actually fit the toy task.
+- **Attention, conceptually (Foundations Arc A)** — you have seen scaled
+  dot-product and multi-head attention at a library/practical level. This week is
+  the from-scratch-gradient reinforcement: same mechanism, every derivative
+  yours. Re-derive it here rather than reaching back for that code.
+- **Math** — the chain rule through composed matrix functions (Jacobians), the
+  softmax and its Jacobian, and enough comfort with cross-entropy to write a loss.
+  All the calculus you need is restated below.
+
+## What attention is (and why derive it by hand)
+
+Attention is a differentiable, content-addressed lookup. Given a query, it
+retrieves a convex combination of value vectors, weighted by how well each key
+matches the query. Nothing about it is magic once you can differentiate a
+softmax — and that "once" is exactly what Foundations delegated to a framework
+and what you close this week.
+
+### Scaled dot-product attention
+
+Let the query, key, and value matrices be
+
+$$
+Q \in \mathbb{R}^{n_q \times d_k}, \quad
+K \in \mathbb{R}^{n_k \times d_k}, \quad
+V \in \mathbb{R}^{n_k \times d_v}.
+$$
+
+Attention is
+
+$$
+\text{Attention}(Q, K, V) = \underbrace{\text{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right)}_{A \,\in\, \mathbb{R}^{n_q \times n_k}} V,
+$$
+
+where the softmax is taken **row-wise** and $M$ is an optional additive mask
+(zeros where attention is allowed, $-\infty$ where it is forbidden — e.g. a
+causal mask for a decoder, or padding masks). The rows of $A$ are probability
+distributions: $A_{ij} \ge 0$ and $\sum_j A_{ij} = 1$. Row $i$ of the output is
+$\sum_j A_{ij} V_j$ — a weighted average of value vectors.
+
+**Why the $\sqrt{d_k}$?** If the entries of $Q$ and $K$ are roughly independent
+with unit variance, then each logit $ (QK^\top)_{ij} = \sum_{c=1}^{d_k} Q_{ic}K_{jc}$
+is a sum of $d_k$ zero-mean unit-variance terms, so it has variance $\approx
+d_k$. Without rescaling, logits grow like $\sqrt{d_k}$, softmax saturates, and
+its gradient vanishes — which you will *see* if you run the ablation below.
+Dividing by $\sqrt{d_k}$ restores unit-scale logits and healthy gradients.
+
+### The softmax Jacobian (the one derivative people skip)
+
+For a single row, let $s = \text{softmax}(z)$ with $s_i = e^{z_i} / \sum_k
+e^{z_k}$. Its Jacobian is
+
+$$
+\frac{\partial s_i}{\partial z_j} = s_i(\delta_{ij} - s_j),
+\qquad \delta_{ij} = \begin{cases}1 & i=j\\ 0 & i \ne j.\end{cases}
+$$
+
+In vector form, if an upstream gradient $g = \partial \mathcal{L} / \partial s$
+arrives, the gradient flowing back to the logits is
+
+$$
+\frac{\partial \mathcal{L}}{\partial z} = s \odot \big(g - (s^\top g)\,\mathbf{1}\big),
+$$
+
+i.e. subtract the $s$-weighted mean of $g$ from $g$, then scale by $s$
+elementwise. This single identity is the crux of the week. Implement it once as
+a well-tested autograd op and every attention variant in Arc 2 inherits a correct
+backward pass.
+
+**Numerical stability.** Always subtract the row-max before exponentiating:
+$\text{softmax}(z) = \text{softmax}(z - \max_j z_j)$. It changes nothing
+mathematically and prevents `exp` overflow. Do this in the forward pass; the
+backward formula above is unaffected.
+
+### The toy task
+
+Pick one alignment task where the *true* attention pattern is known in advance,
+so a heatmap can be checked by eye and by metric:
+
+- **Copy** — output the input sequence unchanged. True alignment is the identity
+  (diagonal) matrix: position $i$ attends to position $i$.
+- **Reverse** — output the input reversed. True alignment is the anti-diagonal.
+
+Use a tiny vocabulary (say 8–16 symbols plus special tokens) and short sequences
+(length 6–12). The point is not language modeling; it's that a correct attention
+layer *must* discover the diagonal/anti-diagonal to solve the task, giving you a
+ground-truth pattern to score against.
+
+## What you're building
+
+A small, self-contained repo: an attention op on your autograd engine, a minimal
+single-head attention module, a synthetic dataset, a training loop, and a
+visualization + gradient-check harness that together form the checkable artifact.
+
+```
+week05-attention-from-scratch/
+├── README.md
+├── pyproject.toml                # or requirements.txt; numpy + matplotlib only
+├── .env.example                  # only if you add any config; no secrets needed
+├── autograd/
+│   ├── __init__.py
+│   ├── tensor.py                 # your Week-1 engine, extended to 2-D tensors
+│   └── ops.py                    # matmul, softmax_rows, masked_fill, exp, etc.
+├── model/
+│   ├── __init__.py
+│   ├── attention.py              # scaled_dot_product_attention + SingleHeadAttention
+│   └── embedding.py              # symbol -> vector lookup (a learnable matrix)
+├── data/
+│   └── toy_tasks.py              # copy / reverse sequence generators + masks
+├── train/
+│   ├── loop.py                   # training loop reusing Week-2 optimizer
+│   └── config.py                 # dataclass of hyperparameters
+├── viz/
+│   └── heatmap.py                # render attention-weight heatmaps to PNG
+├── checks/
+│   └── gradcheck.py              # finite-difference gradient check of the op
+└── tests/
+    ├── test_softmax.py
+    ├── test_attention_shapes.py
+    └── test_gradcheck.py
+```
+
+### Key stub interfaces
+
+Signatures and shells only — the bodies are yours to fill. Do **not** treat these
+as a spec to copy verbatim; treat them as the shape of the solution.
+
+```python
+# autograd/ops.py
+from autograd.tensor import Tensor
+
+def matmul(a: Tensor, b: Tensor) -> Tensor:
+    """Batched/2-D matmul. Forward: a @ b.
+    Backward: dA = dOut @ b.T, dB = a.T @ dOut (mind the transposes)."""
+    ...
+
+def softmax_rows(z: Tensor) -> Tensor:
+    """Row-wise softmax with max-subtraction for stability.
+    Backward implements s * (g - sum(s*g, axis=-1, keepdims=True))."""
+    ...  # TODO: this is the load-bearing op — test it first
+
+def masked_fill(z: Tensor, mask: "BoolArray", value: float) -> Tensor:
+    """Set z to `value` where mask is True (e.g. -inf before softmax).
+    Backward: zero the gradient at masked positions."""
+    ...
+```
+
+```python
+# model/attention.py
+from dataclasses import dataclass
+from autograd.tensor import Tensor
+
+def scaled_dot_product_attention(
+    q: Tensor, k: Tensor, v: Tensor, mask=None
+) -> tuple[Tensor, Tensor]:
+    """Return (output, attention_weights).
+    scores = (q @ k.T) / sqrt(d_k); optionally masked; A = softmax_rows(scores);
+    out = A @ v. Keep A around — the artifact needs it."""
+    ...
+
+@dataclass
+class SingleHeadAttention:
+    d_model: int
+    d_k: int
+    d_v: int
+    # weight tensors W_q, W_k, W_v (and optional W_o) initialized in __post_init__
+
+    def __call__(self, x: Tensor, mask=None) -> tuple[Tensor, Tensor]:
+        """Project x -> q,k,v; call scaled_dot_product_attention; return
+        (projected_output, attention_weights)."""
+        ...
+```
+
+```python
+# data/toy_tasks.py
+def make_batch(task: str, batch: int, seq_len: int, vocab: int, seed: int):
+    """task in {"copy", "reverse"}. Return (inputs, targets, true_alignment)
+    where true_alignment is the ground-truth attention pattern (identity or
+    anti-identity) used to score the learned heatmap."""
+    ...
+```
+
+```python
+# checks/gradcheck.py
+def finite_difference_grad(f, x, eps: float = 1e-4):
+    """Central-difference estimate of d f / d x for scalar-valued f."""
+    ...
+
+def check_attention_gradients(atol: float = 1e-4) -> dict:
+    """Compare autograd gradients of the attention op to finite differences on a
+    few random small inputs. Return max abs/rel error per input tensor."""
+    ...
+```
+
+## How to build it (milestones)
+
+Work in this order — each milestone is independently testable, and the softmax
+op is deliberately first because everything downstream depends on it.
+
+- **Milestone 0 — Tensor engine to 2‑D.** Extend your Week‑1 `Tensor` so it
+  holds a small `numpy` array (not just a scalar), tracks a `grad`, and records a
+  backward closure per op. Get `add`, `mul`, and `matmul` working with correct
+  broadcasting and a topological `backward()`. Confirm against finite differences
+  before moving on. If your Week‑1 engine was already tensor-valued, this is a
+  quick audit.
+- **Milestone 1 — Softmax op.** Implement `softmax_rows` with max-subtraction in
+  the forward pass and the Jacobian identity above in the backward pass. Unit-test
+  the backward against finite differences on random rows; this is the single
+  op most likely to hide a sign error.
+- **Milestone 2 — The attention function.** Compose `matmul`, the $\sqrt{d_k}$
+  scale, optional `masked_fill`, `softmax_rows`, and a final `matmul` into
+  `scaled_dot_product_attention`. Verify output/weight *shapes* and that each row
+  of the returned weights sums to 1.
+- **Milestone 3 — Single-head module + embeddings.** Add learnable $W_q, W_k,
+  W_v$ (and an optional output projection) and a symbol-embedding matrix. Wire a
+  forward pass for a batch.
+- **Milestone 4 — Data + training loop.** Generate copy/reverse batches, define a
+  cross-entropy loss over output positions, and fit with your Week‑2 optimizer.
+  Watch loss drop to near zero on this toy task — if it plateaus high, suspect the
+  softmax backward or a transpose in `matmul`.
+- **Milestone 5 — The artifact.** Render attention heatmaps and score them
+  against the known true alignment; run the gradient check and the scaling
+  ablation. See the next section.
+
+A note on effort: budget **~15–20 hours**. The bulk is Milestones 0–1 (getting
+tensor autograd and the softmax Jacobian exactly right); once those are solid the
+rest is assembly.
+
+## The checkable artifact: alignment heatmaps + gradient check
+
+The abstract claims two things — heatmaps that *match the task's true alignment*,
+and gradients *traced by hand* (i.e. correct without a framework). The artifact
+demonstrates both, plus one ablation that explains the $\sqrt{d_k}$ scale.
+
+**1. Alignment heatmap (qualitative + quantitative).**
+After training on the copy task, extract the learned attention-weight matrix $A$
+for held-out sequences and render it with `viz/heatmap.py`. Expected shape of
+result: a bright diagonal (copy) or anti-diagonal (reverse) that visually matches
+`true_alignment`. Quantify the match so it isn't just eyeballed — report **mean
+attention mass on the correct cell**,
+
+$$
+\text{alignment score} = \frac{1}{n_q}\sum_{i=1}^{n_q} A_{i,\, \pi(i)},
+$$
+
+where $\pi(i)$ is the ground-truth target position for query $i$ ($\pi(i)=i$ for
+copy, $\pi(i)=n_q-1-i$ for reverse). A well-trained single head should push this
+toward $\approx 1.0$; report the mean and spread across a batch of held-out
+sequences alongside the PNG.
+
+**2. Gradient check (the "traced by hand" claim).**
+Run `check_attention_gradients`. Expected shape of result: a small table of
+max absolute/relative error between your autograd gradients and central finite
+differences for $Q, K, V$ (and the projection weights), all below a stated
+tolerance (e.g. `atol = 1e-4` with `eps = 1e-4`). Passing this is the concrete
+evidence that every gradient is yours and correct.
+
+**3. Scaling ablation (explains a design choice).**
+Train (or just measure gradient norms for) the attention op **with** and
+**without** the $1/\sqrt{d_k}$ factor, sweeping $d_k$. Expected shape of result:
+a short table or plot showing that unscaled logits grow with $d_k$, softmax
+saturates, and the gradient w.r.t. $Q$ shrinks toward zero — while the scaled
+version keeps gradient magnitude roughly constant. This turns the earlier
+variance argument into a measured curve.
+
+Record all three in the README's results section (a couple of PNGs and two small
+tables). That report is what demonstrates the week's claims.
+
+## How to run and test it
+
+Keep the toolchain minimal — `numpy` for arrays, `matplotlib` for the heatmap,
+`pytest` for the checks. No GPU, no network, no external model.
+
+```bash
+# set up (example with uv; pip works identically)
+uv venv && uv pip install numpy matplotlib pytest
+
+# fit the toy task and dump heatmaps + metrics
+python -m train.loop --task copy --seq-len 8 --epochs 200
+
+# the artifact: gradient check + alignment score + scaling ablation
+pytest -q                        # includes tests/test_gradcheck.py
+python -m checks.gradcheck       # prints the error table
+python -m viz.heatmap --task copy --out results/copy_attn.png
+```
+
+**Tests to write:**
+
+- `test_softmax.py` — forward sums to 1 per row; backward matches finite
+  differences; max-subtraction leaves output unchanged.
+- `test_attention_shapes.py` — output is $n_q \times d_v$, weights are $n_q \times
+  n_k$, rows sum to 1, a causal mask zeros the upper triangle.
+- `test_gradcheck.py` — end-to-end gradient check of the attention op under
+  tolerance; fails loudly on a deliberately corrupted backward (a good sanity
+  test of the test).
+
+## Security & hygiene
+
+This week runs entirely on synthetic, local data with no model output executed,
+no secrets, and no network service — so the surface is small. Still keep the good
+habits that later weeks need: commit a `.env.example` rather than any real
+`.env`, keep dataset generation deterministic via an explicit `seed`, and don't
+`eval`/`exec` any generated content. Pin dependency versions so the gradient-check
+tolerances remain reproducible.
+
+## Stretch goals (optional)
+
+- Add a **causal mask** and confirm attention becomes strictly lower-triangular —
+  a free head start on Week 7's decoder block.
+- Swaps: replace dot-product scoring with **additive (Bahdanau) attention** and
+  compare the learned alignments — a good intuition pump for what the scaling term
+  buys you.
+- Visualize attention **evolving over training** (a heatmap per epoch) to watch
+  the diagonal sharpen.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The task is toy-scale by design (tiny vocab, short
+  sequences, a single head), and the whole thing trains in seconds to minutes on
+  a laptop.
+- **Cost:** \$0. No hosted LLM API, no cloud GPU, no paid services.
+- **Subscriptions / Docker:** none required. Docker is optional for a reproducible
+  environment but unnecessary for this week's `numpy` + `matplotlib` stack.

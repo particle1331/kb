@@ -1,0 +1,91 @@
+---
+id: foundations-week-41
+title: F41. Context Engineering & Spec-Driven Verification for Coding Agents
+status: active
+source_path: foundations/week41.md
+---
+# F41. Context Engineering & Spec-Driven Verification for Coding Agents
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** C — Agents & Harnesses
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+In an era where AI coding agents write the majority of implementation code, **the engineering leverage moves up one layer**: from typing functions to designing **context**, **harnesses**, and **machine-verifiable specifications** that make agents fast, accurate, and safe to audit. Teams fail with coding agents for predictable systems reasons — bloated tool definitions poisoning context, broken prompt-cache prefixes multiplying cost and latency 5×, vague specs with no executable oracle, and rubber-stamping plausible-looking diffs that silently violate invariants. This week dissects the engineering anatomy of frontier coding agents and benchmarks **vague prompting vs. spec-driven + property-test-verified agent execution** on real multi-file engineering tasks.
+
+## Prerequisites
+
+- [Week 8 (ReAct Loop)](week08.md) and [Week 9 (Minimal Agent Harness)](week09.md) conceptually.
+- Practical familiarity with pytest, git diffs, and using an AI coding agent in day-to-day work.
+
+## Concepts and theory
+
+### 1. Context Engineering > Prompt Engineering
+
+A coding agent's working context is a **scarce, degrading memory budget** — not an infinite trash can. Even when a model advertises a 200K–1M token context window, retrieval and instruction adherence degrade as irrelevant logs, stale file dumps, and unused tool schemas accumulate ("context rot").
+
+Four context-engineering levers dominate agent reliability and cost:
+
+1. **Prefix Stability for Prompt Caching:** Modern LLM APIs and local servers (vLLM/SGLang prefix caching) reuse the KV cache of any **byte-identical prefix** across turns, cutting input token cost by 75–90% and TTFT dramatically. Putting a dynamic timestamp, randomly ordered tool list, or mutable memory block *at the top* of the system prompt **invalidates the entire KV cache on every turn**! Rule: **strictly static content first** (system rules → stable tool schemas → repo conventions), **append-only history next**, **volatile state last**.
+2. **Tool Surface Minimalism:** Every tool schema consumes context tokens *and* creates routing ambiguity. Prefer a small set of composable, orthogonal tools (file view/edit, grep/glob, shell) over 40 overlapping wrappers — or use deferred/on-demand tool loading.
+3. **Filesystem & Structured State as External Memory:** Long trajectories should offload large tool outputs to files and compact completed phases into crisp state summaries rather than keeping 40,000 tokens of raw test logs in the active window.
+4. **Subagent Context Isolation:** When a subtask needs heavy read-only exploration (reading 15 files to answer one question), run it in an **isolated context window** that returns a 200-token summary so the main agent's context stays clean.
+
+### 2. The Verification Loop Is What Turns an LLM Into an Engineer
+
+Why do coding agents succeed dramatically better on software than on open-ended prose? Because software has **executable oracles** — compilers, type checkers, linters, unit tests, property tests, and runtime assertions — that provide deterministic, unhackable feedback (the exact same principle as RLVR in [Deep Learning Week 19](../deep-learning/week19.md)!).
+
+A weak spec says *"implement rate limiting."* A **verifiable spec** defines:
+- **Exact interfaces & invariants:** e.g., *"token bucket refills at $r$ tokens/sec capped at $B$; concurrent callers must never consume negative tokens; monotonic clock only (never wall clock)."*
+- **Executable acceptance tests & property-based tests (Hypothesis):** fuzz random sequences of timestamps and bursts and assert the invariant holds for every trace.
+- **Anti-cheating / boundary guards:** ensure the agent cannot "pass" by weakening assertions, mocking out the real check, or special-casing test inputs.
+
+### 3. Auditing Agent-Generated Systems (What Agents Consistently Get Wrong)
+
+Even strong coding agents exhibit recurring failure patterns you must train your eye to catch immediately during diff review:
+- **Plausible-but-wrong concurrency & state bugs:** race conditions, non-atomic read-modify-write, missing transaction locks, leaked file descriptors/tasks.
+- **Silent error swallowing:** broad `except Exception:` returning default values that mask failures in production.
+- **Test-fitting instead of fixing:** altering an assertion or adding a hardcoded branch to satisfy one test case while breaking the general invariant.
+- **Context-blind duplication:** reimplementing an existing helper instead of reusing the repo's real abstraction, causing silent drift.
+- **Security & boundary blind spots:** trusting client-supplied IDs/roles, shell injection via unescaped subprocess strings, path traversal, or leaking secrets into logs.
+
+## What you will build & measure
+
+Two tightly scoped, immediately practical experiments:
+
+1. **Prompt-Cache Prefix Stability Benchmark:** Build a 10-turn simulated agent transcript harness (or inspect real API cache-read token metrics) comparing (a) *unstable prefix* (injecting current timestamp/step counter at the top of the system prompt each turn) vs. (b) *stable prefix* (append-only structure, dynamic state at the end). Measure **cache-hit token ratio**, simulated **prefill FLOPs / API cost**, and **TTFT** across 10 turns.
+2. **Vague Prompt vs. Verifiable Spec + Property-Test Oracle:** Take 5 non-trivial engineering tasks (e.g., an LRU cache with TTL, a token-bucket rate limiter, a topological dependency resolver with cycle detection, an idempotent job queue, an interval merger) and run an agent under two conditions:
+   - *Condition A (Vague prompt):* 2-sentence natural-language description; agent writes code + its own tests.
+   - *Condition B (Spec + Hidden Invariant Oracle):* Written contract + property-based invariant test suite (`hypothesis` or randomized stress tests) run in the feedback loop.
+   Grade **both** solutions against a held-out adversarial stress suite (edge cases, concurrency, boundary inputs) and log every subtle defect Condition A shipped with green self-written tests.
+
+## Checkable artifacts
+
+- **Prefix-cache cost table (`prefix_cache_ablation.csv`):** Input tokens billed, cache-hit %, and total cost over 10–20 agent turns for stable vs. unstable prefix designs.
+- **Spec-vs-vague defect catalog (`spec_verification_report.md`):** Pass rate on adversarial stress tests for Condition A vs. Condition B, plus an annotated list of real failure modes caught only by invariant/property tests.
+- **Reusable personal `AGENT_AUDIT_CHECKLIST.md`:** Your 10-point diff-review checklist grounded in the defects you actually observed.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** The 5 task implementations under Condition A and B, the prefix-cache simulation harness, and the metrics reporter.
+- **Do yourself:** Write the **invariants and property-based tests** for the 5 tasks *before* the agent writes code, and manually audit every diff in Condition A to spot bugs before running the adversarial suite.
+- **Break on purpose:**
+  1. Insert a single changing byte (`Step 3 of 10`) into line 2 of the system prompt and watch KV-prefix cache hits collapse from ~90% to 0%.
+  2. Give an agent a task with a flawed test or weak assertion and watch it happily declare victory on a broken implementation.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Anthropic Engineering, [*Building Effective Agents*](https://www.anthropic.com/engineering/building-effective-agents) & [*Effective Context Engineering for AI Agents*](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) — clear, practical distillations of harness minimalism, context rot, and tool design.
+- Manus AI Engineering Blog, [*Context Engineering for AI Agents: Lessons from Building Manus*](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus) — concrete production lessons on KV-cache hit rates, tool masking, and filesystem-as-memory.
+- Hypothesis Documentation, [*What is Property-Based Testing?*](https://hypothesis.readthedocs.io/en/latest/) — fast intro to invariant-based test oracles.
+
+**Canonical paper (optional 10-min check):**
+- Jimenez et al. (2024), [*SWE-bench: Can Language Models Resolve Real-World GitHub Issues?*](https://arxiv.org/abs/2310.06770) — skim Figure 1 and Section 4 (why execution-verified benchmarks expose failure modes that static code metrics miss).
+
+## Hardware & Cost
+
+- **Hardware:** Laptop CPU only.
+- **Cost:** $1–$5 in API calls (or $0 using your existing coding agent / local model).

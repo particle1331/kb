@@ -1,0 +1,403 @@
+---
+id: enterprise-ai-week-04
+title: EAI04. Network-Isolated Deployment
+status: active
+source_path: enterprise-ai/week04.md
+---
+# EAI04. Network-Isolated Deployment
+
+- **Course:** [Enterprise AI Engineering](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+"We can't send data to OpenAI" is an infrastructure requirement with a specific,
+checkable shape, not a policy statement. This week deploys a self-hosted or
+private-endpoint LLM inside a network-isolated environment with no internet
+egress, backed by a private model registry. Egress monitoring during a full
+request cycle confirms zero external calls are made. The result is a checkable,
+monitored proof of network isolation rather than a claim in a compliance
+questionnaire.
+
+The mindset shift this week is that a compliance sentence — "customer data never
+leaves our boundary" — is only worth what you can *observe*. So the deliverable
+is not a diagram promising isolation; it is a packet-level (or flow-level) capture
+of a real request, taken from a network where egress is denied by default, showing
+that the model answered without a single byte leaving to the public internet. You
+build the isolated environment, then you instrument it to prove itself.
+
+## Prerequisites
+
+- **Service basics:** you are comfortable standing up a service in Docker and
+  wiring a small LLM-backed request path. No prior guide is required; this one is
+  self-contained.
+- **Networking literacy at a "can read a subnet/route table" level:** you should
+  recognize CIDR ranges, the difference between a public and private IP, what a
+  default route (`0.0.0.0/0`) does, and roughly what a DNS lookup resolves. You do
+  *not* need to be a network engineer — the guide builds the concepts you need.
+- **One cloud account (Azure or AWS)** if you take the private-endpoint path, *or*
+  nothing but Docker if you take the fully-local $0 path (both are first-class here;
+  see the two tracks below).
+- Comfort with an IaC tool at a beginner level — Terraform or Bicep/CloudFormation.
+  You'll write *skeletons*, not a production module, so "can read HCL" is enough.
+
+## The one idea: isolation is a property you can capture, not assert
+
+Enterprise buyers in regulated industries (health, finance, defense, gov) don't
+accept "we promise not to send your data to a third-party API." They accept a
+*network topology* in which sending it is not possible, plus *evidence* that a real
+request obeyed that topology. Two words carry the whole week:
+
+- **Deny-by-default egress.** The environment has **no route to the public
+  internet** for the workload. Not "we configured the app to only call internal
+  services" — the *network itself* drops or has no path for outbound traffic to
+  `0.0.0.0/0`. Anything the model needs (weights, a private inference endpoint) is
+  reached over a **private** path that never traverses the public internet.
+- **Monitored proof.** During one full request → inference → response cycle you
+  capture the workload's outbound traffic and show the set of external destinations
+  is **empty**. That capture, plus the deny-by-default config that produced it, *is*
+  the artifact.
+
+Everything else — private endpoints, PrivateLink, a private model registry — exists
+to make those two things simultaneously true: the model still works, and yet there
+is nowhere for data to leak to.
+
+### Why "we can't send data to OpenAI" is a checkable infra requirement
+
+Restated as infrastructure, the policy decomposes into claims you can each test:
+
+1. The workload's subnet has **no default route to an internet/NAT gateway** (or
+   the gateway is explicitly absent). → inspect the route table.
+2. Any model inference is reached via a **private endpoint / PrivateLink** with a
+   private IP, resolved by **private DNS**, never a public FQDN. → resolve the
+   endpoint's name and confirm it returns a private address.
+3. A **deny-by-default egress rule** (security group / NSG / firewall policy) drops
+   outbound to everything except an explicit private allow-list. → read the rules.
+4. A **live request** produces a correct answer while a traffic capture shows **zero
+   packets to any public IP**. → the capture in the checkable artifact.
+
+A policy sentence is unfalsifiable; those four are each pass/fail. That reframing is
+the transferable skill.
+
+## Two tracks (pick one; both satisfy the artifact)
+
+The abstract deliberately says "self-hosted **or** private-endpoint." Choose the
+track that matches what you want to demonstrate. The **checkable artifact is
+identical** either way.
+
+- **Track L — Fully local, $0, zero-egress (recommended default).** Run a small
+  open-weights model (e.g. a 1–3B instruct model via a local runtime) in a Docker
+  network created with **no gateway**, so containers physically cannot reach the
+  internet. The model weights are pre-staged into a **local private registry**
+  (an OCI registry or a local model store) *before* egress is cut. This is the
+  cleanest, cheapest way to *prove* isolation and it costs nothing. Take this track
+  unless you specifically need cloud experience on your portfolio.
+- **Track C — Cloud private endpoint (Azure *or* AWS).** Deploy the workload into a
+  private subnet with **no public IP and no NAT/internet gateway**, and reach a
+  managed model over a **private endpoint**:
+  - *Azure:* Azure OpenAI (or a container app hosting a small model) exposed to your
+    VNet via **Azure Private Link / Private Endpoint**, with **private DNS zones**.
+  - *AWS:* Bedrock (or a small model on an instance) reached via a **VPC Interface
+    Endpoint (AWS PrivateLink)**, with the VPC's route table carrying **no**
+    `0.0.0.0/0` → IGW route.
+  Scope this to the **absolute minimum** resources and **tear it down the same day**
+  (see the cost section) so it stays inside the course's under-$50 budget.
+
+> Whichever you pick, the *organization* below is the same: an app you build, an IaC
+> skeleton describing the isolated network, a private model-registry interface, and
+> a monitor that captures the proof.
+
+## What you're building & how it's organized
+
+A small request/response service that answers a prompt using a model it obtained
+from a **private** source, deployed into a network where **egress is denied by
+default**, plus the tooling to **prove** no external call happened. Toy scale — one
+service, a tiny model, a handful of IaC files. Nothing below is provided; build each
+file from the stubs and milestones.
+
+```
+week04/
+├── README.md
+├── pyproject.toml
+├── .env.example              # names of endpoints/registry; NEVER a real .env
+├── docker-compose.yml        # app + (local) private registry on an egress-less network
+├── src/
+│   └── netiso_week04/
+│       ├── __init__.py
+│       ├── app.py             # /infer endpoint: prompt -> model -> response
+│       ├── registry.py        # ModelRegistry protocol + local/private impls
+│       ├── model_client.py    # talks ONLY to the private inference endpoint
+│       └── config.py          # loads endpoint/registry config from env (no secrets in code)
+├── infra/
+│   ├── network.tf             # SKELETON: private subnet, no IGW/NAT, deny-by-default egress
+│   ├── private_endpoint.tf    # SKELETON: Private Link / PrivateLink + private DNS
+│   └── README.md              # which track, how to apply, how to DESTROY
+├── monitor/
+│   ├── capture.sh             # start a traffic capture around one request cycle
+│   └── check_egress.py        # parse capture -> assert zero public destinations
+├── docs/
+│   └── network-diagram.md     # the isolation topology (mermaid), referenced below
+└── tests/
+    ├── test_registry.py
+    └── test_egress_rules.py    # asserts the config is deny-by-default (unit-level)
+```
+
+### The isolation topology (fill this diagram in for your track)
+
+A stub network diagram — replace the `...` with your actual resources. This is the
+"promise" the capture must then confirm.
+
+```mermaid
+flowchart LR
+    subgraph private["Private / egress-denied network"]
+        app["Inference app (no public IP)"]
+        reg["Private model registry"]
+        pe["Private inference endpoint\n(Private Link / local runtime)"]
+        app --> pe
+        app --> reg
+    end
+    internet(["Public internet"])
+    app -. "DENIED by default egress" .-x internet
+    pe -.->|"private path only"| model["Model weights / managed model"]
+    %% ... TODO: add DNS resolver, monitor sidecar, and your track's specifics
+```
+
+### Stub interfaces
+
+Signatures and docstrings only — bodies left as `...`/`# TODO`. Do not paste a
+finished implementation; the point is to build these under the isolation constraint.
+
+```python
+from typing import Protocol
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class ModelArtifact:
+    name: str
+    digest: str          # content hash; verify integrity after pulling
+    local_path: str      # where the weights live once staged, inside the boundary
+
+class ModelRegistry(Protocol):
+    """A source of model weights that lives INSIDE the network boundary.
+
+    The whole reason this exists: pulling a model from a public hub is an egress
+    event. A private registry lets you stage weights once (out of band) and then
+    serve them with the internet cut off.
+    """
+    def pull(self, name: str) -> ModelArtifact:
+        """Fetch weights from the private registry ONLY. Must never reach a public
+        URL. Verify `digest` after fetching; raise on mismatch."""
+        ...
+
+    def list_available(self) -> list[str]:
+        ...
+```
+
+```python
+class ModelClient:
+    """Talks to the private inference endpoint and nothing else."""
+    def __init__(self, endpoint: str) -> None:
+        """`endpoint` must resolve to a PRIVATE address (private DNS / local
+        runtime). Refuse to initialize if it resolves to a public IP."""
+        ...  # TODO: resolve endpoint; assert private; store client
+
+    def infer(self, prompt: str) -> str:
+        """One request to the private endpoint. No fallback to a public API — a
+        failure here must fail closed, never silently egress."""
+        ...
+```
+
+```python
+# monitor/check_egress.py
+def public_destinations(capture_path: str, allowlist_cidrs: list[str]) -> list[str]:
+    """Parse a pcap/flow log; return every DISTINCT destination IP that is public
+    (i.e. routable on the internet) and NOT within `allowlist_cidrs`.
+
+    The artifact passes iff this returns an empty list for a real request cycle.
+    """
+    ...  # TODO: iterate packets -> collect dst IPs -> drop private/allowlisted -> dedupe
+```
+
+### IaC skeleton (illustrative — not a working module)
+
+Enough shape to see the deny-by-default intent; the `...`/`# TODO`s are yours to
+complete for your chosen cloud. **Never commit real IDs, secrets, or a backend with
+credentials.**
+
+```hcl
+# infra/network.tf  — Track C, provider-neutral pseudocode
+resource "cloud_subnet" "private" {
+  cidr_block           = "10.0.1.0/24"
+  map_public_ip        = false          # no public IPs on the workload
+  # ... no route to an internet/NAT gateway is added on purpose
+}
+
+resource "cloud_route_table" "private" {
+  # DELIBERATELY no 0.0.0.0/0 -> internet_gateway route.
+  # ... TODO: add ONLY private routes (endpoints, VNet/VPC-local)
+}
+
+resource "cloud_egress_policy" "deny_by_default" {
+  default_action = "DENY"               # deny-by-default egress
+  # ... TODO: allow ONLY the private endpoint CIDR / registry, nothing else
+}
+```
+
+```hcl
+# infra/private_endpoint.tf — reach the model over a private path
+resource "cloud_private_endpoint" "model" {
+  # Azure: Private Endpoint -> Azure OpenAI; AWS: Interface VPC Endpoint -> Bedrock
+  subnet_id      = cloud_subnet.private.id
+  private_dns    = true                 # resolve the model's name to a PRIVATE IP
+  # ... TODO: least-privilege IAM/role so the endpoint can ONLY call the model
+}
+```
+
+## How to build it — milestones
+
+1. **Choose your track** (L or C) and sketch the topology in
+   `docs/network-diagram.md`. Write down, in words, the four checkable claims from
+   the section above for *your* setup. This is your test plan.
+2. **Stage the model into a private registry — while you still have egress.** Pull
+   the small model once, push it to a local OCI registry (Track L) or your private
+   store, and record its digest. After this step, everything else runs with the
+   internet cut.
+3. **Build the app + client.** Implement `/infer` so it pulls from `ModelRegistry`
+   and calls `ModelClient` against the private endpoint only. Add the "refuse if the
+   endpoint resolves to a public IP" guard — fail closed.
+4. **Cut egress.**
+   - *Track L:* create the Docker network with **no gateway** (an
+     `internal: true` network in `docker-compose.yml`), so containers have no route
+     out. Verify a container cannot `curl` any public host.
+   - *Track C:* `apply` the IaC so the private subnet has **no NAT/IGW route** and a
+     **deny-by-default** egress policy; confirm the instance has no public IP.
+5. **Confirm the model still answers.** Send a real prompt end-to-end. If it works
+   *and* there's no egress path, you've built the hard part.
+6. **Instrument the proof.** Wire `monitor/capture.sh` to capture the workload's
+   outbound traffic for the duration of one request, and `check_egress.py` to reduce
+   that capture to "public destinations outside the allow-list."
+7. **Produce the artifact.** Run the full cycle under capture; save the capture and
+   the checker's output to `results/` and summarize it in this README.
+8. **(Track C) Tear down immediately** with your IaC destroy command; confirm in the
+   console that nothing bills overnight.
+
+## Checkable artifact — Egress monitor report
+
+The artifact is a **monitored proof that one full request cycle made zero external
+calls**, produced from a deny-by-default environment. It has three parts; all three
+must agree.
+
+**A. Deny-by-default configuration evidence.** A short capture of the *config*, not
+just a claim:
+- Track L: the `docker-compose.yml` network marked internal/gateway-less, plus a
+  demonstration that a shell inside the app container **cannot** reach a public host
+  (a `curl`/DNS attempt that times out or is refused).
+- Track C: the route table showing **no** `0.0.0.0/0` → internet route, the egress
+  policy showing `default = DENY`, and the workload showing **no public IP**.
+
+**B. A successful, real request.** The `/infer` endpoint returns a correct answer
+for a genuine prompt — proving the model is actually reachable over the private
+path, so an empty egress capture means "isolated," not "broken/unplugged."
+
+**C. Zero-egress traffic capture.** A packet/flow capture taken **around that same
+request**, reduced by `check_egress.py` to the set of public destinations contacted.
+
+- *Methodology:* start the capture, issue exactly one `/infer` request, stop the
+  capture. Classify every outbound destination IP as private (RFC 1918 / your
+  endpoint CIDR / allow-list) or public. The private inference path and registry are
+  expected and allow-listed; **anything public is a failure.**
+- *Expected shape of result:* a table/summary like the one below, with the
+  public-destination count equal to **0**. Save the raw capture and the checker
+  output to `results/`.
+
+| observed during one `/infer` cycle | expected |
+| --- | --- |
+| request succeeded (correct answer) | yes |
+| distinct outbound destinations | only private/allow-listed |
+| **public destinations (outside allow-list)** | **0** |
+| DNS lookups resolving to public IPs | 0 |
+
+The headline line is the bolded one: **zero public destinations while a real request
+succeeds.** A control run — temporarily allowing egress and pointing the client at a
+public API — should make that count jump above zero, proving your monitor actually
+detects leaks rather than always reporting success.
+
+## How to run, test & monitor
+
+```bash
+# from within courses/enterprise-ai/week04/
+uv sync                                   # or: pip install -e .
+cp .env.example .env                      # fill in endpoint/registry names — no secrets
+
+# Track L (local, $0):
+docker compose up -d                      # app + private registry on an egress-less network
+# Track C (cloud): apply your IaC first, then run the app in the private subnet.
+
+# capture the proof around a single request
+./monitor/capture.sh &                    # start capture
+curl -s localhost:8000/infer -d '{"prompt":"hello"}'   # one real request
+# stop capture (per the script), then:
+uv run python monitor/check_egress.py results/capture.pcap   # must print: 0 public destinations
+
+uv run pytest
+```
+
+What the tests assert (mechanism, not just "it ran"):
+
+- `test_egress_rules.py`: parses your compose/IaC config and asserts it is
+  **deny-by-default** — the network has no gateway/`0.0.0.0/0` route and the egress
+  policy's default action is DENY. This catches a regression where someone "just
+  adds a NAT gateway to make it work."
+- `test_registry.py`: `pull()` verifies the artifact **digest** and raises on
+  mismatch or tampering; `list_available()` only ever references the private
+  registry, never a public hub URL.
+- A monitor unit test feeds `check_egress.py` a **synthetic** capture containing one
+  public IP and asserts it is reported — so an all-clear result on the real run is
+  trustworthy, not vacuous.
+
+### Security practices this week bakes in
+
+- **Deny-by-default egress** and **no public IP** on the workload — isolation comes
+  from the network, not from the app being polite.
+- **Private endpoints / PrivateLink + private DNS** so the model is reached without
+  ever resolving or routing to a public address.
+- **Least-privilege IAM** on any cloud role: the workload/endpoint can call *only*
+  the one model resource, nothing else.
+- **No secrets committed.** Endpoint names and registry addresses live in `.env`;
+  commit only `.env.example`. Never commit cloud credentials, connection strings, or
+  an IaC state backend with secrets.
+- **Fail closed.** The client has **no public fallback** — an inference failure
+  errors out rather than silently retrying against a public API.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. The deployment/networking is the subject; keep the model
+  small enough to run on CPU (Track L) or on a modest cloud VM (Track C). No GPU
+  required.
+- **Cost:**
+  - *Track L (recommended):* **$0** — everything runs in local Docker with no cloud
+    resources.
+  - *Track C:* small and short-lived. A private endpoint plus a tiny VM/managed-model
+    allowance for a few hours is a few dollars at most — **provided you tear it down
+    the same day.** Idle private endpoints and gateways bill hourly, so the risk to
+    the course's **under-$50** budget is *forgetting to destroy*, not the per-hour
+    rate. `destroy` your IaC and confirm in the console before you stop for the day.
+- **Subscriptions / secrets:** none required for Track L. Track C needs **one** cloud
+  account (Azure *or* AWS — Azure Private Link + Azure OpenAI, or AWS PrivateLink +
+  Bedrock; either satisfies the artifact). Keep a committed `.env.example` and never
+  commit a real `.env` or any cloud credential.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Local Docker network / cloud private-endpoint IaC scaffolding and egress packet-capture script.
+- **Inspect or write yourself:** Zero-egress network policy (`internal: true` Docker bridge or VPC/VNet private endpoint + deny-all outbound NSG/SG) and active egress verification proving 0 external DNS/TCP packets during a full inference cycle.
+- **Break on purpose:** Trigger a Hugging Face download or telemetry ping inside the isolated container — verify the network boundary blocks it deterministically instead of silently calling out to the public internet.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Azure Architecture Center, [*Private Link + Azure OpenAI Network Isolation*](https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/network) (or AWS PrivateLink + Bedrock docs).
+- Docker Networking Docs, *Internal Networks & Egress Filtering*.
+
+**Canonical paper / spec (optional 10-min check):**
+- NIST SP 800-207 (*Zero Trust Architecture*) — skim Section 2.

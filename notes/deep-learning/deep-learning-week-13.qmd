@@ -1,0 +1,328 @@
+---
+id: deep-learning-week-13
+title: DL13. Supervised Fine-Tuning (SFT)
+status: active
+source_path: deep-learning/week13.md
+---
+# DL13. Supervised Fine-Tuning (SFT)
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 4 — Post-Training
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Supervised fine-tuning is the first and cheapest alignment step — it teaches a
+pretrained model *format and behavior*, not new knowledge — and this week makes
+concrete exactly what that means at the loss-masking level. You build an SFT
+pipeline on a small instruction dataset starting from your Arc 3 pretrained
+checkpoint, masking the loss on prompt tokens so the model only learns to
+produce responses, and you compare generations before and after fine-tuning on
+held-out instructions. Before/after response samples plus a measured comparison
+of prompt-masked versus unmasked training show that loss masking is not a minor
+implementation detail but a determining factor in output quality. SFT emerges as
+the first, cheapest lever in the alignment pipeline that Weeks 14–16 build on.
+
+## Prerequisites
+
+- **Week 12 (A Pretraining Eval Harness)** — conceptually, your starting point
+  is the Arc 3 pretrained checkpoint that cleared that harness (held-out
+  perplexity + a couple of few-shot tasks). Any small open checkpoint works
+  too if you want faster iteration.
+- **Foundations Week 3 (Tokenization)** — reuse a tokenizer with a recorded version;
+  the chat template you build here is defined in terms of its special tokens.
+- **Week 10 (Training Loop Engineering)** — gradient accumulation and
+  mixed-precision from that week carry over directly; SFT is a training loop
+  with a different loss mask, not a new optimizer.
+- **Comfort with cross-entropy language-model loss** and the idea that a
+  causal LM predicts token $t{+}1$ from tokens $\le t$.
+
+## What SFT actually changes
+
+A pretrained model has learned $p_\theta(x_t \mid x_{<t})$ over a raw corpus:
+it continues text. It does not know that a turn like `"What is 2+2?"` should be
+*answered* rather than *continued with more questions*. SFT does not inject new
+facts; it reshapes the model's output distribution so that, conditioned on an
+instruction, it emits a well-formed response and then stops.
+
+The mechanism is ordinary maximum-likelihood training on `(prompt, response)`
+pairs — with one crucial twist. The standard causal-LM objective over a packed
+sequence $x_{1:T}$ is
+
+$$
+\mathcal{L}_{\text{LM}}(\theta) = -\frac{1}{T}\sum_{t=1}^{T} \log p_\theta\!\left(x_t \mid x_{<t}\right).
+$$
+
+For SFT you introduce a per-token binary mask $m_t \in \{0,1\}$ that is $0$ on
+prompt (and padding/template) tokens and $1$ on response tokens, and optimize
+only the masked positions:
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta) = -\frac{\sum_{t=1}^{T} m_t \,\log p_\theta\!\left(x_t \mid x_{<t}\right)}{\sum_{t=1}^{T} m_t}.
+$$
+
+Why mask the prompt? Two reasons, and the artifact below measures both:
+
+- **You don't want to train the model to *generate* instructions.** Unmasked,
+  the model spends gradient on predicting the user's prompt tokens — capacity
+  wasted on the one thing the user always supplies.
+- **Normalization by response length** (the denominator $\sum_t m_t$) keeps
+  short-response examples from being drowned out by long ones and vice versa,
+  making the effective loss a per-response-token quantity.
+
+The tokens themselves still attend across the whole sequence (the prompt is
+full context for predicting the response); masking changes *which predictions
+contribute to the loss*, not what the model can see.
+
+> Mental model: pretraining teaches the model *the language*; SFT teaches it
+> *the interface*. You're not adding vocabulary — you're teaching it where its
+> turn begins and ends.
+
+## The chat template
+
+Before masking you need a deterministic, reversible way to serialize a
+conversation into token ids and to recover which spans are "response". Define a
+small template using special tokens from your versioned tokenizer, e.g.
+
+```
+<|user|>\n{instruction}<|end|>\n<|assistant|>\n{response}<|end|>
+```
+
+The response span for masking is everything from just after `<|assistant|>\n`
+up to and including the closing `<|end|>` (train the model to emit the stop
+token — otherwise it never learns to halt). Keep the template in one module so
+tokenization, masking, and generation all agree on it; a template mismatch
+between training and inference is the single most common SFT bug.
+
+Security note: instruction datasets are untrusted text. Treat every example as
+potential prompt-injection content, never `eval`/execute anything from a
+sample, and if you later expose generation over a network, validate and sandbox
+that path separately — this week runs fully local, which sidesteps most of it.
+
+## What you're building
+
+A small, self-contained SFT repo that takes a pretrained checkpoint plus an
+instruction dataset and produces a fine-tuned checkpoint, with the before/after
+and masked/unmasked comparisons baked in as reproducible commands.
+
+```
+sft-from-scratch/
+├── README.md
+├── pyproject.toml
+├── .env.example              # only if you fetch a dataset that needs a token
+├── configs/
+│   └── sft_small.yaml         # checkpoint path, lr, batch, seq len, mask flag
+├── data/
+│   └── .gitkeep               # instruction jsonl lands here (gitignored)
+├── src/
+│   └── sft/
+│       ├── template.py        # chat template + response-span detection
+│       ├── dataset.py         # jsonl -> tokenized, masked examples; packing
+│       ├── collate.py         # pad/pack a batch, build label mask
+│       ├── model.py           # thin adapter over your Arc 3 model + loss
+│       ├── train.py           # training loop (accum + amp from Week 10)
+│       ├── generate.py        # sampling with the template + stop token
+│       └── config.py          # typed config dataclass
+├── scripts/
+│   ├── prepare_data.py        # download/clean a small instruction set
+│   └── compare_masking.py     # runs the ablation, writes report
+└── tests/
+    ├── test_template.py       # round-trip + span alignment
+    └── test_masking.py        # mask counts, no-response-token leakage
+```
+
+### Key stub interfaces
+
+Signatures and shells only — fill in the bodies yourself.
+
+```python
+# src/sft/config.py
+from dataclasses import dataclass
+
+@dataclass
+class SFTConfig:
+    checkpoint_path: str
+    data_path: str
+    max_seq_len: int = 1024
+    lr: float = 1e-5
+    batch_size: int = 8
+    grad_accum_steps: int = 4
+    epochs: int = 3
+    mask_prompt: bool = True      # the ablation switch
+    pack_sequences: bool = True
+    seed: int = 0
+    ...
+```
+
+```python
+# src/sft/template.py
+from dataclasses import dataclass
+
+@dataclass
+class Turn:
+    instruction: str
+    response: str
+
+def render(turn: Turn) -> str:
+    """Serialize a turn into the chat-template string (with special tokens)."""
+    ...
+
+def response_span(token_ids: list[int], tok) -> tuple[int, int]:
+    """Return [start, end) token indices of the response (incl. stop token).
+
+    Must be robust to the assistant marker appearing only once. Raise on a
+    malformed example rather than silently masking everything.
+    """
+    ...  # TODO
+```
+
+```python
+# src/sft/dataset.py
+from collections.abc import Iterator
+
+class SFTExample:
+    input_ids: list[int]
+    labels: list[int]     # == input_ids but -100 where m_t == 0
+
+def build_examples(rows: list[dict], tok, cfg) -> Iterator[SFTExample]:
+    """jsonl rows -> tokenized examples with prompt tokens set to ignore_index.
+
+    When cfg.mask_prompt is False, labels == input_ids everywhere (the
+    unmasked baseline for the ablation).
+    """
+    ...  # TODO: render -> tokenize -> locate response span -> set labels
+```
+
+```python
+# src/sft/model.py
+import torch
+
+IGNORE_INDEX = -100  # positions excluded from the loss
+
+def sft_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Length-normalized cross-entropy over labels != IGNORE_INDEX.
+
+    Shift by one (predict token t+1) before comparing. Return a scalar equal
+    to the masked mean, i.e. sum(loss * m) / sum(m).
+    """
+    ...  # TODO
+```
+
+```python
+# src/sft/train.py
+def train(cfg: "SFTConfig") -> str:
+    """Load checkpoint, fine-tune, return path to the saved SFT checkpoint.
+
+    Reuse Week 10 gradient accumulation + AMP. Log the *masked* loss so the
+    number is comparable across the mask_prompt ablation.
+    """
+    ...
+```
+
+## How to build it (milestones)
+
+1. **Template + round-trip test first.** Implement `render` and
+   `response_span`, and write `test_template.py` so that decoding a rendered
+   example reproduces the original strings and the detected response span
+   exactly covers the response tokens. Nail this before touching training —
+   every later bug traces back here.
+2. **Dataset + label masking.** Turn jsonl rows into `SFTExample`s. In
+   `test_masking.py` assert that (a) no response token is ever `-100`, (b)
+   every prompt/template token *is* `-100` when `mask_prompt=True`, and (c)
+   with `mask_prompt=False` nothing is masked. Add packing (concatenate short
+   examples up to `max_seq_len`, resetting masks at boundaries) once masking is
+   correct.
+3. **Loss + a single overfit step.** Implement `sft_loss` with the shift and
+   the length normalization. Sanity check: fine-tune on *one* example for many
+   steps and confirm the model reproduces that response — if it can't overfit
+   one example, the mask or the shift is wrong.
+4. **Training loop.** Wire in accumulation + AMP from Week 10. Keep the loop
+   boring; the interesting variable is the mask, not the optimizer.
+5. **Generation with the template + stop token.** `generate.py` must wrap the
+   instruction in the same template and stop on `<|end|>`. Reuse this for the
+   before/after samples.
+6. **The ablation script.** `compare_masking.py` runs two identical
+   fine-tunes differing only in `mask_prompt`, from the same seed and
+   checkpoint, and emits the report described below.
+
+## The artifact — before/after samples and a masking ablation
+
+Two deliverables, one qualitative and one quantitative, both starting from the
+identical Arc 3 checkpoint and the identical data.
+
+**Before/after generations.** Hold out a small set (10–20) of instructions the
+model never trained on. Generate a response from (a) the raw pretrained
+checkpoint and (b) the SFT checkpoint, using the same decoding settings. Expect
+the pretrained model to *continue* or ramble (often echoing the instruction
+format or producing more instructions), and the SFT model to *answer* in the
+template's format and stop at the stop token. Present as a side-by-side table.
+
+**Masked vs. unmasked ablation.** Train two runs identical except for
+`mask_prompt`. Report, on the held-out set:
+
+| Run | Prompt masked | Held-out response loss | Stops correctly (%) | Answers instruction (%) |
+| --- | --- | --- | --- | --- |
+| A | yes | *lower* | *higher* | *higher* |
+| B | no  | — | — | — |
+
+- **Held-out response loss** must be computed the *same* way for both runs —
+  masked mean over response tokens only — so the numbers are comparable even
+  though run B trained on everything. Expect run A (masked) to reach lower
+  held-out *response* loss for the same compute, because run B spent gradient
+  modeling prompt tokens.
+- **"Stops correctly"** = fraction of generations that emit `<|end|>` within
+  the length budget. **"Answers instruction"** can be a cheap heuristic or a
+  small manual rubric over the held-out set; keep the judging method fixed
+  across runs.
+
+The expected *shape*: masking wins on all three columns, and the qualitative
+samples make the mechanism visible — the unmasked model is more prone to
+continuing the prompt or failing to stop. That's the whole point of the week:
+loss masking is a determining factor, not a detail.
+
+## How to run and test
+
+```bash
+uv sync                                   # or pip install -e .
+python scripts/prepare_data.py            # small instruction jsonl into data/
+python -m sft.train --config configs/sft_small.yaml
+python -m sft.generate --checkpoint runs/sft/latest --prompt "Summarize photosynthesis."
+python scripts/compare_masking.py --config configs/sft_small.yaml --out report.md
+pytest -q                                 # template round-trip + masking invariants
+```
+
+- Keep `data/` and `runs/` gitignored; never commit dataset files or
+  checkpoints.
+- If your dataset source needs a token, put it in `.env` (provide
+  `.env.example` with the key name only) and load it at runtime — no secrets in
+  the repo.
+- Pick a genuinely *small* instruction set (a few thousand short pairs is
+  plenty at this scale); the lesson is about masking and format, not data
+  volume.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** a single consumer GPU (~8 GB VRAM) fine-tunes a toy checkpoint
+  comfortably; a free Colab T4 or a RunPod spot instance (~\$0.20–\$0.40/hr) is
+  ample. CPU works if your Arc 3 model is small enough, just slower — the
+  masking lesson is scale-independent.
+- **Cost:** at most a few dollars of spot/free GPU time for the two ablation
+  runs; well within the course's under-\$50 total. Prefer free/local first.
+- **Subscriptions:** none required. No hosted LLM API — you fine-tune and
+  evaluate *your own* model. Docker is optional (handy for a reproducible
+  training environment, not required for a training-loop-focused week).
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Instruction dataset loader, checkpoint saver, and before/after qualitative response sampler.
+- **Inspect or write yourself:** Chat-template formatting with explicit turn delimiters and **assistant-only loss masking** (setting prompt token labels to `-100` so cross-entropy trains *only* on assistant responses).
+- **Break on purpose:** Turn off prompt loss masking (train on all tokens including long system/user prompts) — observe the model wasting capacity memorizing prompts and producing worse instruction following.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Nathan Lambert, *RLHF Book* (Chapter on Instruction Tuning / SFT at [rlhfbook.com](https://rlhfbook.com/)).
+- Hugging Face TRL `SFTTrainer` docs on completion-only loss masking.
+
+**Canonical paper / spec (optional 10-min check):**
+- Ouyang et al. (2022), [*InstructGPT*](https://arxiv.org/abs/2203.02155) — Figure 2 (Step 1 SFT) & Zhou et al. (2023), [*LIMA*](https://arxiv.org/abs/2305.11206) (why small high-quality SFT teaches style/format).

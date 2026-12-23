@@ -1,0 +1,404 @@
+---
+id: foundations-week-15
+title: F15. Hybrid Search + Reranking
+status: active
+source_path: foundations/week15.md
+---
+# F15. Hybrid Search + Reranking
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** D — Search & Retrieval
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Sparse and dense retrieval fail on different queries, and combining them — then
+reranking — is the actual production pattern, not either technique alone.
+
+## Abstract
+
+Sparse and dense retrieval fail on different queries, and combining them — then
+reranking — is the actual production pattern, not either technique alone. This
+week fuses a BM25 sparse retriever and an ANN dense retriever via reciprocal rank
+fusion, then reranks the merged candidate list with a cross-encoder. Recall@k and
+nDCG are measured for BM25-only, ANN-only, hybrid, and hybrid-plus-rerank on the
+same query set, isolating each stage's individual contribution. The results show
+precisely why hybrid retrieval beats either method alone, and what a reranker
+buys on top of fusion by itself.
+
+## Prerequisites
+
+- **Sparse retrieval (Week 13, conceptually):** you understand an inverted index
+  and BM25 scoring — term frequency saturation, IDF weighting, length
+  normalization — and can produce a ranked list of `(doc_id, score)` for a query.
+  You re-expose that here behind a `Retriever` interface; you do not import last
+  week's code.
+- **Dense/ANN retrieval (Week 14, conceptually):** you understand embedding a
+  query and documents into a shared vector space and retrieving by approximate
+  nearest neighbor (cosine/inner product). You wrap it behind the same interface.
+- **Ranking metrics:** comfort with the idea of graded relevance and rank-aware
+  evaluation. We define Recall@k and nDCG@k below from scratch — no prior formula
+  memorization assumed.
+- **Python tooling:** virtualenv/uv, `numpy`, and running a small local model via
+  `sentence-transformers` (or an equivalent cross-encoder). No GPU, no cloud
+  account.
+
+## The problem: complementary failure modes
+
+BM25 matches on **lexical overlap**. It is unbeatable when the query and the
+answer share rare exact tokens (identifiers, error codes, proper nouns) and
+blind when they do not: a query for *"car"* will not rank a document that only
+ever says *"automobile"*. Dense retrieval matches on **semantic proximity** in
+embedding space. It bridges the *car/automobile* gap but drifts on exact-token
+queries, happily returning a topically-adjacent doc while missing the one that
+literally contains the requested error string.
+
+The key empirical fact this week is built on: **the two retrievers fail on
+different queries.** Their per-query error sets overlap far less than either's
+overall miss rate would suggest, which is exactly the condition under which
+combining rankings helps. Fusion exploits *disagreement*; if the two retrievers
+were redundant, fusing them would gain nothing.
+
+Reranking is a second, orthogonal lever. Both retrievers score a query against a
+document **independently** — the query is embedded (or tokenized) once, the
+document once, and a cheap similarity combines them. That independence is what
+makes retrieval scale to millions of documents, but it throws away cross-token
+interaction. A **cross-encoder** reranker feeds the query and one candidate
+document *together* through a transformer, so every query token can attend to
+every document token. It is far too expensive to run over the whole corpus, but
+perfect for rescoring a short fused candidate list. So the pipeline is a funnel:
+cheap recall-oriented retrieval widens the net, expensive precision-oriented
+reranking sharpens the top.
+
+## Reciprocal rank fusion (RRF)
+
+We fuse by **rank**, not by raw score. BM25 scores and cosine similarities live
+on different, non-comparable scales; normalizing them (min-max, z-score) is
+fragile and query-dependent. RRF sidesteps this by using only each document's
+*position* in each retriever's ranked list.
+
+For a document $d$, given a set of retrievers $R$ where $r(d)$ is the (1-based)
+rank of $d$ in retriever $r$'s list, the fused score is
+
+$$
+\text{RRF}(d) = \sum_{r \in R} \frac{1}{k + r(d)}
+$$
+
+with $k$ a smoothing constant (Cormack et al. use $k = 60$; treat it as a
+tunable). A document absent from a retriever's list contributes $0$ from that
+retriever (equivalently, $r(d) = \infty$). Properties worth internalizing before
+you implement it:
+
+- **Scale-free:** only ranks enter, so BM25 vs. cosine scale mismatch is
+  irrelevant.
+- **Top-heavy but forgiving:** the $\tfrac{1}{k+r}$ curve rewards high ranks yet
+  the $k$ offset keeps rank 1 from dominating rank 2 outright, so a document
+  ranked *decently by both* retrievers can beat one ranked *first by only one*.
+  That is precisely the hybrid win you want.
+- **Larger $k$ → flatter weighting** (ranks matter less, presence matters more);
+  smaller $k$ → sharper preference for top ranks. Your ablation should sweep it.
+
+You will also want a **weighted** variant, $\sum_r \tfrac{w_r}{k + r(d)}$, to ask
+whether tilting toward the stronger single retriever helps — but start unweighted.
+
+## Cross-encoder reranking
+
+Given the fused top-$N$ candidates, score each `(query, document)` pair with a
+cross-encoder that returns a single relevance logit, then sort descending and
+keep the top-$k$. Formally, for candidate set $C$,
+
+$$
+\text{score}(q, d) = f_\theta(q, d), \qquad d \in C,
+$$
+
+where $f_\theta$ is the cross-encoder. Unlike the bi-encoder retrievers,
+$f_\theta$ cannot be precomputed per document — it must see the query. Cost is
+$O(N)$ forward passes per query, which is why $N$ (the fusion depth handed to the
+reranker) is a first-class knob: too small and the reranker can't fix retrieval
+misses; too large and latency balloons. A small, CPU-friendly model such as a
+MiniLM cross-encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2` or similar) is the
+right default.
+
+## Evaluation metrics
+
+Define both metrics yourself; do not pull them from a library — computing them by
+hand is half the point of the eval.
+
+**Recall@k** — did we retrieve the relevant documents at all, within the top $k$?
+For a query $q$ with relevant set $\text{Rel}(q)$ and retrieved top-$k$ set
+$\text{Ret}_k(q)$:
+
+$$
+\text{Recall@}k = \frac{|\text{Ret}_k(q) \cap \text{Rel}(q)|}{|\text{Rel}(q)|}
+$$
+
+averaged over queries. This is a recall-oriented, order-insensitive check — the
+right lens for the retrieval stages.
+
+**nDCG@k** — did we rank the relevant documents *high*? With graded relevance
+$rel_i$ at rank $i$ (binary relevance is fine to start; $rel_i \in \{0,1\}$):
+
+$$
+\text{DCG@}k = \sum_{i=1}^{k} \frac{2^{rel_i} - 1}{\log_2(i + 1)},
+\qquad
+\text{nDCG@}k = \frac{\text{DCG@}k}{\text{IDCG@}k}
+$$
+
+where $\text{IDCG@}k$ is the DCG of the ideal ordering (all relevant docs sorted
+to the top). nDCG is order-sensitive and thus the metric that *rewards
+reranking* — a stage can leave Recall@k unchanged while moving relevant docs
+upward, which only nDCG will see. Report both so the two effects separate cleanly.
+
+## What you're building
+
+A small retrieval library plus an evaluation driver, structured so each stage is
+swappable and independently measurable.
+
+```
+week15-hybrid-rerank/
+├── README.md
+├── pyproject.toml
+├── .env.example              # only if you optionally cache/download a model dir
+├── data/
+│   ├── corpus.jsonl          # {"doc_id": ..., "text": ...}
+│   └── qrels.jsonl           # {"query_id": ..., "query": ..., "relevant": [doc_id, ...]}
+├── src/
+│   └── hybrid/
+│       ├── __init__.py
+│       ├── types.py          # Doc, Query, ScoredDoc, Qrels dataclasses/protocols
+│       ├── retrievers.py     # Retriever protocol, BM25Retriever, DenseRetriever
+│       ├── fusion.py         # reciprocal_rank_fusion(...)
+│       ├── rerank.py         # CrossEncoderReranker
+│       ├── pipeline.py       # composes retrieve → fuse → rerank
+│       └── metrics.py        # recall_at_k, ndcg_at_k
+├── scripts/
+│   ├── build_index.py        # embed corpus + build sparse/dense indexes
+│   └── evaluate.py           # runs the 4 configs, prints the results table
+└── tests/
+    └── test_metrics.py       # tiny hand-checked fixtures for the metrics
+```
+
+You will need a **small labeled dataset**: a corpus of a few hundred to a few
+thousand short documents and a query set with known relevant `doc_id`s. A slice
+of BEIR (e.g. SciFact or NFCorpus), a subset of the MS MARCO dev set, or a
+hand-labeled set over your own docs all work. Keep it small enough to run the
+whole eval on CPU in a couple of minutes.
+
+### Stub interfaces
+
+Signatures and shells only — the bodies are yours.
+
+```python
+# types.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class ScoredDoc:
+    doc_id: str
+    score: float
+
+@dataclass(frozen=True)
+class Query:
+    query_id: str
+    text: str
+    relevant: frozenset[str]   # gold doc_ids for this query
+```
+
+```python
+# retrievers.py
+from typing import Protocol
+from .types import ScoredDoc
+
+class Retriever(Protocol):
+    def retrieve(self, query: str, k: int) -> list[ScoredDoc]:
+        """Return the top-k docs ranked best-first. Scores are retriever-local
+        and NOT comparable across retrievers — fusion must use ranks, not these."""
+        ...
+
+class BM25Retriever:
+    """Sparse lexical retriever over an inverted index (Week 13, re-derived)."""
+    def __init__(self, corpus: list[tuple[str, str]]) -> None:
+        # TODO: build inverted index, doc lengths, IDF table
+        ...
+    def retrieve(self, query: str, k: int) -> list[ScoredDoc]:
+        ...  # TODO: BM25 score, sort desc, truncate to k
+
+class DenseRetriever:
+    """Dense ANN retriever over an embedding index (Week 14, re-derived)."""
+    def __init__(self, corpus: list[tuple[str, str]], model_name: str) -> None:
+        # TODO: embed corpus, build ANN (or brute-force) index
+        ...
+    def retrieve(self, query: str, k: int) -> list[ScoredDoc]:
+        ...  # TODO: embed query, ANN search, return top-k
+```
+
+```python
+# fusion.py
+from .types import ScoredDoc
+
+def reciprocal_rank_fusion(
+    ranked_lists: list[list[ScoredDoc]],
+    k: int = 60,
+    weights: list[float] | None = None,
+) -> list[ScoredDoc]:
+    """Fuse multiple ranked lists by RRF: score(d) = sum_r w_r / (k + rank_r(d)).
+    Uses only ranks. Missing docs contribute 0. Returns one merged best-first list
+    whose .score is the RRF score."""
+    ...  # TODO
+```
+
+```python
+# rerank.py
+from .types import ScoredDoc
+
+class CrossEncoderReranker:
+    def __init__(self, model_name: str) -> None:
+        # TODO: load a small CPU cross-encoder
+        ...
+    def rerank(self, query: str, candidates: list[ScoredDoc],
+               corpus_text: dict[str, str], top_k: int) -> list[ScoredDoc]:
+        """Score each (query, doc_text) pair jointly, sort desc, keep top_k.
+        .score becomes the cross-encoder logit."""
+        ...  # TODO
+```
+
+```python
+# metrics.py
+def recall_at_k(retrieved: list[str], relevant: set[str], k: int) -> float:
+    ...  # TODO: |retrieved[:k] ∩ relevant| / |relevant|
+
+def ndcg_at_k(retrieved: list[str], relevant: set[str], k: int) -> float:
+    ...  # TODO: DCG@k / IDCG@k with binary gains
+```
+
+```python
+# pipeline.py
+from .types import ScoredDoc
+from .retrievers import Retriever
+from .rerank import CrossEncoderReranker
+
+def hybrid_search(
+    query: str,
+    retrievers: list[Retriever],
+    fuse_depth: int,          # how many to pull from each retriever before fusion
+    reranker: CrossEncoderReranker | None,
+    corpus_text: dict[str, str],
+    final_k: int,
+) -> list[ScoredDoc]:
+    """retrieve from each → RRF fuse → (optional) rerank top fuse_depth → top final_k."""
+    ...  # TODO
+```
+
+## Build path
+
+1. **Data + metrics first.** Load the corpus and qrels into `types`, implement
+   `recall_at_k` and `ndcg_at_k`, and lock them down with `tests/test_metrics.py`
+   on tiny fixtures you can verify by hand (e.g. one relevant doc at rank 3 →
+   known nDCG). Metrics you don't trust will silently invalidate every later
+   number.
+2. **Two retrievers behind one interface.** Re-derive BM25 and a dense retriever
+   (brute-force cosine is a fine stand-in for the ANN index this week — the ANN
+   *tradeoff* was Week 14's subject; here the retriever just needs to return a
+   ranked list). Confirm each runs standalone and its Recall@k is sane.
+3. **RRF fusion.** Implement `reciprocal_rank_fusion` and eyeball a couple of
+   queries: a fused doc that both retrievers ranked mid-list should surface above
+   a doc only one retriever ranked first.
+4. **Cross-encoder rerank.** Add the reranker over the fused top-$N$. Watch
+   latency as a function of $N$.
+5. **Evaluation driver.** `scripts/evaluate.py` runs all four configurations over
+   the query set and prints the results table.
+
+## Evaluation (the checkable artifact)
+
+The deliverable that proves the abstract's claims is a single **results table**
+comparing four configurations on the *same* query set and the *same* metrics:
+
+| Configuration      | Recall@10 | nDCG@10 |
+| ------------------ | --------: | ------: |
+| BM25-only          |         … |       … |
+| ANN-only           |         … |       … |
+| Hybrid (RRF)       |         … |       … |
+| Hybrid + rerank    |         … |       … |
+
+**Methodology.** Fix `final_k` (e.g. 10) and `fuse_depth` (e.g. pull 100 from
+each retriever). For each query, produce the top-$k$ `doc_id` list under each
+configuration, compute Recall@k and nDCG@k against the gold `relevant` set, and
+average over all queries. Hold every variable constant across rows except the
+retrieval strategy — same corpus, same queries, same $k$ — so each row isolates
+exactly one stage's contribution.
+
+**Expected shape of the result** (this is the pattern to reproduce and explain,
+not a guarantee of exact numbers):
+
+- **Hybrid ≥ max(BM25, ANN)** on Recall@k — fusion recovers documents that only
+  one retriever found, so the union-like effect raises recall above either alone.
+  If it doesn't, your two retrievers are too redundant (or one is broken).
+- **Reranking lifts nDCG@k more than Recall@k.** The reranker reorders an
+  already-retrieved candidate list, so it mostly moves relevant docs *up* (nDCG)
+  rather than pulling in new ones (recall). Seeing Recall@k roughly flat while
+  nDCG@k jumps is the signature of a reranker doing its job.
+
+**Interpretation to write up.** State the RRF $k$ and `fuse_depth` you used,
+which stage bought the most, and — from a couple of concrete queries — *why*:
+show a query BM25 nailed that ANN missed, one where the reverse held, and one the
+reranker rescued by promoting a relevant doc the fusion buried.
+
+### Ablations (recommended)
+
+Small sweeps that turn the table into an argument:
+
+- **RRF depth / $k$:** vary `fuse_depth` (10, 50, 100, 200) and the RRF constant
+  $k$; plot nDCG@10 vs. each. Bigger `fuse_depth` gives the reranker more to work
+  with but costs more forward passes.
+- **Weighted fusion:** does tilting RRF toward the stronger single retriever beat
+  equal weights, or does equal weighting win by staying robust across queries?
+- **Reranker depth:** rerank top-10 vs. top-50 vs. top-100 of the fused list and
+  plot nDCG@10 vs. rerank latency — the precision/latency knee.
+
+## Running and testing
+
+- `python scripts/build_index.py` — embed the corpus and build the sparse/dense
+  indexes once, cached to disk so evaluation runs don't re-embed.
+- `python scripts/evaluate.py --k 10 --fuse-depth 100 --rrf-k 60` — prints the
+  four-row results table and any ablation you enable.
+- `pytest` — the metric fixtures must pass before any headline number is
+  trustworthy. Add a fusion unit test (a two-list case whose RRF order you worked
+  out by hand) and a pipeline smoke test on a 3-document toy corpus.
+
+## Security & hygiene
+
+- The cross-encoder and embedding models are downloaded from a model hub — pin
+  exact model names/revisions and treat downloaded weights as untrusted third-
+  party code; load them in your normal environment, not as root.
+- No secrets are required for the local path. If you add an optional hosted
+  embedding/reranker backend, read the key from the environment, commit a
+  `.env.example` (never a real `.env`), and keep model caches and `data/` out of
+  version control if the corpus isn't yours to redistribute.
+- Treat query text as untrusted input: it flows into the tokenizer and model, so
+  don't `eval`/format it into shell or code paths anywhere in the driver.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** Both retrievers and the cross-encoder run on a laptop. The
+  reranker is a small local model performing inference over a short candidate
+  list — no training, no GPU.
+- **\$0.** Local embedding, retrieval, and reranking models only. No hosted API
+  call, no rented GPU, and no Docker required for this week.
+- **Storage/time:** a few hundred MB for the small cross-encoder + embedding
+  models; the full four-config evaluation over a few-thousand-doc corpus runs in
+  minutes on CPU.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Query benchmark harness, nDCG/Recall@k calculation, and 4-stage comparison table.
+- **Inspect or write yourself:** Reciprocal Rank Fusion (`sum(1 / (k + rank))`) and the cross-encoder reranking pass over the merged top-M candidates.
+- **Break on purpose:** Feed exact product codes / rare IDs into dense-only search and paraphrases into BM25-only search — confirm each retriever fails on the other's strength while hybrid + rerank wins both.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Eugene Yan, [*Improving Recommendation & Retrieval Systems with Hybrid Search and Reranking*](https://eugeneyan.com/) — practical engineering view of two-stage retrieval.
+- Cohere / Qdrant Engineering Guides, *Hybrid Search & Reciprocal Rank Fusion Explained*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Cormack, Clarke & Buettcher (2009), [*Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods*](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf) — 2-page paper; Equation 1.

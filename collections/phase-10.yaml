@@ -1,0 +1,147 @@
+id: phase-10
+title: Phase 10 — Production Systems, Security, Enterprise Governance & Economics (Weeks 80–99)
+description: Operate resilient, secure, auditable, economically viable AI systems under real concurrent load and adversarial
+  input.
+status: active
+lessons:
+- id: week-080
+  title: Deploying an Application on One Cloud
+  objective: Immutable code, externalized secrets, TLS reverse-proxy perimeter & clean rebuild
+  abstract: Immutable code, externalized secrets, TLS reverse-proxy perimeter & clean rebuild
+  resources: '`Agent-Lab + Audit`'
+- id: week-081
+  title: Release Engineering & Returning to a Working Version
+  objective: Immutable release manifests, blue/green canary checks & idempotent rollback
+  abstract: Immutable release manifests, blue/green canary checks & idempotent rollback
+  resources: '`Agent-Lab + Audit`'
+- id: week-082
+  title: Transactions & Concurrent Updates
+  objective: Lost-update races, Postgres MVCC, `FOR UPDATE` / atomic updates & idempotency keys
+  abstract: Lost-update races, Postgres MVCC, `FOR UPDATE` / atomic updates & idempotency keys
+  resources: '`Deep Core`'
+- id: week-083
+  title: Durable Distributed Workflows
+  objective: At-least-once + idempotency = effectively-once; `SKIP LOCKED`, leases & fencing
+  abstract: At-least-once + idempotency = effectively-once; `SKIP LOCKED`, leases & fencing
+  resources: '`Agent-Lab + Audit`'
+- id: week-084
+  title: Migrations, Backups & Restoration
+  objective: Expand–migrate–contract zero-downtime schemas + measured RPO & RTO restores
+  abstract: Expand–migrate–contract zero-downtime schemas + measured RPO & RTO restores
+  resources: '`Agent-Lab + Audit`'
+- id: week-085
+  title: Caching & Consistency
+  objective: Revision+ACL cache keys, single-flight thundering-herd coalescing & fail-open bounds
+  abstract: Revision+ACL cache keys, single-flight thundering-herd coalescing & fail-open bounds
+  resources: '`Agent-Lab + Audit`'
+- id: week-086
+  title: Debugging a Running Application
+  objective: Scientific incident falsification using RED/USE metrics, traces & correlated logs
+  abstract: Scientific incident falsification using RED/USE metrics, traces & correlated logs
+  resources: '`Agent-Lab + Audit`'
+- id: week-087
+  title: Whole-Application Capacity & Load Testing
+  objective: Little's Law, M/M/1 queueing knee, open-loop load gen & Amdahl's Law repairs
+  abstract: Little's Law, M/M/1 queueing knee, open-loop load gen & Amdahl's Law repairs
+  resources: '`Agent-Lab + Audit`'
+- id: week-088
+  title: Reliability Game Day
+  objective: Controlled fault injection, rehearsed runbooks, timeouts & cutting MTTR
+  abstract: Controlled fault injection, rehearsed runbooks, timeouts & cutting MTTR
+  resources: '`Agent-Lab + Audit`'
+- id: week-089
+  title: Data & Model Supply-Chain Security
+  objective: '`safetensors` over `pickle`, SHA-256 pre-load verification & dataset/tokenizer lineage'
+  abstract: '`safetensors` over `pickle`, SHA-256 pre-load verification & dataset/tokenizer lineage'
+  resources: '`Agent-Lab + Audit`'
+- id: week-090
+  title: Threat Modeling & Least-Privilege Tool Use
+  objective: Confused-deputy defense, STRIDE & deterministic capability enforcement outside the LLM
+  abstract: Confused-deputy defense, STRIDE & deterministic capability enforcement outside the LLM
+  resources: '`Design / Reading`'
+- id: week-091
+  title: Permission-Aware RAG
+  objective: Incremental ACL sync, cursors/tombstones & measuring revocation staleness windows
+  abstract: Incremental ACL sync, cursors/tombstones & measuring revocation staleness windows
+  resources: '`Agent-Lab + Audit`'
+- id: week-092
+  title: PII Redaction + Immutable Audit Log
+  objective: Reversible token vault + tamper-evident append-only logs enabling post-hoc proof
+  abstract: Reversible token vault + tamper-evident append-only logs enabling post-hoc proof
+  resources: '`Agent-Lab + Audit`'
+- id: week-093
+  title: Network-Isolated Deployment
+  objective: Zero-egress VPC/VNet + private endpoints verified with active packet monitoring
+  abstract: Zero-egress VPC/VNet + private endpoints verified with active packet monitoring
+  resources: '`Agent-Lab + Audit`'
+- id: week-094
+  title: Auditable Decision Traces
+  objective: Explainability as trace/UI engineering verifiable by a non-builder reviewer
+  abstract: Explainability as trace/UI engineering verifiable by a non-builder reviewer
+  resources: '`Design / Reading`'
+- id: week-095
+  title: Data Lifecycle & Right-to-Delete
+  objective: Full data-copy inventory + verified erasure across SQL, vectors, caches & logs
+  abstract: Full data-copy inventory + verified erasure across SQL, vectors, caches & logs
+  resources: '`Agent-Lab + Audit`'
+- id: week-096
+  title: Cost Attribution & Chargeback
+  objective: Tagging every call to translate token spend into stakeholder unit-economics reports
+  abstract: Tagging every call to translate token spend into stakeholder unit-economics reports
+  resources: '`Design / Reading`'
+- id: week-097
+  title: AI Economics, Unit Cost Modeling & Capacity Planning
+  objective: Multi-turn quadratic cost, prompt-cache math & self-host vs. API utilization break-even
+  abstract: Multi-turn quadratic cost, prompt-cache math & self-host vs. API utilization break-even
+  resources: '`Deep Core`'
+- id: week-098
+  title: Build-vs-Buy Vendor Evaluation
+  objective: Weighted rubric (cost, compliance, latency, lock-in) & defensible executive memo
+  abstract: Weighted rubric (cost, compliance, latency, lock-in) & defensible executive memo
+  resources: '`Design / Reading`'
+- id: week-099
+  title: 'Final Capstone: Operating a Complete Service'
+  objective: End-to-end bottleneck repair, failure recovery & verified security under stress
+  abstract: End-to-end bottleneck repair, failure recovery & verified security under stress
+  resources: '`Agent-Lab + Audit`'
+items:
+- ref: note:systems-security-week-10
+  lesson: week-080
+- ref: note:systems-security-week-01
+  lesson: week-081
+- ref: note:systems-security-week-11
+  lesson: week-082
+- ref: note:systems-security-week-02
+  lesson: week-083
+- ref: note:systems-security-week-12
+  lesson: week-084
+- ref: note:systems-security-week-13
+  lesson: week-085
+- ref: note:systems-security-week-14
+  lesson: week-086
+- ref: note:systems-security-week-05
+  lesson: week-087
+- ref: note:systems-security-week-09
+  lesson: week-088
+- ref: note:systems-security-week-06
+  lesson: week-089
+- ref: note:systems-security-week-07
+  lesson: week-090
+- ref: note:enterprise-ai-week-03
+  lesson: week-091
+- ref: note:enterprise-ai-week-02
+  lesson: week-092
+- ref: note:enterprise-ai-week-04
+  lesson: week-093
+- ref: note:enterprise-ai-week-05
+  lesson: week-094
+- ref: note:enterprise-ai-week-08
+  lesson: week-095
+- ref: note:enterprise-ai-week-07
+  lesson: week-096
+- ref: note:systems-security-week-16
+  lesson: week-097
+- ref: note:enterprise-ai-week-09
+  lesson: week-098
+- ref: note:systems-security-week-15
+  lesson: week-099

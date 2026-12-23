@@ -1,7 +1,6 @@
 title: atlas
-
 home:
   title: atlas knowledge base
   collections:
-    - neural-computation
-    - performance-engineering
+  - phase-01
+  - phase-02

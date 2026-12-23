@@ -1,0 +1,125 @@
+---
+id: foundations-week-38
+title: F38. GPU Architecture, the Roofline Model & IO-Aware Attention (FlashAttention)
+status: active
+source_path: foundations/week38.md
+---
+# F38. GPU Architecture, the Roofline Model & IO-Aware Attention (FlashAttention)
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** B — Inference & Hardware Mental Models
+- **Program:** [AI Engineering in 100 Weeks](../README.md)
+- **Notation:** [Notation Reference](../NOTATION.md)
+
+## Abstract
+
+If you internalize only one hardware mental model in AI engineering, make it the **Roofline model**: every GPU kernel is limited by *either* **compute (FLOP/s)** or **memory bandwidth (HBM bytes/s)**, and almost nothing in between. That single distinction explains why **prefill is compute-bound**, why **autoregressive decode is memory-bandwidth-bound**, why **batching is nearly "free" up to a critical batch size**, why **weight-only INT4 quantization speeds up decode by ~3× even if the GPU still computes in FP16**, why **speculative decoding works**, and why **FlashAttention** speeds up attention by 2–4× while using *more* FLOPs. This week derives the math by hand, calculates exact hardware limits on real GPU specs, and runs a small PyTorch benchmark that makes the compute-vs-memory wall visible in real numbers.
+
+## Prerequisites
+
+- [Week 1 (Attention)](week01.md) and [Week 4 (KV-Cached Decoding)](week04.md) conceptually — you know what matrix multiplications happen during prefill vs. decode and what a KV cache stores.
+- Basic arithmetic and comfort counting matrix dimensions.
+
+## Concepts and theory
+
+### 1. The GPU Memory Hierarchy (Why Bytes Cost More Than Math)
+
+A modern GPU is an absurdly fast math engine bolted onto a comparatively narrow memory straw:
+
+| Level | Example (NVIDIA H100 SXM) | Capacity | Bandwidth |
+|---|---|---|---|
+| **Registers / On-chip SRAM** | Per-SM shared memory | ~50 MB total | ~33+ TB/s |
+| **HBM (GPU VRAM)** | HBM3 | 80 GB | ~3.35 TB/s |
+| **Host RAM (CPU)** | PCIe Gen5 | 100s GB – TB | ~64 GB/s |
+| **FP16/BF16 Tensor Cores** | Compute peak | — | ~989 TFLOP/s |
+
+Look at that ratio: **989 TFLOP/s ÷ 3.35 TB/s ≈ 295 FLOPs/byte**. That ratio is the hardware's **ridge point** ($I^\star$). Every single time the GPU pulls 1 byte from HBM, it has enough compute sitting idle to perform **~295 floating-point operations**! If your operation does fewer than ~295 FLOPs per byte read from HBM, your $30,000 Tensor Cores are sitting mostly idle waiting for memory.
+
+### 2. Arithmetic Intensity & the Roofline Model
+
+For any operation (a matmul, a softmax, a whole decode step), define **arithmetic intensity**:
+
+$$
+I = \frac{\text{Total FLOPs}}{\text{Total Bytes moved to/from HBM}}.
+$$
+
+The achievable performance is capped by whichever ceiling you hit first:
+
+$$
+\text{Achievable FLOP/s} \le \min\!\big(\text{Peak FLOP/s},\; I \times \text{HBM Bandwidth}\big).
+$$
+
+- **$I < I^\star$ (Memory-bandwidth-bound):** Speed depends *only* on how few bytes you move from HBM. Halving bytes (e.g. FP16 → INT8/INT4, or GQA shrinking KV cache) doubles speed! Extra FLOPs are basically free.
+- **$I > I^\star$ (Compute-bound):** Tensor Cores are saturated. Speed depends on total FLOPs. Cutting weight precision only helps if the hardware has faster low-precision Tensor Cores (e.g., FP8/INT8 matmuls).
+
+### 3. Prefill vs. Decode — The Fundamental Split in LLM Inference
+
+Consider a single linear layer $\mathbf{Y} = \mathbf{X}\mathbf{W}$ with $\mathbf{W} \in \mathbb{R}^{d \times d}$ in BF16 (2 bytes/param), processing $N_{\text{tok}}$ tokens simultaneously ($N_{\text{tok}} = B \cdot T$):
+
+- **FLOPs:** $2\,N_{\text{tok}}\,d^2$
+- **Bytes moved (weights + activations):** $2 d^2 + 4 N_{\text{tok}} d \approx 2 d^2$ when $N_{\text{tok}} \ll d$
+- **Arithmetic intensity:**
+
+$$
+I \approx \frac{2\,N_{\text{tok}}\,d^2}{2\,d^2} = N_{\text{tok}} \text{ FLOPs/byte}.
+$$
+
+That single line explains **almost all of LLM serving**:
+
+1. **Single-request decode ($N_{\text{tok}} = 1$):** $I \approx 1\text{ FLOP/byte}$ — **~295× below the H100 ridge point!** Generating 1 token requires streaming *every single weight of the entire model* (e.g. 14 GB for a 7B BF16 model) from HBM just to multiply by one vector! Maximum possible single-user speed on a 3.35 TB/s GPU for a 14 GB model is hard-capped at $3350 / 14 \approx 239\text{ tok/s}$ before KV cache and overhead.
+2. **Prefill ($N_{\text{tok}} = 1024$ prompt tokens):** $I \approx 1024 \gg I^\star$ — **compute-bound!** Tensor Cores run near peak utilization.
+3. **Why batching scales throughput:** Increasing decode batch size from $B=1$ to $B=64$ multiplies arithmetic intensity by $64\times$ while streaming the model weights from HBM *only once* — so latency barely rises while throughput jumps ~50×, until either $B$ nears $I^\star$ or **KV cache HBM reads** take over!
+4. **Why weight-only INT4 quantization speeds up decode:** Moving 4-bit weights cuts HBM traffic by ~4×. Even if you dequantize back to FP16 on-chip in SRAM/registers (extra FLOPs!), those FLOPs are *free* because decode was starved for memory bandwidth!
+5. **Why speculative decoding works:** Verifying $K$ draft tokens in parallel has $N_{\text{tok}} = K$, which costs nearly the same wall-clock time as generating $1$ token because the target model is memory-bound!
+6. **Why KV cache becomes the second bottleneck:** At long context $S$ and large batch $B$, reading $2 \cdot L \cdot H_{\text{kv}} \cdot d_h \cdot S \cdot B \cdot 2\text{ bytes}$ from HBM per step rivals reading the weights — which is exactly why **GQA/MLA** ([Week 39](week39.md)) and **PagedAttention** exist.
+
+### 4. Operator Fusion & FlashAttention (IO-Aware Algorithms)
+
+Standard PyTorch attention executes three separate kernels:
+1. Compute $\mathbf{S} = \mathbf{Q}\mathbf{K}^\top / \sqrt{d_h}$ → **write $N \times N$ matrix to HBM**.
+2. Read $N \times N$ from HBM → compute $\mathbf{P} = \mathrm{softmax}(\mathbf{S})$ → **write $N \times N$ to HBM**.
+3. Read $N \times N$ and $\mathbf{V}$ from HBM → compute $\mathbf{O} = \mathbf{P}\mathbf{V}$ → write $\mathbf{O}$ to HBM.
+
+Because elementwise ops (`softmax`, masking, dropout) have tiny arithmetic intensity ($I \approx 1$), standard attention spends most of its time shuffling an $O(N^2)$ attention matrix back and forth to HBM — and runs out of VRAM at long sequences!
+
+**FlashAttention's two insights:**
+1. **Tiling in fast on-chip SRAM:** Load small blocks of $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ into SRAM, compute the block's attention scores, softmax, and value accumulation *entirely inside SRAM*, and write only the final output $\mathbf{O}$ back to HBM. The full $N \times N$ matrix is **never materialized in HBM** ($O(N)$ memory instead of $O(N^2)$!).
+2. **Online softmax:** Because softmax normally needs the row-wide $\max$ and $\sum \exp$ before normalizing, FlashAttention maintains running per-row statistics $(m_i, \ell_i)$ and rescales previous block accumulators on the fly as new $\mathbf{K}, \mathbf{V}$ blocks arrive — exact up to floating-point precision, with zero approximation!
+3. **Recomputation in backward pass:** Rather than saving the giant $N \times N$ matrix for backprop, FlashAttention saves only $(\mathbf{O}, m, \ell)$ ($O(N)$ memory) and recomputes attention blocks in SRAM during backward. **More FLOPs, far fewer HBM reads → 2–4× faster wall-clock!**
+
+## What you will build & measure
+
+Three grounded exercises (runs on CPU or any single GPU — Colab T4 / local GPU makes the roofline dramatic, CPU still demonstrates the exact same matmul-vs-elementwise & memory-bandwidth behavior):
+
+1. **Analytical Roofline Calculator (`roofline.py`):** Given any GPU spec (peak TFLOP/s, HBM TB/s, VRAM GB) and model spec ($L, d_{\text{model}}, H, H_{\text{kv}}, d_h$, precision, batch $B$, context $S$), compute exact FLOPs, HBM bytes, arithmetic intensity, theoretical TTFT, theoretical decode tok/s, critical batch size, and max batch before OOM. Plot the roofline diagram with prefill, decode($B=1$), decode($B=64$), and softmax marked on the curve.
+2. **Empirical Matmul Batch-Size Sweep:** Time `X @ W` for $B \in \{1, 2, 4, 8, 16, 32, 64, 128, 256, 512\}$ with fixed $W \in \mathbb{R}^{4096 \times 4096}$. Plot latency and achieved TFLOP/s vs. $B$ to observe the **flat latency plateau** (memory-bound regime) followed by the **linear latency slope** (compute-bound regime).
+3. **Naive vs. Tiled Online Softmax & FlashAttention:** Implement a pure-PyTorch **tiled online-softmax attention** loop (explicitly blocking $Q, K, V$ and maintaining running $(m, \ell)$), verify numerical equivalence (`allclose`) against naive SDPA, and benchmark memory + wall-clock of naive SDPA vs. `torch.nn.functional.scaled_dot_product_attention` (which dispatches to FlashAttention on GPU) across $N \in \{256, 512, 1024, 2048, 4096\}$.
+
+## Checkable artifacts
+
+- **Roofline plot (`roofline_model.png`):** Log-log FLOP/s vs. FLOP/byte curve showing where prefill, decode ($B=1, 64$), and elementwise softmax sit.
+- **Empirical knee plot (`batch_knee.png`):** Measured latency and throughput vs. batch size proving the memory-bound plateau and compute-bound knee.
+- **Online-softmax parity test + memory table (`attention_memory.csv`):** Peak memory scaling $O(N^2)$ (naive) vs. $O(N)$ (FlashAttention) with exact numerical parity of your tiled online-softmax implementation.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** GPU spec lookup table, matplotlib log-log roofline plotting, PyTorch timing/memory-profiling harness, and CSV reporting.
+- **Inspect or write yourself (~50 lines):** The Roofline calculator formulas (`flops`, `hbm_bytes`, `kv_cache_bytes`, `critical_batch`) and the 25-line **tiled online-softmax update** (`m_new`, `l_new`, rescaling `O` before adding the new block).
+- **Break on purpose:**
+  1. Remove the rescaling factor $\exp(m_{\text{old}} - m_{\text{new}})$ from your tiled online softmax and watch parity fail whenever a later block has a larger logit.
+  2. Double $S$ (sequence length) in your Roofline calculator at $B=64$ and watch KV-cache bytes overtake weight bytes — proving why long-context serving hits a KV-bandwidth wall.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Horace He, [*Making Deep Learning Go Brrrr From First Principles*](https://horace.io/brrr_intro.html) — the #1 clearest explanation of compute vs. memory-bandwidth vs. overhead bottlenecks in PyTorch.
+- JAX / Google TPU Team, [*How to Scale Your Model: The Roofline Model & Transformer Inference*](https://jax-ml.github.io/scaling-book/roofline/) — crystal-clear back-of-the-envelope math for prefill, decode, and critical batch size.
+- Aleksa Gordić / Umar Jamil, *FlashAttention visual walkthroughs* — intuitive block-by-block explanation of tiling and online softmax.
+
+**Canonical paper (optional 10-min check):**
+- Dao et al. (2022), [*FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*](https://arxiv.org/abs/2205.14135) — skim Figure 1 (SRAM vs. HBM diagram) and Algorithm 1 (15 lines of tiled online softmax).
+
+## Hardware & Cost
+
+- **Hardware:** Analytical calculator + tiled online softmax run on CPU ($0); empirical FlashAttention benchmark benefits from any single GPU (e.g. free Colab T4).
+- **Cost:** $0.

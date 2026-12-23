@@ -1,0 +1,372 @@
+---
+id: foundations-week-03
+title: 'F03. Tokenization: BPE From Scratch vs. Production Tokenizers'
+status: active
+source_path: foundations/week03.md
+---
+# F03. Tokenization: BPE From Scratch vs. Production Tokenizers
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** A — Transformer Mechanics
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Tokenization is usually treated as a fixed preprocessing step, but it silently
+determines what a model can represent, how much a request costs, and why models
+mangle arithmetic and spelling. This week implements Byte-Pair Encoding training
+and encoding from scratch on a small corpus and compares the resulting vocabulary
+and compression ratio against a production tokenizer such as `tiktoken` on
+identical text. The comparison surfaces a concrete tokens-per-document table
+alongside specific inputs — numbers, whitespace, unicode — where the two
+tokenizers diverge in ways that explain otherwise-mysterious model failures.
+Tokenization emerges as a design lever with measurable downstream consequences,
+not an implementation detail to ignore.
+
+## Prerequisites
+
+- **None from this course directly.** This week can be done in parallel with
+  Weeks 1–2, though it is sequenced here as part of Arc A (Transformer Mechanics).
+  It helps to have met the idea that a model consumes integer token IDs, but you
+  do not need a working transformer to do this week.
+- **Python fluency** — dictionaries, `collections.Counter`, byte/`str` handling,
+  and comfort reading the occasional regex. No deep-learning framework is needed;
+  this is a pure-Python week.
+- **A working mental model of Unicode vs bytes** — that a `str` is a sequence of
+  code points and `str.encode("utf-8")` turns it into a sequence of 0–255 bytes.
+  This distinction is the crux of the whole week; it is re-explained below.
+
+## What you are building
+
+A small tokenizer library and a comparison harness. Concretely:
+
+1. A **byte-level BPE trainer** that learns a merge list from a corpus.
+2. An **encoder/decoder** that applies those merges to turn text into token IDs
+   and back, with an exact **round-trip guarantee**.
+3. A thin **adapter around a production tokenizer** (`tiktoken`, or the HF
+   `tokenizers` library) so both can be measured through one interface.
+4. A **comparison harness** that produces the tokens-per-document table and the
+   targeted divergence probes on numbers, whitespace, and unicode.
+
+The deliverable that proves the week is the **comparison report** (see
+[Benchmark: compression and divergence](#benchmark-compression-and-divergence)).
+
+## Concepts and theory
+
+### Why tokenization is not preprocessing
+
+A language model never sees text. It sees a sequence of integer IDs, each an index
+into an embedding table. The map from text → IDs is the *tokenizer*, and it is
+frozen before training: the model can only ever represent, reason about, and
+generate the token inventory the tokenizer defined. Three consequences that recur
+all course:
+
+- **Cost is measured in tokens, not characters.** Every hosted API bills per
+  token, and every context window is a token budget. A tokenizer that needs 20%
+  more tokens for your text costs 20% more and fits 20% less context.
+- **Arithmetic and spelling failures are often tokenization artifacts.** If
+  `1234` is one token but `1235` is three, the model has no consistent
+  sub-structure to do digit arithmetic over. If a rare word fragments into many
+  pieces, spelling it becomes a multi-token planning problem.
+- **What can't be tokenized can't be represented.** A byte-level fallback (below)
+  is what guarantees *any* input — emoji, code, a language unseen in training —
+  can at least be encoded, even if inefficiently.
+
+### Bytes vs characters vs code points
+
+The unit BPE starts from matters. Two common designs:
+
+- **Character-level BPE** starts from Unicode code points. Simple, but the base
+  vocabulary is huge (Unicode has ~150k code points) and any unseen code point is
+  an out-of-vocabulary hole.
+- **Byte-level BPE** (GPT-2, GPT-4, most modern tokenizers) starts from the 256
+  possible **UTF-8 bytes**. The base vocabulary is exactly 256 and *nothing is
+  ever OOV* — worst case, an unseen character is spelled out as its raw bytes.
+  This is the design to build. A multi-byte character like `é` (2 UTF-8 bytes) or
+  `😀` (4 bytes) simply begins life as several base tokens that merges may later
+  fuse.
+
+Build the byte-level variant. It is the honest one and it is what production
+tokenizers actually do.
+
+### Byte-Pair Encoding, precisely
+
+BPE is a greedy compression scheme. **Training** learns a *merge list*; **encoding**
+replays it.
+
+**Training.** Start with the sequence represented as base tokens (the 256 bytes).
+Repeat until the vocabulary reaches the target size $V$:
+
+1. Count every adjacent token **pair** across the corpus.
+2. Pick the most frequent pair $(a, b)$.
+3. Mint a new token $c$, append the rule $(a, b) \to c$ to the merge list, and
+   replace every occurrence of the adjacent pair $a\,b$ with $c$.
+
+Each merge adds exactly one vocabulary entry, so after $m$ merges the vocab size is
+$256 + m$. The final vocabulary is the 256 bytes plus one entry per merge; the
+**merge list is ordered**, and that order is the model.
+
+**Encoding.** Given new text as bytes, repeatedly apply the *earliest-learned*
+applicable merge until no learned pair remains. Equivalently, greedily merge the
+adjacent pair with the lowest merge-rank. **Decoding** maps IDs back to their byte
+sequences and concatenates — decoding must be exact.
+
+**Complexity.** A naive trainer that re-scans the whole corpus each merge is
+$O(V \cdot N)$ for corpus length $N$ and $V$ merges — fine for the small corpus
+this week. Production trainers keep an incremental pair-frequency table and only
+update counts near changed positions; you may implement the naive version and just
+*note* where the incremental optimization would go.
+
+### The regex pre-tokenization split
+
+Production byte-level BPE does not run merges across the *entire* text. It first
+splits text into chunks with a regex (GPT-2's famous pattern keeps words,
+contiguous digit runs, and whitespace as separate pre-tokens) and only merges
+*within* a chunk. This is why `tiktoken` never produces a token spanning a
+word-boundary space+letter in surprising ways, and it is central to the
+number-handling divergence you will observe. Implement a simplified pre-tokenizer
+(split on whitespace and digit runs at minimum) so your tokenizer is comparable,
+and note the effect of removing it.
+
+### Measuring a tokenizer: compression ratio
+
+The headline efficiency number is **compression ratio** — how much text one token
+buys on average. Report it two clear ways:
+
+$$
+\text{bytes per token} = \frac{\text{total UTF-8 bytes}}{\text{total tokens}},
+\qquad
+\text{chars per token} = \frac{\text{total characters}}{\text{total tokens}}
+$$
+
+Higher is better (each token carries more text). A byte-level BPE with a few
+thousand merges typically reaches ~3–4 bytes/token on English prose; a production
+tokenizer with a ~50–100k vocabulary does better. The point of the week is not to
+*win* — your small vocab won't — but to see *where and why* the numbers differ.
+
+## Project structure
+
+You are writing this from scratch. A layout that separates the trainer, the
+codec, and the comparison harness:
+
+```
+week03-bpe-tokenizer/
+├── README.md
+├── pyproject.toml                # or requirements.txt: tiktoken (or tokenizers)
+├── data/
+│   ├── corpus.txt                # training text (public-domain, see Data)
+│   └── probes.txt                # curated edge cases: numbers, spaces, unicode, code
+├── src/
+│   ├── pretokenize.py            # regex split into pre-tokens
+│   ├── bpe_train.py              # learn merges from the corpus
+│   ├── bpe_codec.py              # encode / decode using a trained merge list
+│   ├── tokenizer.py              # BpeTokenizer: save/load + one clean interface
+│   └── reference.py              # adapter wrapping tiktoken behind the same API
+├── experiments/
+│   └── compare.py                # tokens-per-doc table + divergence probes
+├── tests/
+│   ├── test_roundtrip.py         # decode(encode(x)) == x for arbitrary bytes
+│   ├── test_merges.py            # a hand-checkable tiny corpus merges correctly
+│   └── test_vocab_size.py        # vocab == 256 + n_merges
+└── artifacts/
+    ├── compression_table.md      # or .csv
+    ├── divergence_report.md
+    └── merges.txt                # the learned merge list, for inspection
+```
+
+## Stub interfaces
+
+Signatures and shells only — fill in the bodies yourself.
+
+```python
+# bpe_train.py
+def train_bpe(corpus: list[bytes], num_merges: int) -> list[tuple[int, int]]:
+    """Learn an ordered merge list from a pre-tokenized corpus.
+
+    corpus: each element is one pre-token as a bytes object.
+    returns: ordered list of merges; merge i produces token id 256 + i,
+             where each merge is the (left_id, right_id) pair it fuses.
+    """
+    # TODO: represent each pre-token as a list[int] of byte ids
+    # TODO: loop num_merges times:
+    #   - count adjacent pairs across all pre-tokens (collections.Counter)
+    #   - pick max-count pair; append to merges; splice it in everywhere
+    ...
+```
+
+```python
+# bpe_codec.py
+def encode(text: str, merges: list[tuple[int, int]],
+           pretokenize) -> list[int]:
+    """Bytes -> token ids by greedily applying the lowest-rank merge available
+    within each pre-token until none apply."""
+    ...
+
+def decode(ids: list[int], vocab: dict[int, bytes]) -> str:
+    """Token ids -> exact original text. Concatenate each id's byte sequence,
+    then utf-8 decode. Must be the exact inverse of encode on any input."""
+    ...
+```
+
+```python
+# tokenizer.py
+class BpeTokenizer:
+    """Trainable byte-level BPE tokenizer with the same surface as the reference."""
+    def __init__(self, merges: list[tuple[int, int]]) -> None:
+        # TODO: build vocab dict {id: bytes} from base 256 + merges
+        ...
+    @classmethod
+    def train(cls, text: str, num_merges: int) -> "BpeTokenizer": ...
+    def encode(self, text: str) -> list[int]: ...
+    def decode(self, ids: list[int]) -> str: ...
+    def save(self, path: str) -> None: ...        # persist merges (+ any config)
+    @classmethod
+    def load(cls, path: str) -> "BpeTokenizer": ...
+```
+
+```python
+# reference.py
+class ReferenceTokenizer:
+    """Adapter so tiktoken (or HF tokenizers) is measurable through one API."""
+    def __init__(self, name: str = "cl100k_base") -> None: ...
+    def encode(self, text: str) -> list[int]: ...
+    def decode(self, ids: list[int]) -> str: ...
+```
+
+## Data
+
+You need two files, both **public-domain** and committed for reproducibility:
+
+- **`corpus.txt`** — a small training corpus (a single Project Gutenberg book, or
+  the Tiny Shakespeare file, ~1 MB). Big enough to learn meaningful merges, small
+  enough to train the naive BPE in seconds-to-minutes.
+- **`probes.txt`** — a *hand-curated* set of edge cases you already suspect will
+  diverge: multi-digit numbers (`1234567`, `3.14159`, `2024-01-01`), whitespace
+  patterns (leading spaces, tabs, runs of spaces, indented code), non-ASCII
+  (`café`, `naïve`, `Москва`, `東京`), emoji, and a short code snippet. These
+  probes are the whole point of the divergence analysis — choose them
+  deliberately.
+
+No secrets, no API keys, nothing to `.env` — the reference tokenizer runs locally.
+
+## How to build it — milestones
+
+1. **Pre-tokenizer.** Implement the regex split; test it on the probes so you
+   understand what chunks BPE will and won't merge across.
+2. **Trainer.** Implement `train_bpe`; validate on a tiny hand-workable corpus
+   where you can compute the first two or three merges by hand
+   (`test_merges.py`).
+3. **Codec + round-trip.** Implement `encode`/`decode`; make `test_roundtrip.py`
+   pass on arbitrary bytes (including invalid-UTF-8 fragments and emoji). This is
+   the correctness gate — do not proceed until decode is the exact inverse of
+   encode.
+4. **Reference adapter.** Wrap `tiktoken` behind the same interface.
+5. **Comparison harness.** Produce the tokens-per-document table and the
+   divergence probes; write the report.
+
+Budget: pre-tokenizer + trainer ~4–5 h, codec + round-trip debugging ~3–4 h,
+reference adapter ~1 h, comparison + writeup ~4–5 h — roughly 15–20 hours.
+
+## Benchmark: compression and divergence
+
+This is the **checkable artifact** — the two-part comparison that demonstrates the
+abstract's "tokens-per-document table alongside specific inputs where the two
+tokenizers diverge" claim.
+
+**Part 1 — tokens-per-document table.** Run both tokenizers over a held-out set of
+documents (not the training corpus) and report, per document and in aggregate:
+character count, byte count, your-tokenizer token count, reference token count, and
+both compression ratios (bytes/token). Expected shape: the production tokenizer
+compresses better (fewer tokens) because its vocabulary is far larger; your small
+BPE trails but should still be dramatically better than the 1 byte/token floor of
+no merging. Report the ratio gap honestly rather than tuning to beat it.
+
+| document | chars | bytes | yours (tok) | ref (tok) | yours B/tok | ref B/tok |
+| -------- | ----- | ----- | ----------- | --------- | ----------- | --------- |
+| doc1     | …     | …     | …           | …         | …           | …         |
+| **total**| …     | …     | …           | …         | …           | …         |
+
+**Part 2 — divergence probes.** For each curated probe, show the *token boundaries*
+from both tokenizers side by side (render each token's decoded text, e.g. with `|`
+separators) and the token count. The expected, explainable findings:
+
+- **Numbers.** A long number splits differently — often the reference groups digits
+  in fixed-size chunks while yours splits by learned frequency — which is the
+  mechanistic reason models are inconsistent at arithmetic.
+- **Whitespace / indentation.** Leading spaces and runs of spaces tokenize very
+  differently; this is why code (heavy on indentation) has notably different token
+  costs between tokenizers.
+- **Unicode / emoji.** A single visible character becomes several byte-level
+  tokens; show `café` or `😀` fragmenting, and confirm both still round-trip
+  exactly despite the fragmentation.
+
+**Report.** `artifacts/divergence_report.md` embeds the table, shows each probe's
+side-by-side segmentation, and ends with one paragraph tying at least two of the
+divergences to a concrete model behavior ("why LLMs miscount digits", "why code is
+token-expensive"). That paragraph is the point of the week.
+
+## How to run and test
+
+Sketch of the entry points and the test suite:
+
+```bash
+# train your tokenizer on the corpus and save the merge list
+python -m src.tokenizer train --corpus data/corpus.txt --merges 2000 --out artifacts/
+
+# produce the comparison table and divergence report
+python -m experiments.compare --docs data/heldout/ --probes data/probes.txt
+```
+
+Correctness this week lives in the tests:
+
+- **`test_roundtrip.py`** — the gate. `decode(encode(x)) == x` for a range of
+  inputs including ASCII, multibyte unicode, emoji, whitespace runs, and a raw
+  random-bytes fragment. Byte-level design makes this achievable for *any* input;
+  if it fails, your byte/ID mapping is wrong.
+- **`test_merges.py`** — on a tiny corpus small enough to work by hand, assert the
+  first few learned merges are exactly the most-frequent adjacent pairs, in order.
+- **`test_vocab_size.py`** — vocabulary size equals `256 + num_merges`, catching
+  off-by-one and duplicate-merge bugs.
+
+## Mental model to carry forward
+
+A tokenizer is a *learned, frozen compression codec* that sits between all text and
+the model, and it quietly sets three things every later week cares about: the cost
+of a request (tokens billed), the amount of context that fits (token budget), and
+the sub-structure the model can reason over (why digits, spelling, and rare words
+behave oddly). "The model is bad at X" is, surprisingly often, "the tokenizer
+represents X badly" — and now you can check which one it is by looking at the
+segmentation directly.
+
+## Stretch goals (optional)
+
+- Implement the **incremental pair-count** optimization and measure the training
+  speedup vs the naive re-scan on a larger corpus.
+- Add a **special-token** mechanism (`<|endoftext|>`) and confirm it is never split
+  by merges.
+- Reproduce a **specific arithmetic failure**: pick two numbers whose digit
+  tokenization differs, and show how that predicts which additions a small model
+  gets wrong.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. A small corpus and a modest vocabulary (a few thousand
+  merges) keep both training and comparison fast on any laptop.
+- **Cost:** **\$0.** No hosted API and no rented compute — the reference tokenizer
+  (`tiktoken` / `tokenizers`) runs entirely locally.
+- **Subscriptions:** None. No Docker, no API key, no cloud account this week.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Corpus fetcher, `tiktoken` wrapper, tokens-per-document table formatter, and probe runner.
+- **Inspect or write yourself:** Byte-level BPE pair-counting/merge training loop, ordered merge-rank replay in `encode`, and the pre-tokenization regex split.
+- **Break on purpose:** Remove the regex pre-tokenizer (watch merges cross word/space boundaries weirdly) and encode digits (`1234` vs `1235`), trailing spaces, and non-English UTF-8 to see why models struggle with spelling/math.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Andrej Karpathy, *Let's build the GPT Tokenizer* (YouTube) — unforgettable deep dive into BPE, UTF-8 bytes, and real tokenizer failure modes.
+- OpenAI [`tiktoken`](https://github.com/openai/tiktoken) README & interactive tokenizer playground.
+
+**Canonical paper / spec (optional 10-min check):**
+- Sennrich et al. (2016), [*Neural Machine Translation of Rare Words with Subword Units*](https://arxiv.org/abs/1508.07909) — Algorithm 1 (10 lines of BPE).

@@ -1,0 +1,367 @@
+---
+id: deep-learning-overview
+title: 'Language Models: From Scratch to Post-Training — 20 Core Builds'
+status: active
+source_path: deep-learning/README.md
+---
+# Language Models: From Scratch to Post-Training — 20 Core Builds
+
+**Course 4 of the [AI Engineering in 100 Weeks](../README.md) series — theory & frontier deep-dive.**
+**Background: PyTorch training and attention concepts; individual guides give exact prerequisites.**
+
+## Overview
+
+[Foundations](../foundations/README.md) taught you to build attention and a
+transformer block once, then treat the model mostly as a component to engineer
+around. This course goes the other direction: build *everything* underneath a modern
+LLM from raw tensors, including your own autodiff engine, and carry it all the way
+through a full pretraining → SFT → RLHF/DPO pipeline, so that every stage of "how a
+model like the one you used in Foundations came to exist" is something you built and
+can explain, not something you took on faith.
+
+The course reuses the attention and tokenization knowledge established in Foundations
+instead of assigning those mechanisms a second full build. The difference here is
+depth and origin: you derive backprop itself, build multi-head attention on your own
+engine, and carry it through the pretraining/post-training pipeline that Foundations
+consumed via libraries. By Guide 16 you'll have a small model that went through every stage
+(pretrained → SFT → RLHF/DPO'd) that you built and understand end-to-end. Two
+final weeks then take that finished model and compress it (knowledge
+distillation) and compose it (mixture-of-experts and weight-space merging), and
+two further weeks add verifiable-reward post-training (RLVR/GRPO) and
+synthetic-data curation, closing the course at Guide 20.
+
+## Prerequisites
+
+- **Model-building background:** comfort with PyTorch training loops and the shape of
+  attention computations. Guide 6 links back to the relevant Foundations material, but
+  completing the whole Foundations course is not required.
+- **Math**: multivariate calculus (Jacobians, chain rule through composed functions),
+  linear algebra, and enough probability to read a KL-divergence term without
+  flinching (Week 15 uses one directly).
+- Comfort reading small ML papers (you'll fit power-law curves in Week 11 and
+  implement Bradley-Terry and PPO-style objectives in Weeks 14–15 directly from
+  their defining equations).
+
+## Hardware requirements
+
+- Guides 1–7 run entirely on CPU — toy scale by design.
+- Guides 9–20 (data pipelines, scaling laws, SFT, reward modeling, PPO, DPO,
+  distillation, mixture-of-experts, verifiable-reward RL, synthetic data) benefit
+  from a single consumer GPU; a free Colab T4 or a RunPod spot instance
+  (~\$0.20–\$0.40/hr) is sufficient. No week needs more than one GPU — the scaling-law
+  week (11) trains several *small* models, not one large one.
+
+## Cost & subscriptions
+
+- **Target total cost: under \$50** across the course, almost entirely spot/free GPU
+  hours for Weeks 9–20.
+- **Docker** is optional here (this course is training-loop-focused, not
+  service-focused) but handy for reproducible environments.
+- No hosted LLM API is required — every week trains or evaluates a model you built
+  yourself, on data small enough to run on rented or free GPU time.
+
+## Active core guides
+
+The from-scratch attention and tokenizer duplicates remain available through the
+[elective index](../optional_electives/README.md); the table below is the active core.
+
+| Week | Topic | Prerequisites |
+|------|-------|---------------|
+| 1 | [Autograd Engine From Scratch](week01.md) | — |
+| 2 | [MLP + the Optimizer Zoo](week02.md) | 1 |
+| 3 | [Regularization & Generalization](week03.md) | 1–2 |
+| 4 | [RNN/LSTM From Scratch](week04.md) | 1–3 |
+| 9 | [A Real Data Pipeline](week09.md) | (1–3), Foundations Weeks 1–3 |
+| 10 | [Training Loop Engineering](week10.md) | 1–2, 9, Foundations Weeks 1–2 |
+| 11 | [Scaling Laws, Empirically](week11.md) | 9–10 |
+| 12 | [A Pretraining Eval Harness](week12.md) | 9–11 |
+| 24 | [Parallelism at Scale: Memory Math & 5D Distributed Training](week24.md) | 10, Foundations Week 38 |
+| 13 | [Supervised Fine-Tuning (SFT)](week13.md) | 10, 12, Foundations Week 3 |
+| 14 | [Reward Modeling](week14.md) | 1–2, 13 |
+| 15 | [RLHF With PPO](week15.md) | 1–2, 10, 13–14 |
+| 16 | [DPO, and PPO vs. DPO](week16.md) | 13–15 |
+| 17 | [Knowledge Distillation From Scratch](week17.md) | 1–2, 9–12, 15 |
+| 18 | [Mixture-of-Experts and Model Merging](week18.md) | 13–16 |
+| 19 | [Verifiable-Reward Post-Training (RLVR and GRPO)](week19.md) | 13–16 |
+| 20 | [Synthetic Data Generation and Curation](week20.md) | 9, 12–13, 16 |
+| 21 | [Mechanistic Interpretability: Logit Lens, Probing, Patching & SAEs](week21.md) | Foundations Weeks 2, 37 |
+| 22 | [Vision-Language Models & Multimodal Architecture Foundations](week22.md) | Foundations Weeks 1–2, AI Apps Week 16 |
+| 23 | [Diffusion Models & Flow Matching From First Principles](week23.md) | 1–2 |
+
+### Electives (deduplicated against Foundations Weeks 1–2)
+
+- [Guide 6 — Multi-Head Attention + Positional Encoding on Custom Autograd](../optional_electives/week128.md)
+- [Guide 7 — The Full Transformer Block on Custom Autograd](../optional_electives/week129.md)
+
+---
+
+### Arc 1 — Foundations of Learning (Weeks 1–4)
+
+#### Week 1. Autograd Engine From Scratch
+Backpropagation is graph traversal, not magic, and no training instability can be
+debugged without tracing the graph that produced it. This week builds a tiny
+reverse-mode automatic differentiation engine from scratch — scalar or
+small-tensor — supporting addition, multiplication, matrix multiplication, and a
+couple of nonlinearities. Gradient checks against finite-difference
+approximations confirm correctness to a specified numerical tolerance across a
+suite of hand-built computation graphs. Every later training loop in this course
+is now a fully transparent box: nothing past this week is "the framework does it."
+
+#### Week 2. MLP + the Optimizer Zoo
+Adaptive optimizers converge faster than plain gradient descent, but they can
+also misbehave in specific, predictable ways that SGD doesn't. This week trains
+an MLP on a small tabular or image task using SGD, momentum, and Adam, each
+implemented by hand on top of the Week 1 autograd engine, and visualizes the loss
+landscape along with each optimizer's trajectory through it. The resulting
+trajectory plots and convergence-speed comparison, run from identical
+initializations, make each optimizer's behavior around sharp minima and saddle
+points directly visible. The result is a first-hand account of why adaptive
+optimizers converge faster, and exactly where that speed can misbehave.
+
+#### Week 3. Regularization & Generalization
+Generalization is a measurable, controllable property of a model, not something
+you hope for after training finishes. This week implements dropout, weight
+decay, and BatchNorm/LayerNorm from scratch, deliberately overfits a small
+model, and then applies each regularizer one at a time to observe the
+train/validation gap close. The resulting gap curves, isolated per regularizer
+and then combined, quantify each technique's individual contribution to closing
+the same overfit. Generalization becomes a dial you can turn and measure, not a
+property you discover after the fact.
+
+#### Week 4. RNN/LSTM From Scratch
+Understanding exactly why recurrence struggles with long sequences is what makes
+attention, the subject of the next arc, feel inevitable rather than arbitrary.
+This week builds a vanilla RNN and an LSTM by hand on a toy sequence task — a
+copy task or character-level language modeling — instrumenting gradient norms
+through time as the network trains. The resulting gradient-norm-versus-timestep
+plots show vanishing gradients emerging clearly in the RNN and LSTM gating
+measurably mitigating them on the same task. This motivates attention directly:
+it is the specific failure mode attention was invented to route around.
+
+---
+
+### Arc 2 — Attention & Transformers (Core Guides 6–7)
+
+#### Week 6. Multi-Head Attention + Positional Encoding
+Multiple attention heads and explicit position injection are both necessary, and
+each has a measurable, distinct effect on model behavior that is worth
+isolating. This week briefly re-derives scaled dot-product attention on the custom
+autograd engine, then extends it to multi-head
+attention and implements both sinusoidal/absolute and rotary (RoPE) positional
+encodings, then compares their extrapolation behavior on sequences longer than
+those seen in training. The resulting accuracy-versus-length curves show RoPE
+holding up substantially better than sinusoidal encoding beyond the training
+length. The exercise pins down why multiple heads help and why position must be
+injected explicitly rather than left for the model to infer.
+
+#### Week 7. The Full Transformer Block
+The residual stream is the backbone that every later architectural variant —
+mixture-of-experts, adapters, LoRA — reads from and writes to, and it is worth
+building once with full understanding of every sublayer. This week constructs
+both an encoder-only and a causal decoder-only transformer block from the Week
+5/6 attention primitives, then trains the decoder-only version as a tiny
+character-level language model. A training-stability comparison between
+pre-norm and post-norm placement, at matched learning rates, shows pre-norm
+training measurably more reliably. The residual stream established here is the
+architectural fact every later transformer variant is a modification of.
+
+---
+
+### Arc 3 — Pretraining Pipeline (Weeks 9–12)
+
+#### Week 9. A Real Data Pipeline
+Data pipeline bugs silently cap model quality more often than architecture bugs
+do, and they are far harder to notice once a training run is underway. This
+week builds a streaming dataloader that packs variable-length sequences
+efficiently, shuffles at scale without loading the full dataset into memory,
+and performs basic near-duplicate detection. A throughput benchmark comparing
+packed against naive padding, plus a measured deduplication rate against a
+corpus with known injected duplicates, quantifies both improvements directly.
+This unglamorous pipeline layer determines whether the pretraining run in Arc 3
+is even measuring what it appears to measure.
+
+#### Week 10. Training Loop Engineering
+There is a real gap between a training loop that runs and one that scales, and
+this week makes that gap concrete rather than theoretical. Gradient
+accumulation and mixed-precision training are implemented by hand, even on a
+single GPU or CPU, and a toy two-process data-parallel setup is simulated to
+verify gradient synchronization correctness. Loss-curve equivalence between
+accumulated and full-batch training, alongside verified gradient agreement
+across the simulated processes, confirms both implementations behave as
+intended. The result is first-hand understanding of what actually happens under
+a distributed training framework when `gradient_accumulation_steps` or
+`world_size` is set.
+
+#### Week 11. Scaling Laws, Empirically
+Scaling behavior is measurable from your own experiments, not something to take
+on faith from a plot in someone else's paper. This week trains several model
+sizes on the same toy dataset using the Arc 2–3 stack, records loss as a
+function of parameters, compute, and data, and fits a power law to the
+resulting curve. The fitted exponents are compared directly against published
+Chinchilla-style values, with explicit discussion of where and why they
+diverge at toy scale. Scaling laws stop being a slide from a paper and become a
+curve derived from data generated by hand.
+
+#### Week 12. A Pretraining Eval Harness
+Whether a pretraining run is actually good needs a concrete, automatable answer
+before any post-training is worth attempting. This week builds a mini
+evaluation harness combining held-out perplexity with a couple of simple
+few-shot downstream tasks, scored automatically against the Arc 3 checkpoints.
+The resulting eval report tracks perplexity and few-shot accuracy across
+training checkpoints from Week 11's runs, establishing a clear trend. This
+harness sets the bar a pretraining run must clear before spending any further
+compute on post-training.
+
+---
+
+### Arc 4 — Post-Training (Weeks 13–16)
+
+#### Week 13. Supervised Fine-Tuning (SFT)
+Supervised fine-tuning is the first and cheapest alignment step — teaching
+format and behavior rather than new knowledge — and it's worth seeing exactly
+what that means at the loss-masking level. This week builds an SFT pipeline on
+a small instruction dataset using the Arc 3 pretrained checkpoint, masking the
+loss on prompt tokens, and qualitatively compares outputs before and after
+fine-tuning. Before/after response samples on held-out instructions, plus a
+measured comparison of masked versus unmasked loss, show loss masking is not a
+minor implementation detail but a determining factor in output quality. SFT
+emerges as the first, cheapest lever in the alignment pipeline that follows.
+
+#### Week 14. Reward Modeling
+Turning human or AI preferences into a differentiable scalar signal is the
+prerequisite for every RL-based alignment method that follows. This week builds
+a reward model from pairwise preference data using the Bradley-Terry loss,
+trained on top of the Week 13 SFT model. Held-out pairwise accuracy — how often
+the reward model correctly ranks the chosen response above the rejected one —
+is measured directly against chance. The resulting scalar reward signal is
+exactly what the RL-based post-training method in Week 15 optimizes against.
+
+#### Week 15. RLHF With PPO
+The KL penalty back to the reference policy is load-bearing in RLHF, not a
+regularization afterthought — remove it and you get reward hacking rather than
+alignment. This week implements a simplified PPO loop optimizing the Week 13
+SFT model against the Week 14 reward model, with a KL penalty constraining it
+to the frozen reference policy. Training with and without the KL term produces
+starkly different reward curves: fluent-looking but degenerate outputs emerge
+quickly once the constraint is removed. The result demonstrates directly why
+the KL term is the difference between optimizing a proxy and actually aligning
+the policy.
+
+#### Week 16. DPO, and PPO vs. DPO
+Direct Preference Optimization offers an RL-free route to the same objective
+PPO was solving, derived from the same Bradley-Terry preference model used in
+Week 14, and this week closes the post-training arc with a direct, apples-to-apples
+comparison. DPO is implemented from scratch on the identical preference data
+used for reward modeling, and the resulting model is compared head-to-head
+against the Week 15 PPO model on the same evaluation set. A measured win rate
+and training-stability comparison between the two, starting from the identical
+checkpoint and data, produces a first-hand answer to when each method is
+preferable. The result is a fully post-trained model — pretrained, then SFT'd,
+then RLHF/DPO'd — built and understood at every stage, with a direct empirical
+answer to why you'd pick PPO or DPO rather than one taken from a paper.
+
+---
+
+### Arc 5 — Compression & Composition (Weeks 17–18)
+
+#### Week 17. Knowledge Distillation From Scratch
+Small models are how trained capability actually gets deployed, and knowledge
+distillation is the mechanism that transfers a large teacher's behavior into a
+small student rather than retraining the student from hard labels alone. This
+week implements distillation by hand on top of the course's own autograd and
+transformer stack: a soft-target loss matching the student's outputs to the
+teacher's temperature-scaled logits via KL divergence, optionally combined with
+the standard hard-label cross-entropy, trained against a frozen teacher from the
+pretraining or post-training arc. Student accuracy or perplexity and inference
+latency are measured across student sizes, and the temperature and the
+soft-versus-hard-label mix are ablated to isolate what distillation contributes
+over training the identical small student on hard labels only. The results make
+the soft-target signal's value concrete — the student trained on the teacher's
+full distribution beats the same student trained on labels — turning "distilled
+model" from a label on a download into a training procedure you built and
+measured.
+
+#### Week 18. Mixture-of-Experts and Model Merging
+Scaling capability without scaling inference cost or retraining is the shared
+goal behind two very different mechanisms, and this week builds both against the
+transformer stack constructed earlier in the course. A sparse mixture-of-experts
+layer is implemented with top-k gating and a load-balancing auxiliary loss, so
+parameter count grows while active FLOPs per token stay roughly fixed; expert
+utilization and quality are measured against a dense layer with matched active
+parameters, and the load-balancing term is ablated to show experts collapsing
+onto a few without it. Separately, weight-space model merging is implemented —
+task arithmetic and spherical interpolation (SLERP) over two checkpoints
+fine-tuned on different tasks — and the merged model is evaluated on both tasks
+against each parent and against a jointly-trained baseline, with no gradient
+steps taken to produce it. The results place both mechanisms on measured
+footing: MoE buys capacity at constant active compute only when routing stays
+balanced, and merging recovers multi-task behavior for free when the parents are
+compatible, each a concrete weight-space operation on the residual stream rather
+than a diagram in a paper.
+
+---
+
+### Arc 6 — Verifiable Rewards and Synthetic Data (Weeks 19–20)
+
+#### Week 19. Verifiable-Reward Post-Training (RLVR and GRPO)
+The PPO pipeline from Week 15 optimizes against a *learned* reward model that can
+itself be gamed, but for tasks with a checkable answer — arithmetic, code that
+must pass tests, output that must match a schema — the reward can be computed
+directly and cannot be hacked the same way. This week implements reinforcement
+learning from verifiable rewards on the Week 13 SFT checkpoint: a programmatic
+reward function (unit tests pass, final answer matches, format validates) replaces
+the reward model, and Group-Relative Policy Optimization removes the value network
+entirely by sampling a group of K completions per prompt and using their mean
+reward as the baseline, with a KL penalty back to the reference policy just as in
+Week 15. Pass-rate on held-out verifiable tasks is measured before and after
+training and compared against both the Week 13 SFT baseline and the Week 15
+reward-model PPO run, with the group size K and the KL term ablated to show the
+group baseline replacing the critic and the KL penalty preventing the same
+reward-hacking collapse seen in Week 15. An optional process-reward variant scores
+intermediate steps rather than only the final outcome. The result is the
+post-training recipe behind modern reasoning models — verifiable rewards plus
+critic-free GRPO — built on your own model and measured against the PPO and SFT
+baselines it improves on.
+
+#### Week 20. Synthetic Data Generation and Curation
+Post-training quality is bounded by data quality far more than by the optimizer,
+and most of the gain that separates a mediocre fine-tune from a good one comes
+from generating the right data and then throwing most of it away rather than from
+tuning learning rates. This week builds the data side of post-training end to end:
+a teacher model generates candidate instruction/response (or preference) pairs,
+and a curation pipeline then deduplicates them, quality-filters with a scorer or
+rubric, balances for difficulty and diversity, and — critically — decontaminates
+the set against the evaluation benchmark so measured gains are real. The Week 13
+SFT (or Week 16 DPO) recipe is retrained on raw synthetic data versus the same
+volume after curation, isolating curation's contribution to downstream eval, and a
+separate experiment shows how much apparent accuracy evaporates once the training
+set is decontaminated against the eval. Data curation emerges as the
+highest-leverage and most underrated lever in post-training, with each filtering
+stage's individual contribution measured rather than assumed — and with a concrete
+demonstration of why an undecontaminated pipeline reports numbers it hasn't earned.
+
+---
+
+### Notes on sequencing
+
+- Arc 1 can be skimmed if you're confident on backprop/optimization fundamentals from
+  Foundations or prior experience — Arc 2 doesn't strictly depend on Arc 1's code,
+  only on having an autograd engine to plug into (Week 4's RNN motivation can be read
+  rather than built if you're pressed for time).
+- Weeks 13–16 assume the model coming in is *your* Week 7–12 model, but any small
+  open checkpoint works equally well if you want faster iteration through Arc 4.
+- Arc 5 (Weeks 17–18) is optional and independent: distillation and
+  mixture-of-experts/merging build on the model from Arcs 2–4 but not on each other,
+  and either can be skipped without affecting the rest.
+- Arc 6 (Weeks 19–20) extends post-training rather than following Arc 5
+  conceptually: Week 19's verifiable-reward GRPO is the critic-free,
+  unhackable-reward successor to the Week 15 PPO run and builds on the Week 13/15
+  stack, and Week 20's synthetic-data curation feeds the Week 13 SFT recipe. Both
+  are independent of Arc 5's compression work.
+- End state: a small model that's been through the full pipeline (pretrained → SFT →
+  RLHF/DPO) that you built and can explain every stage of, a direct empirical
+  answer to how PPO and DPO compare on your own data, and the tools to compress and
+  compose that model afterward.
+- The repeated single-head attention and tokenizer builds remain available in the
+  [optional_electives](../optional_electives/README.md). Active guide IDs are stable, so numeric gaps are
+  intentional.

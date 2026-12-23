@@ -1,0 +1,188 @@
+---
+id: enterprise-ai-overview
+title: Enterprise AI Engineering — 7 Core Builds
+status: active
+source_path: enterprise-ai/README.md
+---
+# Enterprise AI Engineering — 7 Core Builds
+
+**Course 3 of the [AI engineering in 100 weeks](../README.md) series.**
+**Background: [Foundations](../foundations/README.md); individual guides specify the concepts they require.**
+
+## Overview
+
+The other courses teach you to build and reason about AI systems. None of them teach
+the layer enterprise buyers actually gate on: access control, compliance, deployment
+constraints, cost accountability, and the documents that get a project approved or
+killed. Several weeks here deliberately end in a *document*, not just code, because
+that's a real deliverable in this kind of role — and because "wrote a defensible
+design doc" is a portfolio artifact almost nobody else's has.
+
+## Prerequisites
+
+- Foundations background in agents, retrieval, and basic service development. Follow
+  each guide's stated prerequisites; Guide 1 requires agent/tool-calling concepts and
+  [Foundations 35](../foundations/week35.md) or equivalent understanding of
+  identity and resource permissions.
+- Guide 1 uses trusted synthetic identities to test authorization independently of login.
+  Connecting an established login implementation is an optional extension.
+- Comfort writing structured prose (a design doc, a rubric, a memo) — several weeks'
+  deliverable is a document reviewed for clarity and completeness, not just code.
+
+## Hardware requirements
+
+- Every week runs on CPU; none require a GPU. This course is about systems and
+  process design around a model, not the model's own compute.
+
+## Cost & subscriptions
+
+- **Target total cost: under \$50.** Most of that budget goes to a small hosted LLM
+  API allowance (any of OpenAI/Anthropic/Azure OpenAI/Bedrock) plus incidental cloud
+  resource costs for Week 4. Guides 1 and 3 have a $0 core path.
+- **Docker** is used for service-based guides; Guides 1 and 3 run locally without it.
+- **One cloud account (Azure or AWS)** — this course is where the series' cloud
+  content concentrates: Week 4 specifically needs a private-endpoint/network-isolated
+  deployment (Azure Private Link + Azure OpenAI, or AWS PrivateLink + Bedrock, both
+  work). Guide 3 uses a local simulated document source; a real workplace connector
+  is an optional extension.
+- Guide 1's deterministic core requires no hosted model or identity-provider account.
+  A real login adapter or hosted-model experiment is optional.
+
+## Active core guides
+
+| Guide | Topic | Prerequisites |
+|------|-------|---------------|
+| 3 | [Permission-Aware RAG](week03.md) | Foundations 16, 35; Systems 7 |
+| 2 | [PII Redaction + Immutable Audit Log](week02.md) | — |
+| 4 | [Network-Isolated Deployment](week04.md) | — |
+| 5 | [Auditable Decision Traces](week05.md) | 2–3 |
+| 7 | [Cost Attribution and Chargeback](week07.md) | 3 |
+| 8 | [Data Lifecycle and Right-to-Delete](week08.md) | 2–3 |
+| 9 | [Build-vs-Buy Vendor Evaluation](week09.md) | — |
+
+### Electives
+
+- [Guide 1 — Agent Tool Authorization and Resource Permissions](../optional_electives/week113.md) *(deduplicated from core; covered by [Foundations Guide 35](../foundations/week35.md) and [Systems Guide 7](../systems-security/week07.md))*
+- [Guide 6 — SLA-Driven Reliability and Rollback](../optional_electives/week114.md)
+- [Guide 10 — Capstone: Design Doc + Non-Technical Pitch](../optional_electives/week115.md)
+
+---
+
+#### Week 1. Agent Tool Authorization and Resource Permissions
+
+Build a small support agent that can read tickets and add internal notes. An analyst
+can read tickets assigned to them; a support lead can read and annotate tickets in their
+organization. Neither can access another organization's tickets. You will deliberately
+make the agent request forbidden operations, then inspect the tool results and stored
+notes to see where authorization was enforced.
+
+The artifact is a permission matrix, an enforced tool dispatcher, and a reproducible
+report of allowed and denied calls. Login concepts come from Foundations; this week
+focuses on checking the user, action, and particular resource at every tool call.
+
+#### Week 2. PII Redaction + Immutable Audit Log
+Compliance isn't "did we do the right thing," it's "can we prove we did,"
+after the fact, without re-running anything. This week builds a pipeline that
+redacts PII before it reaches the LLM and reversibly reconstructs it in the
+response, alongside an append-only audit log recording every request,
+redaction, and decision. What happened and why for a past request is
+reconstructed from the audit log alone, with no access to the original live
+request. Compliance becomes a provable, after-the-fact-checkable property
+rather than a policy statement.
+
+#### Week 3. Permission-Aware RAG
+
+Build a small document assistant that copies documents and permissions from a simulated
+workplace source. Ask the same question as an employee and as a human-resources (HR)
+user, then remove the HR user's access while the search index is out of date. Inspect
+which documents reach retrieval results, citations, and the answer generator.
+
+You will implement incremental synchronization, permission-constrained retrieval, and
+checks for deletion, revocation, and failed synchronization. The result is a local
+experiment showing both what a user can retrieve and how quickly source changes become
+usable. No real workplace account or hosted model is required.
+
+#### Week 4. Network-Isolated Deployment
+"We can't send data to OpenAI" is an infrastructure requirement with a
+specific, checkable shape, not a policy statement. This week deploys a
+self-hosted or private-endpoint LLM inside a network-isolated environment
+with no internet egress, backed by a private model registry. Egress
+monitoring during a full request cycle confirms zero external calls are made.
+The result is a checkable, monitored proof of network isolation rather than a
+claim in a compliance questionnaire.
+
+#### Week 5. Auditable Decision Traces
+Explainability, in practice, is a logging and UI design problem at least as
+much as a model-choice problem. This week builds a system that produces a
+human-readable trace for a consequential decision — ticket routing, an
+approval or denial — covering inputs considered, retrieved evidence,
+reasoning steps, and the final decision, sufficient for someone who didn't
+build the system to review it afterward. A reviewer with no access to the
+builder or the code correctly reconstructs why a specific decision was made
+using only the trace. Explainability becomes a concrete deliverable a
+non-builder can actually use, not an abstract property claimed of the model.
+
+#### Elective Guide 6. SLA-Driven Reliability and Rollback
+Enterprise reliability is judged on how a system degrades and recovers, not
+on whether it ever fails. This week builds a service with a defined
+latency/uptime SLA, implements graceful degradation (falling back to a
+smaller model or a cached response) and alerting tied to a business metric,
+then simulates a failure and executes a rollback per a written playbook. A
+recorded incident-response run shows the failure injected, degradation
+triggered, rollback executed per the playbook, and SLA impact measured.
+Reliability engineering is judged by degradation and recovery quality, with a
+rehearsed playbook to prove it rather than an uptime number alone.
+
+#### Week 7. Cost Attribution and Chargeback
+Turning an engineering metric into a business metric is a distinct skill, and
+it's the one that actually gets budget approved. This week builds token/cost
+attribution per user, team, or feature, producing a report that translates
+raw usage into dollars saved or spent, written for a non-technical
+stakeholder. The chargeback report is reviewed for whether a non-engineer
+could act on it without further clarification. Cost attribution emerges as a
+business-facing deliverable rather than just a usage-logs query.
+
+#### Week 8. Data Lifecycle and Right-to-Delete
+Deleting data from an AI system is harder than deleting a row, because the
+data has been copied into places you have to remember exist. This week
+implements data lifecycle management — TTL-based expiry, and a "delete this
+user's data" request that finds and removes it across every store it was
+copied into, including logs, caches, and vector embeddings. A verified
+deletion confirms a specific user's data is absent from the primary store,
+logs, caches, and vector embeddings after the request completes. The result
+is a concrete inventory of every place user data actually ends up in a
+typical AI system, and proof it can all be found and removed.
+
+#### Week 9. Build-vs-Buy Vendor Evaluation
+This comparison, written down and defensible, is a real work product
+enterprise AI engineers are asked for, and "we should just build it" is
+rarely the right default answer. This week picks a specific enterprise use
+case and structurally evaluates two or three real options — a hosted API, a
+self-hosted model, a third-party platform — against a written rubric covering
+cost, compliance, latency, and lock-in risk, culminating in a decision memo.
+The completed memo carries a defensible recommendation backed directly by the
+rubric scores. The result is a rehearsed, real work product for the "tell me
+about a build-vs-buy decision you made" interview question.
+
+#### Elective Guide 10. Capstone: Design Doc + Non-Technical Pitch
+This document, not the code, is usually the actual gate a project has to
+pass before it ships in an enterprise. This week takes one earlier week's
+system and writes a full design doc — problem statement, alternatives
+considered, chosen approach and why, rollout plan, risks — as if it needs
+sign-off from a VP who isn't an engineer, paired with a one-page ROI summary
+for a non-technical stakeholder. A non-engineer reviewer is able to approve
+or reject the doc with specific, addressable feedback rather than confusion.
+The result is the artifact that actually gates enterprise AI projects,
+produced and rehearsed once, end to end.
+
+---
+
+### Notes on sequencing
+
+- Follow the active-guide table: each guide names the exact earlier concepts it reuses.
+- Guides 1, 6, and 10 are electives. Foundations 35 and Systems Guide 7 carry the core
+  resource-authorization and tool-boundary enforcement material, while the Systems and
+  Security course carries release, capacity, recovery, and operations synthesis.
+- If you only have time for three enterprise builds, Guides 2, 3, and 9 cover PII
+  redaction + audit logs, permission-aware retrieval, and a structured build-versus-buy
+  decision.

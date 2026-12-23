@@ -1,0 +1,406 @@
+---
+id: deep-learning-week-12
+title: DL12. A Pretraining Eval Harness
+status: active
+source_path: deep-learning/week12.md
+---
+# DL12. A Pretraining Eval Harness
+
+- **Course:** [Language Models: From Scratch to Post-Training](README.md)
+- **Arc:** 3 — Pretraining Pipeline
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Whether a pretraining run is actually any good needs a concrete, automatable
+answer before spending compute on post-training. This week builds a small
+evaluation harness that combines held-out perplexity with a couple of simple
+few-shot downstream tasks, scored automatically against your Arc 3 checkpoints.
+The deliverable is an eval report that tracks perplexity and few-shot accuracy
+across the training checkpoints from Week 11's runs and shows a clear,
+monotone-ish trend as training progresses. This harness is the bar a pretraining
+run must clear before any further compute is spent on SFT or RLHF in Arc 4.
+
+## Why this week exists
+
+Up to now you have trusted the training-loss curve. Training loss is necessary
+but not sufficient: it is measured on data the model saw, it is entangled with
+your tokenizer and packing choices, and it says nothing about whether the model
+can *do* anything. This week separates three distinct questions and gives each a
+number you can automate:
+
+1. **Does the model model held-out text well?** → perplexity on a held-out split.
+2. **Can it use context to solve a task it wasn't explicitly trained on?** →
+   few-shot accuracy on toy downstream tasks.
+3. **Is any of this improving as training proceeds?** → the same two metrics,
+   evaluated at every Week 11 checkpoint, plotted as a trend.
+
+The point of the harness is *comparability*: the same eval, run identically
+across checkpoints and across the several model sizes you trained in Week 11, so
+that differences you see are differences in the models and not in the
+measurement. A wobbly, non-deterministic eval is worse than none, because it
+launders noise into a decision.
+
+## Prerequisites
+
+- **Week 11 (Scaling Laws, Empirically)** — this harness consumes the checkpoints
+  it produced. You need at least one training run that saved intermediate
+  checkpoints; ideally the several model sizes from Week 11 so the report shows a
+  size axis as well as a training-step axis.
+- **Week 9 (A Real Data Pipeline)** — reuse the same tokenizer and a *held-out*
+  shard that was never in the training mix. Contamination between train and eval
+  silently inflates every number here.
+- **Week 7 (Transformer block) and Week 9 (data pipeline/tokenizer)** — you need to be able to load a
+  checkpoint, run a forward pass, and get per-token logits back.
+- Comfort with the idea that cross-entropy loss and perplexity are the same
+  measurement on two scales (see the math below).
+
+## Concepts and definitions
+
+### Perplexity
+
+Perplexity is the exponentiated average per-token negative log-likelihood. For a
+held-out sequence of tokens $x_1, \dots, x_N$ under model $p_\theta$,
+
+$$
+\text{PPL} = \exp\!\left( -\frac{1}{N} \sum_{i=1}^{N} \log p_\theta\big(x_i \mid x_{<i}\big) \right).
+$$
+
+The term inside the $\exp$ is exactly the mean cross-entropy loss (in nats) your
+training loop already computes. So perplexity is just $\text{PPL} = \exp(\bar{\mathcal{L}})$
+when $\bar{\mathcal{L}}$ is measured in nats. Intuition: a perplexity of $k$ means
+the model is, on average, as uncertain as if it were choosing uniformly among $k$
+equally likely next tokens.
+
+Two correctness details that dominate whether your number is trustworthy:
+
+- **Masking and normalization.** Sum log-likelihoods only over tokens you actually
+  predict, and divide by that same count. If you pack sequences (Week 9), padding
+  and cross-document positions must be excluded from both the numerator and $N$.
+  Off-by-one here is the single most common eval bug.
+- **Tokenizer dependence.** Perplexity is only comparable across models that share
+  a tokenizer. All your Week 11 models do, so you're fine — but never compare this
+  number against a model with a different vocabulary.
+
+To get a tokenizer-agnostic view, also report **bits per byte**, which normalizes
+by raw UTF-8 bytes instead of tokens:
+
+$$
+\text{BPB} = \frac{1}{B \ln 2} \sum_{i=1}^{N} \big(-\log p_\theta(x_i \mid x_{<i})\big),
+$$
+
+where $B$ is the number of bytes in the decoded text. BPB lets you sanity-check
+against published numbers even if your tokenization differs.
+
+### Few-shot downstream tasks
+
+A few-shot task presents $k$ solved examples ("shots") followed by a query, and
+scores the model's answer. You are *not* fine-tuning — you are measuring whether
+the pretrained model can pattern-match from context. Keep the tasks toy and
+deterministic so a tiny model has a chance and so scoring is unambiguous. Good
+candidates at this scale:
+
+- **A synthetic classification task** with a fixed label set (e.g. "is this toy
+  sentence about animals or vehicles?"), scored by **log-likelihood ranking**:
+  the predicted label is $\arg\max_{y} \log p_\theta(y \mid \text{prompt})$ over the
+  small set of candidate completions. This avoids brittle free-text parsing.
+- **A simple format/copy task** (reverse a short token sequence, close a bracket,
+  continue an arithmetic pattern) scored by **exact match** on greedy-decoded
+  output with a strict maximum length.
+
+Prefer likelihood-ranking scoring where the label set is closed — it is far less
+noisy than generating and parsing text, and it removes decoding hyperparameters
+from the measurement.
+
+### Determinism and noise
+
+Every knob that changes the number without changing the model is a bug source.
+Fix the eval-split RNG seed, use greedy decoding (temperature 0) for any
+generative task, sort tasks and examples deterministically, and hold shot
+selection fixed across checkpoints. The harness should produce **byte-identical
+reports** for the same checkpoint run twice.
+
+## What you're building
+
+A small, importable harness plus a CLI that walks a directory of checkpoints,
+runs a registry of tasks against each, and emits a machine-readable report and a
+human-readable summary.
+
+```
+week12-eval-harness/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # only if a checkpoint store needs a path/token
+├── eval/
+│   ├── __init__.py
+│   ├── harness.py               # orchestration: checkpoints × tasks → report
+│   ├── model.py                 # load a Week 11 checkpoint, forward pass, logits
+│   ├── perplexity.py            # held-out PPL + bits-per-byte
+│   ├── tasks/
+│   │   ├── __init__.py          # task registry
+│   │   ├── base.py              # Task protocol + Example dataclass
+│   │   ├── classify_likelihood.py
+│   │   └── copy_exact_match.py
+│   ├── scoring.py               # likelihood-rank + exact-match scorers
+│   └── report.py                # write JSON + Markdown/CSV, aggregate over ckpts
+├── data/
+│   ├── heldout.txt              # held-out shard (NOT in Week 11 training mix)
+│   └── fewshot/                 # tiny task files, checked in
+│       ├── classify.jsonl
+│       └── copy.jsonl
+├── reports/                     # generated; gitignored
+└── tests/
+    ├── test_perplexity.py       # PPL of a known distribution matches by hand
+    ├── test_scoring.py          # ranking + exact-match edge cases
+    └── test_determinism.py      # same checkpoint twice → identical report
+```
+
+### Key stub interfaces
+
+Task contract — everything the harness needs to run and score one task:
+
+```python
+# eval/tasks/base.py
+from dataclasses import dataclass
+from typing import Protocol, Sequence
+
+@dataclass(frozen=True)
+class Example:
+    prompt: str
+    # For closed-set tasks: the candidate completions to rank.
+    choices: tuple[str, ...] | None
+    # Index into `choices`, or the gold string for exact-match tasks.
+    target: int | str
+
+@dataclass(frozen=True)
+class TaskResult:
+    name: str
+    n: int
+    accuracy: float
+    # Optional extra metrics (e.g. per-class breakdown); keep JSON-serializable.
+    extra: dict
+
+class Task(Protocol):
+    name: str
+    n_shots: int
+
+    def examples(self) -> Sequence[Example]:
+        """Return the (deterministically ordered) eval examples."""
+        ...
+
+    def build_prompt(self, query: Example, shots: Sequence[Example]) -> str:
+        """Format k shots + the query into a single prompt string."""
+        ...
+
+    def score(self, model: "ModelAdapter", examples: Sequence[Example]) -> TaskResult:
+        """Run the task and return accuracy. Must be deterministic."""
+        ...
+```
+
+Model adapter — the only surface the tasks touch, so the harness doesn't care how
+Week 11 stored weights:
+
+```python
+# eval/model.py
+from dataclasses import dataclass
+
+@dataclass
+class ModelAdapter:
+    """Wraps a loaded Week 11 checkpoint behind a stable eval API."""
+
+    def logprobs(self, prompt: str, continuation: str) -> float:
+        """Sum of log p(continuation | prompt) over continuation tokens.
+
+        Used for likelihood-ranking. Must mask the prompt tokens out of the
+        sum and normalize consistently with `perplexity`.
+        """
+        ...  # TODO: tokenize, forward, gather log-softmax at target positions
+
+    def generate(self, prompt: str, max_new_tokens: int) -> str:
+        """Greedy (temperature 0) decode for exact-match tasks."""
+        ...  # TODO: argmax loop; stop on EOS or max_new_tokens
+
+def load_checkpoint(path: str) -> ModelAdapter:
+    """Load a Week 11 checkpoint safely and return an adapter.
+
+    Security: load weights with weights_only loading (no arbitrary pickle
+    execution). Treat any checkpoint you did not produce as untrusted.
+    """
+    ...  # TODO: torch.load(..., weights_only=True); rebuild model; eval()
+```
+
+Perplexity over a held-out file:
+
+```python
+# eval/perplexity.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class PerplexityResult:
+    nll_nats: float      # mean negative log-likelihood per token
+    perplexity: float    # exp(nll_nats)
+    bits_per_byte: float
+    n_tokens: int
+
+def evaluate_perplexity(model, text: str, *, stride: int) -> PerplexityResult:
+    """Sliding-window PPL over `text`.
+
+    Use overlapping windows of the model's context length with the given
+    `stride`, counting each target token exactly once. Exclude padding and
+    the first window's context tokens from the average.
+    """
+    ...  # TODO: window the token stream; accumulate summed NLL and token count
+```
+
+Orchestration and report:
+
+```python
+# eval/harness.py
+def run(checkpoints_dir: str, out_dir: str, task_names: list[str], seed: int) -> dict:
+    """For each checkpoint × task, produce metrics; aggregate into one report.
+
+    Returns the in-memory report dict; also written to disk by eval/report.py.
+    """
+    ...  # TODO: discover checkpoints (sorted by step), load registry, loop, collect
+```
+
+## How to build it (milestones)
+
+Work outside-in: pin the measurement first, then the tasks, then the sweep.
+
+1. **Held-out split, honestly.** Carve a shard out of your Week 9 corpus that was
+   provably excluded from Week 11 training. Write a one-off check that the eval
+   shard's document IDs (or hashes) do not intersect the training manifest.
+   Everything downstream is meaningless without this.
+2. **Perplexity, verified by hand.** Implement `evaluate_perplexity` and prove it
+   on a toy model whose distribution you know analytically (e.g. a fixed-bigram or
+   uniform model), so `test_perplexity` asserts the number to a tight tolerance.
+   Confirm $\text{PPL} = \exp(\text{loss})$ against your Week 10/11 training loss on
+   the *same* text.
+3. **One task, likelihood-ranked.** Build the closed-set classification task and
+   the likelihood-rank scorer. Sanity-check that a randomly initialized model
+   sits at chance and a trained checkpoint beats it.
+4. **One generative task, exact match.** Add the copy/format task with greedy
+   decoding and strict length caps. Confirm scoring is exact-match and
+   whitespace-robust in one direction only (normalize deliberately, document it).
+5. **The sweep.** Wire `harness.run` to discover every Week 11 checkpoint (sorted
+   by training step), run all tasks, and collect results. Add the several model
+   *sizes* as an outer loop if you have them.
+6. **The report.** Emit both a JSON artifact (source of truth) and a Markdown/CSV
+   summary table, plus a small plot of each metric versus training step. This is
+   the checkable artifact.
+7. **Determinism gate.** Add `test_determinism`: run the whole harness twice on one
+   checkpoint and assert the JSON reports are byte-identical.
+
+Keep the whole thing importable (`from eval.harness import run`) so later weeks —
+and your own Arc 4 gate — can call it programmatically rather than only via CLI.
+
+## The checkable artifact — Evaluation report
+
+The deliverable is a report that answers "is this pretraining run improving, and
+by how much?" with numbers, produced by running the harness over Week 11's saved
+checkpoints.
+
+**Methodology.**
+
+- **Axes.** Training step (checkpoint index) on the x-axis; optionally model size
+  as separate series. The same held-out shard, the same tasks, the same shots,
+  the same seed at every point.
+- **Metrics per checkpoint.** Held-out perplexity, bits-per-byte, and few-shot
+  accuracy for each task (with the number of examples $n$ so accuracy has a
+  meaningful confidence interval — report a simple $\pm 1/\sqrt{n}$-scale band or a
+  Wilson interval).
+- **Baselines.** A randomly initialized checkpoint (chance / max perplexity) and,
+  for each task, the majority-class or random-guess accuracy, so "better than
+  nothing" is visible on the plot.
+
+**Expected shape of the result.**
+
+- **Perplexity** decreases monotonically-ish with training step and is lower for
+  larger models at a matched step — consistent with, and cross-checkable against,
+  the Week 11 scaling curve. A perplexity that plateaus early or rises is a signal
+  to investigate (data repetition, LR schedule) *before* Arc 4.
+- **Few-shot accuracy** starts near the task's chance level and rises with
+  training, typically later and noisier than perplexity — small models may barely
+  clear chance on the harder task, and that is a legitimate, reportable finding.
+- **The table** looks roughly like:
+
+  | step | size | PPL | BPB | classify acc | copy EM |
+  | ---- | ---- | --- | --- | ------------ | ------- |
+  | 0    | S    | ~V  | ~hi | ~chance      | ~0      |
+  | …    | …    | ↓   | ↓   | ↑            | ↑       |
+  | last | S    | low | low | > chance     | > 0     |
+
+The report "passes" as an Arc 3 gate when perplexity has a clear downward trend
+and at least one downstream task rises measurably above its chance baseline on the
+best checkpoint. If nothing beats chance, that is the harness doing its job: it is
+telling you not to spend Arc 4 compute yet.
+
+## How to run and test
+
+CLI over a checkpoint directory:
+
+```bash
+uv run python -m eval.harness \
+  --checkpoints ../week11/checkpoints \
+  --tasks perplexity,classify,copy \
+  --out reports/run-YYYYMMDD \
+  --seed 0
+```
+
+This writes `reports/run-YYYYMMDD/report.json` and a `summary.md` table. Run the
+tests, which should not need a GPU (they use a tiny toy model):
+
+```bash
+uv run pytest -q
+```
+
+The three tests to keep green:
+
+- `test_perplexity` — PPL of a known-distribution toy model matches the
+  hand-computed value to tolerance, and equals `exp(mean_loss)` on the same text.
+- `test_scoring` — likelihood-ranking picks the higher-logprob choice; exact-match
+  handles the whitespace/length edge cases you documented.
+- `test_determinism` — two harness runs on one checkpoint produce identical JSON.
+
+## Security and hygiene
+
+- **Untrusted checkpoints are code.** `torch.load` on a pickle can execute
+  arbitrary code. Load with `weights_only=True` (or `safetensors`) and only run
+  checkpoints you produced or trust. This matters the moment you evaluate a
+  checkpoint someone hands you.
+- **No secrets in the repo.** If a remote checkpoint store needs a token or path,
+  read it from the environment and ship a `.env.example`, never a real `.env`.
+- **Eval isolation.** Treat the held-out shard as write-once. Never let a training
+  script point at it, and never tune anything against the report except the
+  decision to proceed to Arc 4.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** the harness logic (perplexity accumulation, scoring, reporting) is
+  CPU-light; the cost is the forward passes over your checkpoints. A single
+  consumer GPU (≈8 GB VRAM) or a free Colab T4 / RunPod spot instance
+  (~\$0.20–\$0.40/hr) is more than enough — you are running inference over small
+  Week 11 models, not training.
+- **Cost:** a few dollars of spot/free GPU time at most; the tests run on CPU for
+  \$0. Keeps the course's under-\$50 total comfortably intact.
+- **Subscriptions:** none. No hosted LLM API is involved — every number is computed
+  against a model you trained. Docker is optional but handy for a reproducible
+  eval environment.
+- **Budget:** ~15–20 hours (≈25–35 pre-AI), most of it spent making the
+  measurement trustworthy (held-out isolation, masking, determinism) rather than
+  on volume of tasks.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Checkpoint loader, few-shot prompt formatter, and multi-checkpoint trend report.
+- **Inspect or write yourself:** Held-out perplexity (with exact token-boundary handling) + log-likelihood multiple-choice scoring (comparing length-normalized $\log p(\text{choice} \mid \text{prompt})$ across options).
+- **Break on purpose:** Score multiple-choice options with *unnormalized* raw log-likelihood — watch the harness systematically favor shorter answers regardless of correctness!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- EleutherAI `lm-evaluation-harness` README & Hugging Face Open LLM Leaderboard blog — practical primer on log-likelihood vs. generative pretraining evals.
+
+**Canonical paper / spec (optional 10-min check):**
+- Gao et al. (2021), *A Framework for Few-Shot Language Model Evaluation* — skim multiple-choice normalization notes.

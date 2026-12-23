@@ -1,0 +1,327 @@
+---
+id: optional-electives-week-126
+title: MISC26. Critic-Free Policy Optimization (GRPO)
+status: active
+source_path: optional_electives/week126.md
+---
+# MISC26. Critic-Free Policy Optimization (GRPO)
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 6 — Critic-Free Policy Optimization
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+PPO in Week 9 leans on a learned value function as its baseline, but that critic
+is an extra network to train, tune, and keep synchronized with a moving policy.
+Group-Relative Policy Optimization (GRPO) removes it: sample a *group* of K
+trajectories from the same starting condition and use their mean return as the
+baseline instead. This is the exact algorithm behind recent verifiable-reward LLM
+post-training, and it is worth seeing first in an environment small enough to fully
+instrument. This week you build GRPO on a control or bandit-style task — sampling K
+trajectories per start state, computing group-relative advantages from their
+returns, and optimizing the clipped surrogate with a KL penalty to a reference
+policy, with no value network anywhere in the loop. You then run it head-to-head
+against your Week 9 PPO agent at matched settings on the identical environment, and
+ablate the group size K and the KL term to show the group mean genuinely standing
+in for the critic and the KL penalty controlling policy drift. Critic-free,
+group-relative advantage estimation emerges as a distinct policy-optimization
+family with its own cost/stability profile — the direct algorithmic ancestor of
+the verifiable-reward post-training in
+[Deep Learning → Post-Training](../deep-learning/README.md) Week 19.
+
+## Prerequisites
+
+- **PPO and its clipped surrogate** — the trust-region-by-clipping idea and the
+  probability-ratio objective. You reuse this machinery wholesale; GRPO changes
+  only where the advantage comes from. Referenced conceptually — you do not need to
+  reopen the PPO week's code.
+- **The learned-critic baseline** — the value-function baseline that PPO/A2C use to
+  reduce policy-gradient variance, and *why* a baseline is needed at all (the
+  variance blow-up of raw REINFORCE returns). GRPO is best understood as "the same
+  policy-gradient step, but the baseline is a group mean instead of a critic's
+  value estimate."
+- **KL-to-reference penalty** — the idea (from the reward-hacking / RLHF setting)
+  that constraining the policy to stay near a fixed reference policy prevents
+  runaway drift. The same term reappears here as GRPO's only regularizer.
+- **Math comfort**: expectations and variance, the policy-gradient theorem at an
+  intuitive level, and KL divergence between two categorical (or Gaussian) policies.
+
+## What GRPO actually changes
+
+Every policy-gradient method optimizes some form of $\mathbb{E}[A_t \nabla_\theta
+\log \pi_\theta(a_t \mid s_t)]$. The advantage $A_t$ is "how much better than
+expected was this action," and the *baseline* is the "expected" part you subtract
+to kill variance without adding bias. The whole design question is: **where does
+the baseline come from?**
+
+- **REINFORCE:** no baseline. Advantage is just the return. High variance.
+- **Actor-critic / PPO:** a **learned value network** $V_\phi(s)$ is the baseline.
+  Advantage $A_t = R_t - V_\phi(s_t)$ (or a GAE-smoothed version). Low variance, but
+  you now train a second network and inherit its bias and its tuning surface.
+- **GRPO (this week):** **no network at all** for the baseline. For a start state
+  $s$, sample K full trajectories $\tau_1,\dots,\tau_K$ under the current policy,
+  observe their returns $R_1,\dots,R_K$, and use the **group mean** as the baseline.
+
+The group-relative advantage for trajectory $i$ in a group is:
+
+$$
+A_i \;=\; R_i - \frac{1}{K}\sum_{j=1}^{K} R_j
+$$
+
+optionally normalized by the group's standard deviation to make the scale
+comparable across groups of differing difficulty:
+
+$$
+\hat{A}_i \;=\; \frac{R_i - \mu_{\text{group}}}{\sigma_{\text{group}} + \varepsilon},
+\qquad
+\mu_{\text{group}} = \frac{1}{K}\sum_j R_j,\quad
+\sigma_{\text{group}} = \sqrt{\frac{1}{K}\sum_j (R_j - \mu_{\text{group}})^2}.
+$$
+
+The key insight: the group mean is an **unbiased, on-policy estimate of the state's
+expected return** — exactly what $V_\phi(s)$ was trying to approximate — but
+obtained by sampling instead of by fitting a second network. Every trajectory in a
+group shares the same start condition, so subtracting the group mean is a valid
+control variate: it does not change the gradient's expectation, only its variance.
+
+This same advantage feeds an otherwise-standard **clipped surrogate objective**,
+with a KL penalty to a frozen reference policy $\pi_{\text{ref}}$:
+
+$$
+\mathcal{L}(\theta) \;=\;
+\mathbb{E}\!\left[
+\min\!\Big(r_t(\theta)\,\hat{A}_i,\;
+\text{clip}\big(r_t(\theta),\,1-\epsilon,\,1+\epsilon\big)\,\hat{A}_i\Big)
+\right]
+\;-\;\beta\,\mathrm{KL}\!\big(\pi_\theta \,\|\, \pi_{\text{ref}}\big),
+\qquad
+r_t(\theta) = \frac{\pi_\theta(a_t\mid s_t)}{\pi_{\theta_{\text{old}}}(a_t\mid s_t)}.
+$$
+
+Contrast this line-for-line with PPO: PPO's objective is **identical** except
+$\hat{A}_i$ there is $R_t - V_\phi(s_t)$ from a learned critic. GRPO drops the
+$V_\phi$ term and the entire value-function loss, replacing both with the group
+statistic above. That single substitution is the whole week.
+
+### Why this matters beyond control tasks
+
+GRPO is the algorithm powering **verifiable-reward LLM post-training**: for a
+prompt, sample K completions, score each with a verifier (did the math answer check
+out? did the code pass tests?), and push the policy toward completions that beat the
+group's average score — no reward model *and* no value model required. The control
+environment you build this week is the same algorithm with the LLM removed, so you
+can watch every number. This is the direct link to
+[Deep Learning → Post-Training](../deep-learning/README.md) Week 19; seeing it
+here in a fully observable setting is the point.
+
+## What you're building
+
+A GRPO agent and a benchmark harness that pits it against your existing PPO baseline
+on the *same* environment at matched settings, plus two ablation sweeps (group size
+K, KL weight $\beta$). Reuse whatever small environment your PPO week used
+(CartPole-scale discrete/continuous control, or a bandit-style contextual task) so
+the head-to-head is apples-to-apples.
+
+### Suggested file structure
+
+```
+courses/reinforcement-learning/week16/
+├── README.md                # this guide
+├── grpo/
+│   ├── __init__.py
+│   ├── policy.py            # policy network (reused shape from PPO; NO value head)
+│   ├── group_sampler.py     # sample K trajectories per start state
+│   ├── advantage.py         # group-relative advantage (mean-subtract, optional std-norm)
+│   ├── surrogate.py         # clipped surrogate + KL-to-reference penalty
+│   └── train.py             # the GRPO training loop
+├── baselines/
+│   └── ppo_ref.py           # thin adapter around your Week 9 PPO agent (matched config)
+├── envs/
+│   └── make_env.py          # single source of truth for the shared environment + seeds
+├── experiments/
+│   ├── head_to_head.py      # GRPO vs PPO, matched settings
+│   ├── ablate_group_size.py # sweep K
+│   └── ablate_kl.py         # sweep beta (including beta = 0)
+├── configs/
+│   └── default.yaml         # env id, K, beta, epsilon, lr, seeds, budget
+└── tests/
+    ├── test_advantage.py
+    ├── test_surrogate.py
+    └── test_group_sampler.py
+```
+
+### Stub interfaces
+
+Build these yourself — the signatures below are scaffolding, not solutions.
+
+```python
+# grpo/group_sampler.py
+def sample_group(policy, env_factory, start_state, K, max_steps):
+    """Roll out K trajectories from the SAME start_state under `policy`.
+
+    Returns a Group with, per trajectory: states, actions, old_log_probs,
+    and the scalar return R_i. All K share start_state so their mean is a
+    valid on-policy baseline for that state.
+    """
+    ...
+
+
+# grpo/advantage.py
+def group_relative_advantage(returns, normalize_by_std=False, eps=1e-8):
+    """returns: shape (K,). Subtract the group mean; optionally divide by
+    group std. Return one advantage per trajectory (broadcast to its steps).
+    NOTE: no value network is involved anywhere.
+    """
+    ...
+
+
+# grpo/surrogate.py
+def grpo_loss(new_log_probs, old_log_probs, advantages,
+              ref_log_probs, clip_eps, kl_beta):
+    """Clipped surrogate on the probability ratio, minus kl_beta * KL(pi || ref).
+    Identical in shape to a PPO loss EXCEPT advantages come from the group
+    mean, not a critic.
+    """
+    ...
+
+
+# grpo/train.py
+def train_grpo(config):
+    """Loop: for each update, pick start states, sample_group(K) for each,
+    compute group_relative_advantage, run several clip-epochs of grpo_loss.
+    Freeze pi_ref at init (or refresh on a slow schedule). No value loss,
+    no value optimizer, no GAE.
+    """
+    ...
+```
+
+The single most important structural constraint: **there is no value network, no
+value loss, and no value optimizer anywhere in this tree.** If you find yourself
+writing `V_phi`, you've drifted back into PPO.
+
+## How to build it
+
+1. **Start from the shared environment.** Put the env id, observation/action shapes,
+   and seed list in `envs/make_env.py` and import it from both GRPO and the PPO
+   adapter. Matched settings are only credible if both agents literally call the
+   same factory.
+2. **Reuse your policy, drop the critic.** Copy your PPO policy network but delete
+   the value head. Snapshot its initial weights as `pi_ref` and freeze them.
+3. **Write the group sampler first, and test it in isolation.** The correctness of
+   everything downstream depends on all K trajectories sharing a start state and on
+   `old_log_probs` being captured at sampling time (not recomputed after an update).
+4. **Compute group-relative advantages.** Mean-subtract within each group. Add the
+   optional std-normalization behind a config flag so you can ablate it. Assert the
+   advantages within a group sum to ~0 (a cheap correctness check).
+5. **Assemble the clipped surrogate + KL penalty.** This is your PPO surrogate with
+   the advantage source swapped. Keep $\epsilon$ and the clip logic identical to
+   PPO so any performance difference is attributable to the baseline, not the clip.
+6. **Wire the loop.** Per update: choose start states, sample K each, compute
+   advantages, run a few clip-epochs. Log group-mean return, KL to reference, and
+   ratio-clip fraction every update.
+7. **Match the PPO baseline honestly.** Same env, same total environment-steps
+   budget, same learning-rate schedule where it makes sense, same evaluation
+   protocol. Note that GRPO spends K× samples per start state — decide up front
+   whether "matched" means matched *updates* or matched *environment steps*, and
+   report both if they diverge (they will; see below).
+
+## The checkable artifact
+
+A single reproducible report (`experiments/` writing to `results/`) containing one
+head-to-head comparison and two ablations. This is methodology and expected result
+*shape* — you produce the actual numbers.
+
+### 1. Sample efficiency & stability vs PPO (matched settings)
+
+- **Setup:** GRPO and PPO on the identical environment, identical clip $\epsilon$,
+  identical policy architecture, same seeds (≥5). Fix a total **environment-steps**
+  budget so the comparison counts real interaction, since GRPO's K trajectories per
+  start state consume the budget faster per update.
+- **Metrics:** learning curves (return vs environment steps) with per-seed spread
+  (min–max band or ±1 std), and a **stability** measure — variance of return across
+  seeds, and whether any seed collapses.
+- **Expected shape:** GRPO should reach comparable final performance without a
+  critic. Two plausible, reportable outcomes: (a) at matched *environment steps*
+  GRPO may be *less* sample-efficient (it "spends" samples estimating the baseline
+  by sampling rather than amortizing it in a network), or (b) GRPO is *more stable*
+  across seeds because there is no critic to mistrain or lag the policy. The
+  interesting result is the **trade**: what you pay in samples you may buy back in
+  simplicity and stability. Either direction is a valid finding if the methodology
+  is matched — the artifact is the honest curve, not a predetermined winner.
+
+### 2. Ablation — group size K
+
+- **Setup:** sweep K over roughly {2, 4, 8, 16, 32} at fixed everything else.
+- **Expected shape:** very small K (e.g. 2) gives a noisy baseline → high-variance,
+  unstable learning. Increasing K reduces baseline variance and stabilizes training,
+  with **diminishing returns** and rising cost per update. You should see the group
+  mean visibly "standing in for the critic" — larger groups behave more like a
+  well-fit value baseline. Plot final performance and stability vs K; expect a knee
+  where more K stops helping. This is the direct evidence that the group mean is
+  doing the critic's job.
+
+### 3. Ablation — the KL term $\beta$
+
+- **Setup:** sweep $\beta$ including **$\beta = 0$** (no KL penalty) and a few
+  positive values.
+- **Expected shape:** with $\beta = 0$ the policy can drift far from the reference
+  and you should see instability or degenerate/reward-hacking behavior (echoing the
+  reward-hacking prerequisite). Moderate $\beta$ keeps the policy near the reference
+  and stabilizes training; too-large $\beta$ over-constrains and slows or freezes
+  learning. Plot return and KL-to-reference vs $\beta$; the load-bearing result is
+  that the KL term controls policy drift, mirroring its role in RLHF.
+
+### Pass criteria
+
+The artifact "passes" when: (a) GRPO trains to non-trivial performance with **no
+value network in the code path** (grep the tree — no critic), (b) the head-to-head
+is run at genuinely matched settings with seeds and both step-count conventions
+reported, and (c) both ablation sweeps show the predicted monotone-then-saturating
+(K) and U-shaped (β) trends, with the $\beta = 0$ case visibly less stable.
+
+## How to run and test it
+
+Suggested entry points (wire these to your config):
+
+```bash
+# unit tests first — advantage math and surrogate are where bugs hide
+uv run pytest courses/reinforcement-learning/week16/tests -q
+
+# head-to-head and ablations
+uv run python -m reinforcement-learning.week16.experiments.head_to_head      --config configs/default.yaml
+uv run python -m reinforcement-learning.week16.experiments.ablate_group_size --config configs/default.yaml
+uv run python -m reinforcement-learning.week16.experiments.ablate_kl         --config configs/default.yaml
+```
+
+Targeted tests to write:
+
+- **`test_advantage.py`** — group-relative advantages within a group sum to ≈0;
+  with `normalize_by_std=True`, each group has unit std (within tolerance);
+  degenerate all-equal returns yield all-zero advantages without dividing by zero.
+- **`test_surrogate.py`** — with clipping disabled and $\beta=0$, the surrogate
+  gradient matches a plain policy-gradient step on the same advantages; the clip
+  actually bounds the ratio's contribution outside $[1-\epsilon, 1+\epsilon]$; the
+  KL term is zero when $\pi_\theta = \pi_{\text{ref}}$ and positive otherwise.
+- **`test_group_sampler.py`** — all K trajectories in a group start from the same
+  state; `old_log_probs` are captured at sampling time and are detached from the
+  current graph; group size and trajectory count match the config.
+
+Sanity smoke test before any real run: on a trivially easy env, GRPO with large K
+and small $\beta$ should reach near-optimal return quickly. If it doesn't, the bug
+is almost always in the advantage sign or in recomputing `old_log_probs` after an
+update.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** The environment is CartPole-scale and the networks are small; the
+  only added cost over PPO is sampling K trajectories per start state, not larger
+  models. A GPU buys nothing meaningful here.
+- **Cost: \$0.** A standard open-source RL environment (Gymnasium or equivalent) run
+  locally — no hosted API calls, no paid services.
+- **No subscriptions, Docker, or cloud account required.** Everything runs in your
+  local Python environment.
+- **Budget: ~15–20 hours** AI-assisted. Expect the group sampler and the
+  matched-settings bookkeeping (env steps vs updates) to take longer than the loss
+  itself, which is a small edit away from your PPO surrogate.

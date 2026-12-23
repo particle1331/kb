@@ -11,6 +11,8 @@ from html import escape
 from itertools import zip_longest
 from urllib.parse import quote
 
+from kb.site_routes import lesson_filename
+
 _PHASES = (
     ("up-next", "Up next"),
     ("working", "Working"),
@@ -26,10 +28,10 @@ def _text(value: str) -> str:
     return escape(" ".join(value.split()))
 
 
-def _lesson_href(row: dict, base: str) -> str:
+def _lesson_href(row: dict, *, from_board: bool = False) -> str:
     course = quote(row["course_id"], safe="")
-    lesson = quote(row["lesson_id"], safe="")
-    return f"{base}{course}/index.html#lesson-{lesson}"
+    base = "" if from_board else "curriculum/"
+    return f"{base}{course}/{lesson_filename(row['lesson_id'])}"
 
 
 def _wants_review(row: dict) -> bool:
@@ -103,7 +105,7 @@ def render_learning_home(state: dict) -> str:
         if row := school["next"]:
             title = _text(row["title"])
             action = _text(row["next_action"] or "") or title
-            href = _lesson_href(row, "collections/")
+            href = _lesson_href(row)
             detail = f'<p class="kb-learning-meta">{title}</p>' if action != title else ""
         else:
             href = f'curriculum/index.html#school-{quote(school["id"], safe="")}'
@@ -117,7 +119,7 @@ def render_learning_home(state: dict) -> str:
     review = ""
     if review_rows:
         items = "".join(
-            f'<li><a href="{_lesson_href(row, "collections/")}">{_text(row["title"])}</a>'
+            f'<li><a href="{_lesson_href(row)}">{_text(row["title"])}</a>'
             f'<span class="kb-learning-meta">{_text(row["course_title"])}</span></li>'
             for row in review_rows[:_REVIEW_LIMIT]
         )
@@ -146,6 +148,8 @@ def _interleave_courses(rows: list[dict]) -> list[dict]:
 
 def _board_card(row: dict, *, sortable: bool = False) -> str:
     title = _text(row["title"])
+    question = row.get("question")
+    subtitle = f'<span class="kb-learning-meta">{_text(question)}</span>' if question else ""
     review = (
         '<span class="kb-learning-review-flag">Review suggested</span>'
         if row["needs_review"] and row["phase"] != "review" else ""
@@ -161,8 +165,8 @@ def _board_card(row: dict, *, sortable: bool = False) -> str:
     return (
         f'<li class="kb-learning-card" data-lesson="{escape(key)}" data-school="{escape(row["school_id"])}" '
         f'data-course="{escape(row["course_id"])}">'
-        f'<a class="kb-learning-card-link" href="{_lesson_href(row, "../collections/")}">'
-        f'<span class="kb-learning-card-title">{title}</span>'
+        f'<a class="kb-learning-card-link" href="{_lesson_href(row, from_board=True)}">'
+        f'<span class="kb-learning-card-title">{title}</span>{subtitle}'
         f'<span class="kb-learning-meta">{_text(row["course_title"])}</span>'
         f'{review}</a>{controls}</li>'
     )
@@ -189,7 +193,11 @@ def render_learning_board(state: dict) -> str:
         reset = extra = ""
         sortable = phase == "up-next" and len(lane_rows) > 1
         if sortable:
-            lane_rows = _interleave_courses(lane_rows)
+            if "queue" in state:
+                lane_rows = [state["lessons"][key] for key in state["queue"]
+                             if state["lessons"][key]["phase"] == phase]
+            else:
+                lane_rows = _interleave_courses(lane_rows)
             reset = """<button class="kb-learning-reset-order" type="button" data-reset-order hidden
       aria-label="Reset queue order" title="Reset queue order">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -236,8 +244,9 @@ def render_course_learning(state: dict, course_id: str) -> str:
         return ""
     done = sum(row["phase"] == "done" for row in rows)
     return (
-        '<p class="kb-learning kb-learning-course">Coverage: '
-        f'<strong>{done} of {len(rows)}</strong> lessons done</p>'
+        '<p class="kb-learning kb-learning-course">'
+        f'<progress aria-label="Coverage" max="{len(rows)}" value="{done}"></progress>'
+        f'<span>{done} of {len(rows)} done</span></p>'
     )
 
 
@@ -789,7 +798,26 @@ body.quarto-dark .kb-learning-filters select {
   color: var(--kb-accent-text);
   font-size: 0.8rem;
 }
-.kb-learning-course,
+.kb-learning-course {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--kb-muted);
+  font-size: 0.83rem;
+  font-variant-numeric: tabular-nums;
+}
+.kb-learning-course progress {
+  width: clamp(3rem, 10vw, 8rem);
+  height: 0.32rem;
+  border: 0;
+  border-radius: 1rem;
+  overflow: hidden;
+  appearance: none;
+  background: var(--kb-border);
+}
+.kb-learning-course progress::-webkit-progress-bar { background: var(--kb-border); }
+.kb-learning-course progress::-webkit-progress-value { background: var(--kb-link); }
+.kb-learning-course progress::-moz-progress-bar { background: var(--kb-link); }
 .kb-learning-lesson {
   font-size: 0.9rem;
 }

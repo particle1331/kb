@@ -1,0 +1,181 @@
+---
+id: systems-security-week-13
+title: SS13. Caching and Consistency
+status: active
+source_path: systems-security/week13.md
+---
+# SS13. Caching and Consistency
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Cache a synthetic document answer, edit the source, and revoke a user's permission.
+Observe what an answer-only cache gets wrong, then design a cache that checks access
+and document revisions before returning a value. Finally, request the same uncached
+answer from several clients at once and measure duplicate computation.
+
+The first action is a single-document example: Alice can read revision 1, an editor
+commits revision 2, and then Alice's membership is removed. Each change asks a different
+question: is the answer current, and is Alice still allowed to receive it?
+
+## Prerequisites and scope
+
+Use permissions from [Foundations 35](../foundations/week35.md), transactions
+from [Guide 11](week11.md), and retry concepts from [Guide 2](week02.md).
+Create a fresh small fixture; no previous source code or portfolio app is used.
+
+Use Python 3.13, Psycopg, redis-py, pytest, PostgreSQL 17, and Redis in Compose. Pin and
+record resolved dependencies. Commands and interfaces below describe the lab to implement.
+The response function is deterministic and sleeps 100 ms before formatting the document
+title/body; there is no model provider and no semantic similarity search.
+
+## Deep Mental Models & First Principles
+
+- **Why caching is one of the two hardest problems in CS:** A cache trades **freshness** for **latency and cost**. In AI apps, stale cache entries aren't just slightly old UI text — they can serve **revoked/unauthorized documents** (a critical security bug!) or outdated facts after a knowledge-base edit.
+- **Cache-Key Design Is an Invariant:** Every dimension that can change the legal output **must** be part of the cache key (or validated post-lookup): `(normalized_query, doc_revision_hash, permission_scope_or_acl_version, prompt_version, model_id)`. Omitting `acl_version` causes cross-user data leaks; omitting `doc_revision_hash` causes stale answers.
+- **Cache Stampede (Thundering Herd):** When a hot key expires (or restarts cold) and 50 concurrent requests miss at once, all 50 slam the expensive LLM/database simultaneously! **Single-flight request coalescing** (one caller computes while 49 await the same in-flight promise) or **probabilistic early refresh / stale-while-revalidate** eliminates stampedes.
+- **Fail-open vs. Fail-closed:** When the cache service (Redis) dies, your app should fail-open to the backend (with rate limiting so the backend doesn't melt) — *never* fail-open on authorization checks!
+
+## Define what can be cached
+
+PostgreSQL is the **source of truth**, the store whose records decide current content
+and permissions. Redis holds disposable copies. A **cache hit** finds a reusable copy;
+a miss computes or fetches a value. **Invalidation** makes a previous copy unusable.
+Time-to-live (**TTL**) is an expiry duration, not an authorization decision.
+
+Use these database records:
+
+- `documents(id, org_id, revision, title, body)`;
+- `memberships(user_id, org_id, can_read)`;
+- a deterministic fixture with two organizations and three users.
+
+The initial unsafe cache keys only on `(document_id, question)` and checks permission
+only on a miss. Demonstrate both stale text after an edit and a cached answer returned
+after revocation. Keep this baseline on synthetic local data and visibly label its mode.
+
+The repaired request follows a precise rule: authorize and read document revision in
+one current database statement, then look up a key containing organization, document ID,
+revision, question, and formatter version. In this lab every permitted user sees the
+same full document; personalized answers would additionally need their personalization
+scope in the key. Unauthorized requests never return cached text.
+
+On a miss, fetch the body at that same revision. If it changed between the revision read
+and the fetch, retry the bounded lookup with the new revision. After computation, check
+access and current revision again before returning/publishing the value; discard obsolete
+results. Define the final database authorization snapshot as the decision point. A
+revocation committed afterward cannot recall content already in flight to the client.
+
+Old revision keys can expire later without being selected for current requests. Deleting
+old keys saves space but is not the correctness mechanism. An edit that commits while
+an old fill is computing must not publish stale bytes under the new revision's key.
+
+## Concurrent fills and cache failure
+
+A **cache stampede** is many clients recomputing the same missing value at once. For
+one Redis instance, use a short lease stored with `SET NX PX`: create a key only if
+absent and give it an expiry. Include a random owner token. Release it with an atomic
+check-and-delete operation that compares that token; a plain delete could release a
+new owner's lease after yours expired. [Redis SET](https://redis.io/docs/latest/commands/set/)
+
+The lease reduces repeated work, not the need for correct revision keys and access
+checks. It can expire while work is running. Count duplicate fills and keep publication
+safe even then. This is one-instance coordination, not a claim of a general distributed
+lock. [Redis locking guidance](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/)
+
+When Redis is unavailable, use a bounded direct computation path or return a documented
+temporary failure. When the authorization database is unavailable, do not fall back to
+unchecked cached content. Those two failures have different consequences.
+
+## Project and interfaces
+
+```text
+week13/
+├── pyproject.toml
+├── compose.yaml
+├── schema.sql
+├── cache_lab/
+│   ├── __init__.py
+│   ├── store.py
+│   ├── cache.py
+│   ├── formatter.py
+│   ├── harness.py
+│   └── cli.py
+├── tests/
+└── artifacts/
+```
+
+```python
+def get_visible_response(user_id: int, document_id: str, question: str) -> dict: ...
+def cache_key(org_id: int, document_id: str, revision: int,
+              question: str, formatter_version: str) -> str: ...
+def publish_if_current(user_id: int, document_id: str, revision: int,
+                       response: str) -> bool: ...
+def release_owned_lease(key: str, owner_token: str) -> bool: ...
+```
+
+These functions receive test identities directly because login is not the experiment.
+They are not an invitation for a public API to trust a caller-supplied user ID. Test
+fixtures assign identities through the harness; a deployed service needs authentication.
+
+## Build sequence — 17 hours
+
+1. **Fixture and uncached path, 3 hours.** Check permissions and deterministic output
+   before adding Redis. Record the computation counter separately from client requests.
+2. **Unsafe baseline, 2 hours.** Cache a response, edit its document, and revoke access.
+   Save the observed mistakes in explicit regression cases.
+3. **Repaired read/fill, 4 hours.** Add revision keys and per-request authorization.
+   Coordinate an edit during a fill with events, then check publication and response.
+4. **Concurrent misses, 3 hours.** Start 20 clients on the same empty key; compare
+   computation counts with and without the lease. Force a fill past lease expiry.
+5. **Dependency failures, 3 hours.** Stop Redis, then stop PostgreSQL in a separate
+   experiment. Check fallback limits, authorization behavior, and recovery on restart.
+6. **Report, 2 hours.** Summarize freshness, access behavior, hit rate, duplicate fills,
+   and latency. State the exact decision point and any remaining race limitation.
+
+## Commands and tests
+
+Run from this lesson directory after implementing the CLI:
+
+```bash
+uv sync
+docker compose up -d --wait postgres redis
+uv run python -m cache_lab.cli init --fixture two-orgs
+uv run pytest tests -q
+uv run python -m cache_lab.cli mutations --out artifacts/mutations.jsonl
+uv run python -m cache_lab.cli burst --clients 20 --out artifacts/fills.jsonl
+uv run python -m cache_lab.cli failures --out artifacts/dependencies.jsonl
+docker compose down
+```
+
+Tests include allowed reads, cross-organization denial, edit and deletion, revocation
+with a populated cache, stale fill completion, expired lease ownership, Redis outage,
+database outage, and formatter-version changes. Use unique per-run prefixes rather than
+`FLUSHALL`. Controlled schedules should expose races without relying on timing luck.
+
+## Evidence, cost, and extensions
+
+Record each request's identity, decision, document revision, hit/miss, output hash,
+elapsed time, and fill ownership in a synthetic trace. The core result includes both
+valid responses and clean denials; hit rate alone is not a success measure. An unresolved
+permission leak is a failed protection with useful diagnostic evidence, not a safe cache.
+
+CPU and local containers suffice; target cost $0. Keep database and Redis access private
+to the lab. Semantic caching, multi-document answers, external permission synchronization,
+and distributed lease algorithms are optional; each introduces a new consistency question.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Synthetic document+permission fixture, concurrent miss storm driver, and cache-behavior matrix.
+- **Inspect or write yourself:** Revision- and permission-keyed cache keys `(query, doc_rev, acl_scope)`, **single-flight coalescing** preventing thundering-herd stampedes, and graceful fail-open on cache outage.
+- **Break on purpose:** Edit a source document and revoke a user's access *without* version/ACL keys in the cache — watch the cache serve both stale data and unauthorized secrets, then fix the key invariant and re-test.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Meta Engineering Blog, [*Scaling Memcache at Facebook (Leases & Thundering Herd)*](https://research.facebook.com/publications/scaling-memcache-at-facebook/) (summary).
+- Marc Brooker, *Caching, Leases, and Consistency* blog essays.
+
+**Canonical paper / spec (optional 10-min check):**
+- Nishtala et al. (2013), [*Scaling Memcache at Facebook*](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) — skim Section 3.2 (leases to solve stale sets & thundering herds).

@@ -165,12 +165,92 @@ def _brand_icon_svg(*, board: str, player: str) -> str:
 """
 
 
-FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <g fill="#e95420" stroke="#000000" stroke-width="2">
-    <polygon points="12.5,14 19.5,18 19.5,26 12.5,30 5.5,26 5.5,18"/>
-    <polygon points="19.5,2 26.5,6 26.5,14 19.5,18 12.5,14 12.5,6"/>
+def _favicon_svg(*, player: str) -> str:
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <g stroke="#000000" stroke-width="2">
+    <polygon points="16,2 23,6 23,14 16,18 9,14 9,6" fill="#e95420"/>
+    <polygon points="9,14 16,18 16,26 9,30 2,26 2,18" fill="{player}"/>
+    <polygon points="23,14 30,18 30,26 23,30 16,26 16,18" fill="#e95420"/>
   </g>
 </svg>
+"""
+
+NOTES_PAGINATION_SCRIPT_HTML = """<script>
+(function () {
+  function init() {
+    const nav = document.getElementById("notes-list-pagination");
+    const list = window["quarto-listings"]?.["listing-notes-list"];
+    const native = nav?.querySelector("ul.pagination");
+    if (!nav || !list || !native) return;
+
+    const pager = document.createElement("ul");
+    pager.className = "pagination kb-notes-pagination";
+    const controls = [];
+
+    function add(label, title, destination) {
+      const item = document.createElement("li");
+      item.className = "page-item";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "page-link";
+      button.textContent = label;
+      button.title = title;
+      button.setAttribute("aria-label", title);
+      item.append(button);
+      pager.append(item);
+      const control = { item, button, destination, target: 1 };
+      controls.push(control);
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        // Preserve Quarto's category and pagination URL state.
+        setPageHash("listing-notes-list", control.target);
+        list.show((control.target - 1) * list.page + 1, list.page);
+      });
+      return control;
+    }
+
+    add("⇤", "First page", () => 1);
+    add("«", "Back 5 pages", (current) => current - 5);
+    const numbers = Array.from({ length: 5 }, (_, index) =>
+      add("", "", (_current, _total, start) => start + index)
+    );
+    add("»", "Forward 5 pages", (current) => current + 5);
+    add("⇥", "Last page", (_current, total) => total);
+
+    function update() {
+      const total = Math.max(1, Math.ceil(list.matchingItems.length / list.page));
+      const current = Math.max(1, Math.min(total, Math.ceil(list.i / list.page)));
+      const start = Math.max(1, Math.min(current - 2, total - 4));
+      pager.hidden = total <= 1;
+      for (const control of controls) {
+        const isNumber = numbers.includes(control);
+        const destination = control.destination(current, total, start);
+        const target = Math.max(1, Math.min(total, destination));
+        control.target = target;
+        control.item.hidden = isNumber && destination > total;
+        const active = isNumber && target === current;
+        control.item.classList.toggle("active", active);
+        control.button.disabled = !isNumber && target === current;
+        control.item.classList.toggle("disabled", control.button.disabled);
+        if (isNumber) {
+          control.button.textContent = String(target);
+          control.button.title = "Page " + target;
+          control.button.setAttribute("aria-label", "Page " + target);
+        }
+        if (active) control.button.setAttribute("aria-current", "page");
+        else control.button.removeAttribute("aria-current");
+      }
+    }
+
+    native.classList.add("kb-native-pagination");
+    nav.append(pager);
+    list.on("updated", update);
+    update();
+  }
+  // Quarto initializes the listing on DOMContentLoaded before this footer script.
+  document.addEventListener("DOMContentLoaded", init);
+})();
+</script>
 """
 
 THEME_SYNC_SCRIPT_HTML = """<script>
@@ -202,6 +282,11 @@ THEME_SYNC_SCRIPT_HTML = """<script>
 
   function syncToggleMeta() {
     const isDark = currentMode() === "dark";
+    const icon = document.querySelector('link[rel="icon"]');
+    if (icon) {
+      const href = icon.href.replace(/favicon(?:-dark)?[.]svg$/, isDark ? "favicon-dark.svg" : "favicon.svg");
+      if (href !== icon.href) icon.href = href;
+    }
     const label = isDark ? "Switch to light mode" : "Switch to dark mode";
     document.querySelectorAll(".quarto-color-scheme-toggle").forEach((el) => {
       el.setAttribute("title", label);
@@ -427,6 +512,8 @@ _DARK_COLORS = {
 
 BRAND_ICON_SVG = _brand_icon_svg(board="#3b3b3b", player=_DARK_COLORS["link"])
 BRAND_ICON_LIGHT_SVG = _brand_icon_svg(board="#dedede", player=_LIGHT_COLORS["link"])
+FAVICON_SVG = _favicon_svg(player=_LIGHT_COLORS["link"])
+FAVICON_DARK_SVG = _favicon_svg(player=_DARK_COLORS["link"])
 
 
 def _theme_scss(colors: Mapping[str, str]) -> str:
@@ -913,6 +1000,101 @@ main :is(h3, h4, h5) {
   font-weight: 500;
 }
 
+/* Quarto sizes the container to the viewport minus the navbar. */
+#quarto-content > main.content:has(> #listing-notes-list) {
+  grid-row: content-top / page-bottom;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+}
+
+#listing-notes-list {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+
+#notes-list-pagination {
+  margin-top: auto;
+}
+
+/* Native listing pagination, using the same quiet controls in both themes. */
+.listing-pagination ul.pagination {
+  float: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.listing-pagination ul.pagination .page-item {
+  padding: 0;
+  margin: 0;
+}
+
+/* Share one divider between adjoining buttons. */
+.listing-pagination ul.pagination .page-item + .page-item {
+  margin-inline-start: -1px;
+}
+
+.listing-pagination ul.pagination .page-link {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--kb-border);
+  border-radius: 0;
+  background: var(--kb-surface);
+  color: var(--kb-muted);
+  font-size: 0.85rem;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+  box-shadow: none;
+}
+
+.listing-pagination ul.pagination .page-item:not(.disabled) .page-link:hover {
+  background: var(--kb-border);
+  color: var(--kb-fg);
+  border-color: var(--kb-border);
+}
+
+.listing-pagination ul.pagination .page-item.active .page-link,
+.listing-pagination ul.pagination .page-item.active .page-link:hover {
+  border-color: var(--kb-border);
+  background: var(--kb-border);
+  color: var(--kb-fg-strong);
+}
+
+.listing-pagination ul.pagination .page-link:focus-visible {
+  outline: 2px solid var(--kb-muted);
+  outline-offset: 2px;
+}
+
+.listing-pagination ul.pagination .page-item.disabled .page-link {
+  background: var(--kb-surface);
+  border-color: var(--kb-border);
+  color: var(--kb-border-strong);
+}
+
+.listing-pagination ul.kb-native-pagination,
+.listing-pagination ul.kb-notes-pagination[hidden],
+.listing-pagination ul.kb-notes-pagination .page-item[hidden] {
+  display: none;
+}
+
+@media (max-width: 575.98px) {
+  .listing-pagination ul.kb-notes-pagination .page-link {
+    width: min(2rem, 10vw);
+    height: 2rem;
+  }
+}
+
 /* A single row rhythm across Home, search results and the index pages. */
 .kb-entry-row {
   display: block;
@@ -1094,15 +1276,29 @@ a:hover .kb-row-title,
 
 .kb-note-entry {
   display: grid;
-  grid-template-columns: 6.75rem minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
   column-gap: 0.8rem;
+  padding-block: 0.55rem;
+}
+
+.kb-note-entry .kb-tags {
+  margin-top: 0.12rem;
 }
 
 .kb-nt-date {
   color: var(--kb-muted);
   font-variant-numeric: tabular-nums;
   font-size: 0.85rem;
+  text-align: end;
+}
+
+.kb-nt-date:empty {
+  display: none;
+}
+
+.kb-note-entry:has(.kb-nt-date:empty) {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 @media (max-width: 575.98px) {
@@ -1110,19 +1306,229 @@ a:hover .kb-row-title,
     grid-template-columns: minmax(0, 1fr);
     row-gap: 0.12rem;
   }
+  .kb-nt-date {
+    text-align: start;
+  }
 }
 
-/* Course and project plans put the task, resources, and progress in one row. */
-body:is(.kb-course-page, .kb-roadmap-page) main.content {
+/* A path reads top to bottom, not across a grid of unrelated cards. */
+.kb-path-nav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem 1.5rem;
+  margin-block: 1rem;
+  padding-block: 0.85rem;
+  border-block: 1px solid var(--kb-border);
+}
+
+.kb-path-nav, .kb-path-position, .kb-path-start {
+  font-size: 0.92rem;
+}
+
+.kb-path-position, .kb-path-outcome, .kb-path-steps p,
+.kb-path-option summary span, .kb-path-steps small {
+  color: var(--kb-muted);
+}
+
+.kb-path-main h3, h3.kb-path-more {
+  margin: 1.25rem 0 0.45rem;
+  font-size: 1.08rem;
+}
+
+.kb-path-outcome {
+  margin: 0.4rem 0;
+  max-width: 78ch;
+  font-size: 0.95rem;
+}
+
+.kb-path-steps {
+  margin: 0.65rem 0 1rem;
+  padding-left: 1.65rem;
+}
+
+.kb-path-steps li {
+  padding: 0.65rem 0 0.65rem 0.35rem;
+  border-top: 1px solid var(--kb-border);
+}
+
+.kb-path-steps li::marker {
+  color: var(--kb-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-path-steps a {
+  display: flex;
+  gap: 0.3rem 0.6rem;
+  flex-wrap: wrap;
+  align-items: baseline;
+  font-weight: 550;
+}
+
+.kb-path-steps small {
+  margin-left: auto;
+  font-size: 0.8rem;
+  font-weight: 400;
+}
+
+.kb-path-steps p {
+  margin: 0.2rem 0 0;
+  font-size: 0.9rem;
+}
+
+.kb-path-option {
+  border-top: 1px solid var(--kb-border);
+  margin: 0;
+}
+
+.kb-path-option summary {
+  cursor: pointer;
+  padding-block: 0.55rem;
+  font-weight: 500;
+}
+
+.kb-path-option summary span {
+  margin-inline-start: 0.5rem;
+  font-size: 0.8rem;
+}
+
+/* Course pages and project roadmaps share a full-page Quarto layout. */
+body:is(.kb-course-page, .kb-lesson-page, .kb-roadmap-page) main.content {
   width: 100%;
   max-width: 82rem;
   justify-self: center;
 }
 
-body:is(.kb-course-page, .kb-roadmap-page) #title-block-header {
+body:is(.kb-course-page, .kb-lesson-page, .kb-roadmap-page) #title-block-header {
   margin-bottom: 1rem;
 }
 
+body:is(.kb-course-page, .kb-lesson-page) main.content {
+  max-width: 53rem;
+  padding-inline: clamp(0rem, 3vw - 1rem, 1.75rem);
+}
+
+.kb-course-page #lessons {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin-top: 2rem;
+}
+
+.kb-course-page #lessons > h2 {
+  grid-column: 1;
+  margin: 0;
+  padding-bottom: 0.7rem;
+  border: 0;
+}
+
+.kb-course-page #lessons > .kb-learning-course {
+  grid-area: 1 / 2;
+  margin: 0 0 0.7rem;
+}
+
+.kb-course-page #lessons > :not(h2, .kb-learning-course) {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.kb-lesson-list {
+  list-style: none;
+  padding: 0;
+  border-top: 1px solid var(--kb-border);
+}
+
+.kb-lesson-list-entry {
+  display: grid;
+  grid-template-columns: 2ch minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0.35rem 1rem;
+  padding-block: 1.05rem;
+  border-bottom: 1px solid var(--kb-border);
+}
+
+.kb-lesson-list-entry h3 {
+  margin: 0;
+  font-size: 1.07rem;
+}
+
+.kb-lesson-list-entry p {
+  margin: 0.4rem 0 0;
+  color: var(--kb-muted);
+  font-size: 0.93rem;
+}
+
+.kb-lesson-list-number, .kb-lesson-list-meta, .kb-lesson-context span {
+  color: var(--kb-muted);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-lesson-list-meta {
+  display: flex;
+  gap: 0.6rem;
+}
+
+.kb-lesson-list-done {
+  color: var(--kb-link);
+}
+
+/* Individual lesson: the same reading rhythm as a long-form note. */
+.kb-lesson-page main.content {
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.kb-lesson-page :is(pre, .math.display, math[display="block"]) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.kb-lesson-context, .kb-lesson-sequence {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.3rem;
+  border-top: 1px solid var(--kb-border);
+  padding-top: 0.85rem;
+}
+
+.kb-lesson-context {
+  margin-bottom: 1.45rem;
+  align-items: baseline;
+  font-size: 0.93rem;
+}
+
+.kb-lesson-sequence {
+  margin-block: 2rem;
+}
+
+.kb-lesson-sequence small {
+  display: block;
+  color: var(--kb-muted);
+}
+
+.kb-lesson-sequence :is([rel="next"], [rel="up"]) {
+  margin-inline-start: auto;
+  text-align: end;
+}
+
+.kb-lesson-check summary {
+  color: var(--kb-link);
+  cursor: pointer;
+}
+
+.kb-lesson-check summary + * {
+  margin-top: 0.5rem;
+}
+
+@media (max-width: 560px) {
+  .kb-lesson-list-entry {
+    grid-template-columns: 2ch minmax(0, 1fr);
+  }
+  .kb-lesson-list-meta:not(:empty) { grid-column: 2; }
+}
+
+/* Project milestone tables */
 .kb-course-table-scroll {
   max-width: 100%;
   overflow-x: auto;
@@ -1141,7 +1547,6 @@ body:is(.kb-course-page, .kb-roadmap-page) #title-block-header {
   border-collapse: collapse;
 }
 
-.kb-course-table:has(th.kb-course-resources),
 .kb-roadmap-table {
   min-width: 45rem;
 }
@@ -1170,14 +1575,6 @@ body:is(.kb-course-page, .kb-roadmap-page) #title-block-header {
   border-inline-start: 1px solid var(--kb-border);
 }
 
-.kb-course-table th.kb-course-lesson {
-  width: 29%;
-}
-
-.kb-course-table th.kb-course-resources {
-  width: 31%;
-}
-
 .kb-roadmap-table th.kb-roadmap-milestone {
   width: 23%;
 }
@@ -1196,13 +1593,6 @@ body:is(.kb-course-page, .kb-roadmap-page) #title-block-header {
   font-size: 0.85rem;
 }
 
-.kb-course-table .kb-course-done {
-  width: 3.5rem;
-  padding-inline: 0.25rem;
-  text-align: center;
-}
-
-.kb-course-done img,
 .kb-roadmap-status img {
   display: inline-block;
   vertical-align: text-bottom;

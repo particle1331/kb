@@ -1,0 +1,171 @@
+---
+id: systems-security-week-02
+title: SS02. Durable Distributed Workflows
+status: active
+source_path: systems-security/week02.md
+---
+# SS02. Durable Distributed Workflows
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+This week you build a small background-job service backed by Postgres. Submit 50 jobs,
+kill workers at three carefully chosen moments, restart them, and see which jobs finish,
+run twice, or disappear. Then compare that behavior with a list held only in Python
+memory. The database version should keep every accepted job and prevent a repeated
+attempt from repeating the job's lasting effect.
+
+## Prerequisites
+
+- Guide 1's versioned service and release discipline.
+- Python concurrency, transactions, and basic message-queue vocabulary.
+- Docker Compose, SQL, and Postgres.
+
+## Deep Mental Models & First Principles
+
+- **Why "exactly-once delivery" is a myth — and how we achieve *effectively-once*:** Over any unreliable network with crashing workers, a queue can deliver a message **at-most-once** (risk losing work) or **at-least-once** (risk running work twice). Production workflows choose **at-least-once delivery + idempotent state transitions** (keyed by an idempotency token enforced via a database `UNIQUE` constraint inside the same transaction).
+- **The Dual-Write Problem & Transactional Outbox:** Writing to a database *and* pushing to a separate queue (Redis/SQS) without a shared transaction fails whenever the process crashes between the two writes. Storing the job row in Postgres inside the same ACID transaction as the business write eliminates dual-write drift completely.
+- **Lease-based claiming (`FOR UPDATE SKIP LOCKED`) & Fencing:** Workers crash without saying goodbye. A durable worker leases a job with an expiration timestamp (`locked_until`); if a zombie worker wakes up after its lease expired and another worker took over, a monotonic `attempt_id` / **fencing token** prevents the zombie from overwriting newer state.
+- **Dead-lettering & poison pills:** Unbounded retries turn one malformed document into an infinite compute loop (and infinite LLM API bill!). Bounded retries with exponential backoff + jitter + terminal dead-letter state keep bad inputs isolated.
+
+## The experiment in plain language
+
+A client submits work, such as indexing one document. A worker claims the job, performs
+the work, and marks it complete. Your test script kills the worker:
+
+1. before it changes anything;
+2. after it changes the database but before it says “finished”; and
+3. after it stops renewing its claim on the job.
+
+After each kill, start another worker and inspect the database. This makes the failure
+behavior visible instead of leaving it as queueing theory.
+
+## The rules the database needs to enforce
+
+Use Postgres as both authoritative job store and lease queue. A transactional claim
+with `FOR UPDATE SKIP LOCKED` exposes the important semantics without adding another
+broker. Redis, NATS, RabbitMQ, workflow DAGs, priorities, and a dashboard are optional.
+
+- **At-least-once delivery:** a job may be attempted again after a crash.
+- **Idempotent effect:** repeating the same job does not repeat its lasting change. A
+  unique key can make “insert this indexed document” happen only once.
+- **Lease:** a time-limited claim on a job. The worker periodically renews it with a
+  small “still alive” update called a heartbeat. A late completion from an expired
+  worker cannot overwrite a newer attempt.
+- **Retry:** try temporary failures again, with a limit and a delay. Invalid input goes
+  directly to a final failed state, sometimes called a dead-letter state.
+- **Backpressure:** reject or delay new work when the queue is already too large.
+- **Cancellation:** store it durably and check it at named safe points.
+
+## What to build
+
+```text
+jobs/
+├── schema.sql             # jobs, attempts, outbox, and constraints
+├── models.py              # states and command/result types
+├── store.py               # submit, lease, heartbeat, complete, cancel
+├── worker.py              # bounded loop and cancellation checkpoints
+├── retry.py               # classification, jitter, and dead-letter policy
+├── api.py                 # submit, inspect, and cancel endpoints
+├── fault_injector.py      # named crash points for the experiment
+├── cli.py                 # init, serve, worker, submit, exercise
+└── tests/
+```
+
+```python
+@dataclass
+class Job:
+    id: str
+    idempotency_key: str
+    state: Literal["queued", "leased", "succeeded", "failed", "cancelled", "dead"]
+    attempt: int
+    lease_until: datetime | None
+
+class JobStore(Protocol):
+    def submit(self, payload: bytes, idempotency_key: str) -> Job: ...
+    def lease(self, worker_id: str, ttl_s: float) -> Job | None: ...
+    def heartbeat(self, job_id: str, worker_id: str, ttl_s: float) -> bool: ...
+    def complete(self, job_id: str, worker_id: str, result: bytes) -> bool: ...
+    def request_cancel(self, job_id: str) -> bool: ...
+```
+
+Model attempts separately from jobs so duplicate attempts remain observable without
+being confused with duplicate committed effects. Enforce state transitions in the
+store, not only in worker code. Use a transactional outbox when one request changes
+domain state and enqueues work.
+
+## Build path — about 15–18 hours
+
+1. **Schema and state machine, 3 hours.** Draw legal transitions; encode idempotency,
+   lease ownership, attempts, and terminal-state constraints.
+2. **Submit and lease, 3 hours.** Duplicate submission returns the original job;
+   concurrent workers claim jobs transactionally.
+3. **Heartbeat, completion, cancellation, 3 hours.** Reject stale owners and check
+   cancellation at explicit safe points.
+4. **Retries and dead letters, 2 hours.** Implement one transient and one terminal
+   failure. Keep the policy small and deterministic under test.
+5. **Outbox boundary, 2 hours.** Demonstrate one domain update plus job publication
+   without a dual-write gap.
+6. **Fault experiment and report, 2–3 hours.** Run three kill points against the
+   durable system and an in-memory baseline.
+
+Stop there. Exactly-once execution and arbitrary workflow graphs are not this week.
+
+## How to run and test
+
+```bash
+docker compose up -d postgres
+uv sync
+uv run python -m jobs.cli init-db
+uv run pytest courses/systems-security/week02/tests -q
+uv run python -m jobs.cli exercise --jobs 50 \
+  --crash-points before-effect after-effect-before-ack heartbeat-loss \
+  --report artifacts/durability-report.md
+```
+
+Tests should cover transition legality, duplicate submission, lease expiry, stale
+completion, retry exhaustion, direct dead-lettering, cancellation, and outbox
+publication. One integration test runs two workers and proves that only the current
+lease owner can commit an effect.
+
+## Failure experiment
+
+Kill workers before a side effect, after the side effect but before acknowledgement,
+and after heartbeat loss. Compare with an in-memory queue on accepted, completed, lost,
+duplicate attempts, duplicate committed effects, cancelled, dead-lettered, completion
+time, and p95 queue age.
+
+The measured target is zero lost accepted jobs and zero duplicate committed effects—not
+zero duplicate attempts. Record Postgres version, schema revision, worker count, lease
+TTL, retry policy, payload size, fault seed, and hardware. A failed invariant is useful
+evidence when the trace identifies the boundary that failed.
+
+## Security and operational boundaries
+
+- Validate payload size and type; never deserialize arbitrary Python objects.
+- Use a least-privilege database role and keep credentials outside the repository.
+- Do not place secrets or raw sensitive prompts in payloads or logs.
+- Bound accepted jobs, attempts, result size, and execution time.
+
+## Hardware, cost & subscriptions
+
+- Laptop and Docker Compose; CPU only.
+- Cost target: $0. Postgres is the only required service.
+- Time budget: 15–18 hours for the Postgres-only core.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Postgres Docker setup, worker crash-injection harness, and job-outcome report.
+- **Inspect or write yourself:** Atomic `SELECT ... FOR UPDATE SKIP LOCKED` job claiming, lease expiration + monotonic `attempt_id` fencing, and idempotency-key `UNIQUE` constraint preventing duplicate side effects.
+- **Break on purpose:** Kill the worker *right after* it writes the lasting effect but *before* it marks the job `DONE` — prove that without an idempotency key the retry duplicates the effect, and with it the retry is safely absorbed.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Martin Kleppmann, *Designing Data-Intensive Applications* (Chapter 11: Stream Processing & Idempotency).
+- Brandur Leach, [*Implementing Stripe-like Idempotency Keys in Postgres*](https://brandur.org/idempotency-keys) & [*Postgres Job Queues & `SKIP LOCKED`*](https://brandur.org/postgres-queues).
+
+**Canonical paper / spec (optional 10-min check):**
+- Temporal / Durable Execution architecture overview — conceptual generalization of database-backed durable workflows.

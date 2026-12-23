@@ -1,0 +1,359 @@
+---
+id: optional-electives-week-108
+title: MISC8. Incremental ASR-to-LLM Prefill
+status: active
+source_path: optional_electives/week108.md
+---
+# MISC8. Incremental ASR-to-LLM Prefill
+
+- **Course:** [AI Engineering Applications](../ai-apps/README.md)
+- **Status:** Archived elective
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Streaming pipelines can trade wasted compute for latency, and this week
+quantifies exactly where that trade is worth making. You build a voice pipeline
+that starts LLM prefill on partial ASR hypotheses before the user finishes
+speaking, correcting the prefill if the hypothesis later changes. Perceived
+end-to-end latency and the rate of wasted work are measured against a naive
+wait-for-final-transcript baseline across a range of utterance lengths. The
+resulting latency/waste tradeoff generalizes well beyond voice to any streaming
+pipeline making the same kind of speculative bet.
+
+## Prerequisites
+
+- Comfort calling a hosted LLM API and reading token-level timing (time-to-first-token
+  vs. total latency) — from Foundations' inference material.
+- A working mental model of the transformer inference split into **prefill** (process
+  the whole prompt, build the KV cache) and **decode** (generate tokens one at a
+  time). This week lives entirely in the prefill half.
+- Basic `async` Python: this pipeline is three producers/consumers (audio → ASR →
+  LLM) wired together, and blocking anywhere stalls the latency you're trying to cut.
+- No prior week in this course is required — weeks here are independent.
+
+## The idea in one paragraph
+
+A voice assistant's clock starts the instant the user stops talking, but almost all
+of the LLM's prefill work *could* have started earlier — the prompt is mostly known
+before the final word lands. Streaming ASR emits a growing sequence of **partial
+hypotheses** ("what's the", "what's the weather", "what's the weather in…") long
+before it commits to a final transcript. The naive pipeline throws all of that away
+and waits for the final. The speculative pipeline instead feeds each partial into
+LLM prefill *as it arrives*, betting the prefix is stable. When a partial gets
+revised, you don't restart from scratch — you keep the KV cache up to the longest
+common prefix and only reprocess the changed tail. The bet is usually right (ASR
+prefixes are mostly stable), so you arrive at the final transcript with most of the
+prefill already done. When the bet is wrong you burned some compute for nothing.
+This week is about measuring both halves of that trade.
+
+## Concepts and theory
+
+### Streaming ASR and hypothesis instability
+
+A streaming ASR model consumes audio in chunks and, after each chunk, emits its
+current best guess. Two kinds of updates happen:
+
+- **Extension** — the new hypothesis is the old one plus more words. Pure good news:
+  everything you prefilled is still valid.
+- **Revision** — the model changes its mind about earlier words ("weather" →
+  "whether", "in Berlin" → "in Berkeley"). Now some of your prefill is stale.
+
+Define the sequence of partials as $h_1, h_2, \dots, h_T$, where $h_T$ is the final
+transcript. Between consecutive partials, let the **longest common prefix** in tokens
+be
+
+$$\mathrm{LCP}(h_t, h_{t+1}) = \max\{\, k : h_t[1{:}k] = h_{t+1}[1{:}k] \,\}.$$
+
+If $h_{t+1}$ is a pure extension, $\mathrm{LCP} = |h_t|$ and nothing is wasted. A
+revision drops the LCP below $|h_t|$, and every already-prefilled token past that
+point is discarded work. Understanding your ASR's revision behavior is the whole
+game — a model that never revises makes speculation free; one that constantly
+rewrites its prefix makes it a loss.
+
+### Prefill, the KV cache, and prefix reuse
+
+Transformer prefill over a prompt of $n$ tokens builds a key/value cache whose entry
+at position $i$ depends only on tokens $1..i$ (causal attention). That causality is
+what makes speculation cheap: if two prompts share the first $k$ tokens, they share
+the first $k$ KV-cache entries exactly. So when a partial is revised down to LCP $k$,
+you **truncate the KV cache to length $k$** and prefill only the new tail — you never
+recompute the shared prefix.
+
+The catch: whether you can *do* this depends on your LLM backend.
+
+- A **local** engine (e.g. `llama.cpp`, vLLM, an HF model you drive yourself) exposes
+  the KV cache: you can prefill incrementally, truncate, and reuse. This is where the
+  mechanism is real and measurable end to end.
+- A **hosted API** does not let you truncate a server-side cache token-by-token, but
+  many now support **prompt caching** keyed on shared prefixes — a coarse-grained
+  version of the same idea, where a repeated prefix is billed/processed cheaper. You
+  can still simulate incremental prefill by measuring how prompt-cache hits change
+  latency and cost as the prefix grows.
+
+Pick one backend as your **primary** (a local engine makes the mechanism cleanest);
+treat the other as an optional comparison. Don't hide behind the API if you want to
+actually see the KV cache move.
+
+### The latency model
+
+Let the user finish speaking at time $t_{\text{end}}$. Prefill of the full prompt
+takes $P$ seconds; the first decoded token then appears after prefill completes. In
+the **baseline**, prefill can't start until the final transcript exists at
+$t_{\text{end}} + \delta_{\text{asr}}$ (ASR's own finalization lag), so
+
+$$\text{TTFT}_{\text{baseline}} = \delta_{\text{asr}} + P + d_1,$$
+
+where $d_1$ is the time to decode the first token. In the **speculative** pipeline,
+by the time the final lands you've already prefilled a prefix of length $k^\*$ (the
+longest prefix that survived all revisions), leaving only $|h_T| - k^\*$ tokens plus
+any final tail to prefill:
+
+$$\text{TTFT}_{\text{spec}} \approx \delta_{\text{asr}} + P\cdot\frac{|h_T|-k^\*}{|h_T|} + d_1.$$
+
+The perceived latency win is the difference; it grows with utterance length (more
+prompt to pre-process) and with prefix stability (larger $k^\*$).
+
+### Wasted work
+
+Count every token you prefilled that later got truncated away by a revision. If
+$W$ is total wasted prefill tokens and $U$ is the useful prefill tokens that survived
+into the final prompt, define the **waste rate**
+
+$$w = \frac{W}{W + U}.$$
+
+$w = 0$ means every speculative token paid off (ASR only ever extended); $w \to 1$
+means you were mostly reprocessing revised prefixes. Cost and energy scale with
+$W + U$, so $w$ is the price you pay for the latency you bought. The week's headline
+result is the curve of latency-saved against $w$ as utterance length varies.
+
+### The speculative bet, stated generally
+
+Strip out voice and this is a general pattern: an upstream stage emits a *provisional*
+result that usually-but-not-always holds, and a downstream stage can start work early
+if it can cheaply roll back when the provisional changes. ASR→LLM is one instance;
+speculative decoding, optimistic concurrency, and branch prediction are others. The
+tradeoff is always the same shape — expected work saved by starting early, minus
+expected work wasted on mispredictions, gated by how cheap rollback is.
+
+## What you're building
+
+A small streaming voice pipeline plus a benchmark harness that runs it in two modes
+(speculative and baseline) over a fixed set of utterances and reports the latency/waste
+tradeoff.
+
+```
+week04-incremental-prefill/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # ASR_API_KEY / LLM_API_KEY names only — never commit real keys
+├── src/
+│   └── prefill/
+│       ├── __init__.py
+│       ├── asr.py               # streaming ASR wrapper → yields partial hypotheses
+│       ├── tokens.py            # tokenization + longest-common-prefix over token ids
+│       ├── prefiller.py         # incremental prefill + KV-cache truncate/reuse (the mechanism)
+│       ├── pipeline.py          # wires ASR stream → prefiller → decode; speculative + baseline modes
+│       ├── metrics.py           # TTFT, wasted-token accounting, per-utterance records
+│       └── backends/
+│           ├── local.py         # local engine: real KV cache truncate/reuse
+│           └── hosted.py        # hosted API: prompt-cache-based approximation (optional)
+├── data/
+│   └── utterances/              # recorded/synth audio + reference finals, grouped by length
+├── bench/
+│   ├── run_bench.py             # sweep utterance lengths × {speculative, baseline}
+│   └── plot.py                  # latency-saved vs waste-rate; TTFT vs utterance length
+└── tests/
+    ├── test_lcp.py              # LCP edge cases: extension, revision, empty, full rewrite
+    └── test_prefiller.py        # truncate-and-reuse keeps KV cache consistent with a full prefill
+```
+
+### Key stub interfaces
+
+Signatures and shells only — you fill the bodies.
+
+```python
+# tokens.py
+def longest_common_prefix(a: list[int], b: list[int]) -> int:
+    """Length k of the longest shared token-id prefix of a and b.
+
+    This k is exactly where the KV cache stays valid across a revision.
+    """
+    ...  # TODO: walk both sequences until they diverge
+
+
+# asr.py
+from dataclasses import dataclass
+from typing import AsyncIterator
+
+@dataclass
+class Partial:
+    text: str
+    is_final: bool
+    audio_time: float   # seconds of audio consumed when this hypothesis was emitted
+
+class StreamingASR:
+    """Wraps a streaming ASR model/API; yields growing hypotheses for one utterance."""
+
+    async def stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[Partial]:
+        ...  # TODO: feed chunks to ASR, yield a Partial after each (extension or revision)
+```
+
+```python
+# prefiller.py
+from dataclasses import dataclass, field
+
+@dataclass
+class PrefillState:
+    prefilled_ids: list[int] = field(default_factory=list)  # tokens currently in the KV cache
+    wasted_tokens: int = 0                                    # cumulative discarded prefill
+    useful_tokens: int = 0                                    # cumulative surviving prefill
+
+class IncrementalPrefiller:
+    """Owns the KV cache. Given a new hypothesis, reuses the shared prefix and
+    prefills only the changed tail; truncates the cache on revision."""
+
+    def __init__(self, backend: "PrefillBackend") -> None:
+        ...
+
+    def update(self, new_ids: list[int]) -> PrefillState:
+        # 1. k = longest_common_prefix(self.state.prefilled_ids, new_ids)
+        # 2. if k < len(prefilled_ids): truncate KV cache to k, count the rest as wasted
+        # 3. prefill new_ids[k:] into the cache; count them as useful (for now)
+        # 4. return updated PrefillState
+        ...  # TODO
+
+    def finalize(self, final_ids: list[int]) -> "DecodeHandle":
+        """Ensure the cache matches final_ids exactly, then hand off to decode."""
+        ...  # TODO
+```
+
+```python
+# backends/local.py
+from typing import Protocol
+
+class PrefillBackend(Protocol):
+    def prefill(self, token_ids: list[int]) -> None: ...     # extend KV cache by these tokens
+    def truncate(self, keep: int) -> None: ...               # drop KV cache past position `keep`
+    def decode_first(self) -> tuple[int, float]: ...         # -> (token_id, seconds_to_first)
+
+class LocalEngineBackend:
+    """Real KV-cache control over a local model (llama.cpp / vLLM / HF).
+
+    This is where truncate/reuse actually moves the cache. Keep it thin — no
+    speculation logic here; that lives in IncrementalPrefiller."""
+    ...  # TODO
+```
+
+```python
+# pipeline.py
+from enum import Enum
+
+class Mode(Enum):
+    SPECULATIVE = "speculative"   # prefill on every partial
+    BASELINE = "baseline"         # wait for final, then prefill
+
+async def run_utterance(audio, asr: "StreamingASR", prefiller: "IncrementalPrefiller",
+                        mode: Mode) -> "UtteranceResult":
+    """Drive one utterance end to end and return timing + waste metrics.
+
+    SPECULATIVE: call prefiller.update() on each Partial, finalize on is_final.
+    BASELINE:    ignore partials, prefill only the final hypothesis.
+    """
+    ...  # TODO: the whole point is that these two branches share everything except *when* prefill runs
+```
+
+Note the deliberate design line: the speculative and baseline modes must differ *only*
+in when prefill fires. If they diverge anywhere else, your benchmark is comparing two
+apps, not one mechanism.
+
+## Build path
+
+1. **LCP + tests first.** `longest_common_prefix` over token ids, with tests for
+   extension, revision, empty, and full-rewrite cases. Everything downstream trusts
+   this to be exact.
+2. **Local prefill backend.** Get a local engine prefilling a prompt and truncating
+   its KV cache. Prove truncate-then-reprefill produces a cache byte-identical (or
+   logit-identical at the first decode step) to a fresh full prefill — this is
+   `test_prefiller.py`. Without this proof, "reuse" is just a guess.
+3. **Incremental prefiller.** Wire LCP + backend into `update()`; track wasted vs
+   useful tokens. Feed it a hand-made sequence of partials and watch the cache grow
+   and truncate.
+4. **ASR stream.** Wrap a streaming ASR (local Whisper-streaming variant or a hosted
+   streaming API) to yield `Partial`s with audio timestamps. If your ASR only returns
+   finals, you can *simulate* partials by re-transcribing prefixes of the audio —
+   acceptable, but note it in your writeup as a simulation.
+5. **Pipeline, both modes.** Implement `run_utterance` for SPECULATIVE and BASELINE
+   sharing all code but the trigger point.
+6. **Metrics + bench.** Record TTFT and waste per utterance; sweep across utterance
+   lengths; plot.
+7. **(Optional) hosted backend.** Repeat the trade with prompt-caching on a hosted
+   API to show the mechanism degrades gracefully when you don't own the cache.
+
+## Benchmark: latency vs. wasted work
+
+The checkable artifact. Everything the abstract claims must be visible here.
+
+**Dataset.** A fixed set of utterances bucketed by length — short (2–4 words),
+medium (~one sentence), long (a multi-clause request). A few dozen total is enough;
+what matters is a spread of lengths and a realistic mix of ASR extensions and
+revisions. Store the audio plus each utterance's reference final transcript under
+`data/utterances/`. Keep the exact same audio for both modes.
+
+**Procedure.** For each utterance, run both modes with everything else held constant
+(same ASR, same LLM, same decoding params, same machine, warm caches). Record per
+utterance:
+
+- $\text{TTFT}_{\text{baseline}}$ and $\text{TTFT}_{\text{spec}}$ (seconds from
+  end-of-speech to first decoded token),
+- wasted prefill tokens $W$ and useful prefill tokens $U$ → waste rate $w$,
+- utterance length in tokens and the surviving prefix length $k^\*$.
+
+Run several trials per utterance and report medians; TTFT is noisy.
+
+**Expected shape of the result.** You are producing, not asserting:
+
+- A table/plot of **latency saved** ($\text{TTFT}_{\text{baseline}} -
+  \text{TTFT}_{\text{spec}}$) versus utterance length — the win should *grow* with
+  length, because there's more prompt to pre-process before end-of-speech.
+- A plot of **latency saved against waste rate $w$** — the core tradeoff curve. Short
+  utterances may show little savings and low waste; long ones should show real
+  savings at a modest waste cost. Somewhere there's a crossover below which
+  speculation isn't worth it.
+- A one-line honest verdict: the utterance-length (or ASR-revision-rate) regime where
+  speculative prefill pays for itself, read straight off your own numbers.
+
+If you can't *see* the latency win in your own plot, the week isn't done — the abstract's
+claim is exactly this curve.
+
+**Sanity checks.** BASELINE waste rate must be $0$ by construction (it only ever
+prefills the final). SPECULATIVE and BASELINE must reach the *same* final prompt and
+therefore the same first decoded token given greedy decoding — if they don't, your
+truncate/reuse is corrupting the cache. An utterance whose ASR never revises should
+show $w = 0$ and the maximum possible latency win.
+
+## Running and testing
+
+- `uv run pytest` — LCP edge cases and the truncate-and-reuse consistency test are the
+  two that actually protect the mechanism; treat a red `test_prefiller.py` as "reuse is
+  broken," not "flaky test."
+- `uv run python bench/run_bench.py` — runs the sweep, writes per-utterance records.
+- `uv run python bench/plot.py` — renders the two plots above from the records.
+
+**Security & hygiene.** ASR and LLM keys go in `.env`, loaded at runtime; commit only
+`.env.example` with the variable *names*. If you expose the pipeline over a socket or
+HTTP for live-mic testing, treat inbound audio as untrusted input (cap chunk sizes and
+utterance duration so a client can't stream forever), and don't log raw transcripts —
+they're user speech.
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** No GPU required. A small local ASR model and a small local LLM both
+  run on CPU for the primary path; a GPU only makes prefill faster and is never
+  needed to see the tradeoff (per the course README, Week 4 has no GPU requirement).
+- **A small ASR budget + one hosted LLM key**, a few dollars total — well inside the
+  course's "under \$50 across the course" target. You can stay at effectively \$0 by
+  running both ASR (a streaming Whisper variant) and a small LLM locally; the hosted
+  path is an optional comparison, not a requirement.
+- **No Docker, no subscriptions** specific to this week. Keep all keys in `.env`
+  (never committed) and ship `.env.example` instead.

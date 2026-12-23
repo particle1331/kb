@@ -1,0 +1,297 @@
+---
+id: optional-electives-week-117
+title: MISC17. Tabular Q-Learning and SARSA
+status: active
+source_path: optional_electives/week117.md
+---
+# MISC17. Tabular Q-Learning and SARSA
+
+- **Course:** [Reinforcement Learning](../reinforcement-learning/README.md)
+- **Arc:** 1 — Foundations
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+On-policy versus off-policy control stops being an abstract distinction once
+the two algorithms learn visibly different routes through the same hazard. This
+week you implement Q-learning and SARSA on a gridworld with a cliff (Cliff
+Walking or similar). The classic divergence emerges directly: SARSA learns a
+safer route while Q-learning learns the optimal but riskier one, both
+visualized on the identical gridworld. On-policy versus off-policy control
+becomes a literally different learned route rather than a definitional
+distinction — and this is the last week of Arc 1, so it is also where the
+tabular TD machinery from Week 3 finally gets pointed at *control* instead of
+pure evaluation.
+
+## Prerequisites
+
+- **Week 3 (Monte Carlo vs. Temporal Difference)** — you are reusing the TD(0)
+  update, now bootstrapping toward an *action-value* target rather than a
+  state-value one. If the TD error $\delta_t$ still feels like a black box,
+  revisit it before starting.
+- **Week 2 (MDPs and Dynamic Programming)** — the Bellman *optimality* equation
+  is the fixed point Q-learning chases. You should be able to state the
+  difference between the Bellman expectation and Bellman optimality operators
+  from memory.
+- **The exploration–exploitation tradeoff (Week 1)** — epsilon-greedy is the
+  behavior policy here, and its epsilon is what makes SARSA and Q-learning
+  diverge. You need to already believe *why* a nonzero epsilon matters.
+- **Comfort with a Q-table as a plain `states × actions` array**, indexed and
+  updated in place. No neural networks this week — that starts in Arc 2.
+
+## Concepts: on-policy vs. off-policy control
+
+Both algorithms learn an action-value function $Q(s,a)$ — the expected return
+of taking action $a$ in state $s$ and behaving a certain way thereafter. Both
+collect experience by acting **epsilon-greedily** with respect to the current
+$Q$: with probability $1-\varepsilon$ take $\arg\max_a Q(s,a)$, otherwise take a
+uniformly random action. The *only* thing that differs is the target they
+bootstrap toward.
+
+**Q-learning (off-policy).** The update target uses the greedy action's value,
+regardless of what the agent actually did next:
+
+$$
+Q(s_t, a_t) \leftarrow Q(s_t, a_t) + \alpha \Big[ r_{t+1} + \gamma \max_{a'} Q(s_{t+1}, a') - Q(s_t, a_t) \Big]
+$$
+
+The $\max_{a'}$ is the whole story. Q-learning evaluates and improves toward the
+**greedy (optimal) policy** while *behaving* under the exploratory
+epsilon-greedy policy. Target policy $\neq$ behavior policy — hence *off*-policy.
+It learns the value of the best route as if exploration will eventually stop.
+
+**SARSA (on-policy).** The update target uses the action *actually taken next*
+under the same epsilon-greedy policy:
+
+$$
+Q(s_t, a_t) \leftarrow Q(s_t, a_t) + \alpha \Big[ r_{t+1} + \gamma\, Q(s_{t+1}, a_{t+1}) - Q(s_t, a_t) \Big]
+$$
+
+The name is literally the tuple it consumes: $(s_t, a_t, r_{t+1}, s_{t+1}, a_{t+1})$.
+Because $a_{t+1}$ is sampled from the *same* epsilon-greedy policy being
+improved, target policy $=$ behavior policy — *on*-policy. SARSA learns the value
+of the route **including the cost of its own occasional random exploration**.
+
+Put the two targets side by side; the $\max$ vs. sampled-$a_{t+1}$ substitution
+is the entire conceptual payload of the week.
+
+| | Q-learning | SARSA |
+|---|---|---|
+| Target action | $\arg\max_{a'} Q(s_{t+1}, a')$ | sampled $a_{t+1} \sim \varepsilon\text{-greedy}$ |
+| Policy relationship | off-policy | on-policy |
+| Learns value of | optimal route | actual (exploratory) behavior |
+
+### Why the cliff makes them diverge
+
+Cliff Walking is engineered to expose this. The agent starts bottom-left, must
+reach bottom-right, and the entire bottom edge between them is a cliff: stepping
+into it gives a large negative reward (e.g. $-100$) and teleports the agent back
+to the start. Every other step costs $-1$, so the shortest path hugs the cliff
+edge.
+
+- **Q-learning** bootstraps toward the greedy value, which ignores the chance
+  that an $\varepsilon$-random step near the edge plunges into the cliff. It
+  therefore learns the **optimal-length path right along the cliff edge** — and
+  during training, while $\varepsilon > 0$, it repeatedly falls in, so its
+  *online* return is worse even though its learned greedy policy is optimal.
+- **SARSA** bakes the exploration risk into its targets: states next to the
+  cliff get pushed down because sometimes the next action *is* the random one
+  that falls in. It learns a **safer path one row up from the edge**, trading a
+  couple of extra steps for not periodically dying. Its online return during
+  training is higher.
+
+This reversal — Q-learning has the better *final greedy policy* but worse
+*during-training return*, SARSA the opposite — is the artifact you are going to
+reproduce and measure. If you decay $\varepsilon \to 0$, SARSA's safe path
+converges back toward the cliff-edge optimal path; that is a good confirmation
+that the safety was about exploration, not a bug.
+
+## What you're building
+
+A small package that defines the cliff gridworld, implements both tabular
+control algorithms behind a shared interface, trains each, and produces the
+two-route visualization plus the return curves that make the divergence
+checkable. No environment library is required — the gridworld is a few dozen
+lines and building it yourself removes a layer of mystery. (If you prefer, a
+Gymnasium `CliffWalking-v0` drop-in is fine, but keep your own env behind the
+same interface so the agents don't care which you use.)
+
+Suggested layout:
+
+```
+courses/reinforcement-learning/week04/
+├── README.md
+├── cliffworld.py        # the environment: reset/step, cliff + goal dynamics
+├── agents.py            # QLearningAgent, SarsaAgent sharing a base interface
+├── train.py             # training loop, epsilon schedule, seed control
+├── visualize.py         # greedy-policy arrows + learned route overlay
+├── experiment.py        # the checkable artifact: multi-seed comparison
+└── tests/
+    └── test_agents.py   # update-rule and convergence unit tests
+```
+
+### Stub interfaces (shape, not solution)
+
+The environment — a minimal Gym-style contract is all you need:
+
+```python
+class CliffWorld:
+    """Deterministic 4x12 gridworld with a cliff along the bottom edge."""
+
+    def __init__(self, rows: int = 4, cols: int = 12) -> None:
+        ...
+
+    def reset(self) -> int:
+        """Return the start state index (bottom-left)."""
+        ...
+
+    def step(self, action: int) -> tuple[int, float, bool]:
+        """Apply action (0=up, 1=right, 2=down, 3=left).
+
+        Returns (next_state, reward, done):
+          - stepping onto the cliff  -> reward -100, teleport to start, done=False
+          - reaching the goal        -> done=True
+          - any other step           -> reward -1
+        """
+        ...
+```
+
+The agents — one base class, two subclasses differing by a single method:
+
+```python
+class TabularAgent:
+    def __init__(self, n_states: int, n_actions: int,
+                 alpha: float, gamma: float, epsilon: float) -> None:
+        # Q is a (n_states, n_actions) array initialized however you justify.
+        ...
+
+    def act(self, state: int) -> int:
+        """Epsilon-greedy action selection over Q[state]."""
+        ...
+
+    def update(self, s: int, a: int, r: float,
+               s_next: int, a_next: int | None, done: bool) -> None:
+        """Apply the TD control update. a_next is used by SARSA, ignored by Q-learning."""
+        raise NotImplementedError
+
+
+class QLearningAgent(TabularAgent):
+    def update(self, s, a, r, s_next, a_next, done):
+        # target uses max_a' Q[s_next, a']  (off-policy)
+        ...
+
+
+class SarsaAgent(TabularAgent):
+    def update(self, s, a, r, s_next, a_next, done):
+        # target uses Q[s_next, a_next]  (on-policy)
+        ...
+```
+
+Keeping `a_next` in the shared signature (Q-learning simply ignores it) lets one
+training loop drive both agents, which is exactly what you want for a clean
+head-to-head.
+
+## How to build it
+
+1. **Environment first.** Build `CliffWorld` and hand-verify a few transitions:
+   the start state, a step into the cliff (reward $-100$, back to start), and
+   reaching the goal (`done=True`). Get this rock-solid before touching the
+   agents — a subtle env bug will masquerade as an algorithm bug all week.
+2. **Base agent + epsilon-greedy.** Implement `act` and the shared constructor.
+   Write a tie-break rule for `argmax` (random among ties) so early behavior
+   isn't biased toward action 0.
+3. **The two update rules.** This is the core five-line difference. Implement
+   Q-learning's `max` target and SARSA's sampled-$a_{t+1}$ target. For SARSA you
+   must choose $a_{t+1}$ *before* the update (choose-then-move), so structure the
+   loop as: pick $a$, step, pick $a'$, update, then $a \leftarrow a'$.
+4. **Training loop.** Fixed episode count, per-step update, a terminal-state
+   special case ($Q(s',\cdot)$ contributes $0$ when `done`). Record episode
+   return.
+5. **Epsilon schedule.** Run first with a *fixed* $\varepsilon$ (e.g. $0.1$) —
+   this is what produces the textbook divergence. Then add optional decay to
+   confirm SARSA's safe path migrates back to the cliff edge as $\varepsilon \to
+   0$.
+6. **Visualization.** For each trained agent, render the greedy action per cell
+   (arrows) and trace the greedy route from start to goal. The two routes on the
+   identical grid *are* the headline result.
+
+Sensible starting hyperparameters: $\alpha = 0.5$, $\gamma = 1.0$ (undiscounted,
+standard for this task), $\varepsilon = 0.1$, ~500 episodes. Treat these as a
+baseline to interrogate, not gospel.
+
+## Checkable artifact: the SARSA-safe vs. Q-learning-optimal route split
+
+You are not just asserting the divergence — you are producing evidence with a
+predictable shape.
+
+**Methodology.**
+
+- Train both agents on the *same* `CliffWorld`, same $\alpha$, $\gamma$,
+  $\varepsilon$, and same episode count. Fix seeds and run each across **many
+  seeds** (e.g. 50) so the comparison is about the algorithms, not luck.
+- **Metric 1 — learned greedy route.** After training, extract each agent's
+  greedy path from start to goal (follow $\arg\max_a Q(s,a)$, no exploration).
+  Record its length and its minimum distance-to-cliff.
+- **Metric 2 — online training return.** Log per-episode return during training
+  and average across seeds. This captures behavior *including* exploration
+  costs.
+- **Ablation (earns its place).** Sweep $\varepsilon \in \{0.3, 0.1, 0.01\}$ and
+  optionally add decay, holding everything else fixed.
+
+**Expected result shape.**
+
+- **Routes.** Q-learning's greedy path runs **along the cliff edge** (optimal
+  length, minimum distance-to-cliff $= 1$ row). SARSA's greedy path runs **one
+  row higher** (a couple of steps longer, farther from the cliff). The two
+  overlaid on one grid is the deliverable image.
+- **Online return.** SARSA's averaged per-episode return during training sits
+  **above** Q-learning's, because Q-learning keeps falling into the cliff while
+  $\varepsilon > 0$. Both curves rise and stabilize; SARSA's plateau is higher.
+- **The apparent paradox, resolved.** Q-learning has the *better final greedy
+  policy* (shortest path) but *worse during-training return*; SARSA is the
+  reverse. State both numbers explicitly — that split *is* on-policy vs.
+  off-policy made concrete.
+- **Ablation.** As $\varepsilon \to 0$ (or with decay), SARSA's safe route
+  should migrate **back toward the cliff edge** and the two online-return curves
+  should converge — confirming the safety was a response to exploration risk,
+  not an artifact.
+
+A one-paragraph write-up of these numbers plus the two-route figure is the
+week's checkable output.
+
+## How to run and test it
+
+Run the head-to-head experiment and produce the figure:
+
+```bash
+python experiment.py --seeds 50 --episodes 500 --epsilon 0.1
+python visualize.py   # or have experiment.py emit the overlay directly
+```
+
+Unit tests to write (these catch the bugs that most often masquerade as
+"interesting" results):
+
+- **Update-rule isolation.** With a hand-set tiny Q-table and known
+  $(s,a,r,s',a')$, assert Q-learning uses the `max` target and SARSA uses the
+  `Q[s', a_next]` target — a single hand-computed step for each.
+- **Terminal handling.** On a `done` transition, the bootstrap term must drop to
+  zero; assert the update reduces to $Q \leftarrow Q + \alpha(r - Q)$.
+- **Greedy-policy convergence.** On a trivial deterministic gridworld with an
+  obvious optimal path, assert both agents recover it as $\varepsilon \to 0$.
+- **Determinism.** Same seed $\Rightarrow$ identical Q-tables, so your multi-seed
+  comparison is reproducible.
+
+Sanity checks while iterating: greedy return should never exceed $0$ minus the
+minimum path length (you can't beat the shortest route); if a "route" walks
+through the cliff repeatedly, your terminal/teleport logic is wrong, not your
+algorithm.
+
+## Hardware, cost & subscriptions
+
+- **Compute:** CPU-only. A $4 \times 12$ Q-table is a few hundred floats;
+  50 seeds × 500 episodes finishes in seconds. No GPU, no acceleration needed.
+- **Cost:** \$0. No hosted API calls, no cloud resources, no paid services.
+- **Time budget:** ~15–20 hours, AI-assisted.
+- **Subscriptions / accounts:** none. No Docker and no cloud account required.
+- **Dependencies:** just NumPy (and optionally Matplotlib for the route figure);
+  Gymnasium only if you choose its `CliffWalking-v0` instead of your own env.

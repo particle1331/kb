@@ -1,0 +1,263 @@
+---
+id: systems-security-week-05
+title: SS05. Whole-Application Capacity and Load Testing
+status: active
+source_path: systems-security/week05.md
+---
+# SS05. Whole-Application Capacity and Load Testing
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Send scheduled traffic through a supplied API, PostgreSQL database, job worker, and fake
+model service. Increase offered work until one component limits completed requests. Make
+one repair aimed at the measured bottleneck, then separately add a second API process and
+see which change actually improves responses completed within the stated time goal.
+
+The artifact answers a bounded question such as “Can this exact deployment support 300
+active sessions following this workload?” It does not convert an account count into a
+capacity claim without defining request frequency, duration, concurrency, and user behavior.
+
+## Prerequisites and scope
+
+- Release configuration and rollback from [Guide 1](week01.md).
+- Durable jobs from [Guide 2](week02.md).
+- Inference-server admission and measurements from [Guide 4](week04.md).
+- Concurrent database behavior from [Guide 11](week11.md).
+- Reading request traces and resource evidence from [Guide 14](week14.md).
+
+The fixture supplies synthetic data, a fake model with delay and rate-limit controls, and
+a deterministic workload generator. A real model-provider run is optional. Autoscaling
+controllers, Kubernetes, multi-region traffic, and a production capacity guarantee are
+outside the core.
+
+## Deep Mental Models & First Principles
+
+- **Little's Law ($L = \lambda \cdot W$):** Average in-flight concurrency ($L$) equals arrival rate ($\lambda$, req/s) times average response time ($W$, sec). If each LLM request takes $W = 4	ext{s}$ and you receive $\lambda = 25	ext{ req/s}$, you *always* have $L = 100$ concurrent requests occupying connections, workers, and KV cache!
+- **Queueing theory & the "Knee of the Curve":** In an M/M/1-like queue at utilization $
+ho = \lambda / \mu$, expected wait time grows as $rac{
+ho}{1 -
+ho}$: going from 50% to 80% utilization raises wait time $4	imes$; going from 80% to 95% raises it another **$4.75	imes$**! Latency explodes non-linearly *before* utilization hits 100%.
+- **Open-loop vs. Closed-loop load generation (Coordinated Omission):** A closed-loop test ("10 virtual users each wait for a reply before sending the next") *automatically slows down* when the server gets slow — hiding tail-latency collapse! An **open-loop** generator sends traffic at a fixed scheduled arrival rate regardless of server speed, exposing real queue build-up.
+- **Amdahl's Law & Bottleneck Fixing:** Adding a second API replica does *nothing* if PostgreSQL connection locks or the model-serving queue is the bottleneck. Always measure per-stage time first, fix the single tightest constraint, and re-measure.
+
+## Define “100–1,000 users” as a workload
+
+Keep these quantities distinct:
+
+- **accounts:** identities stored in the database;
+- **active sessions:** users represented during the test window;
+- **simultaneous requests:** work in progress at one instant;
+- **request rate:** requests offered per second;
+- **request duration:** how long each request occupies resources;
+- **background work:** jobs created per foreground request.
+
+The default profile models 300 active sessions over ten minutes. Each session follows a
+seeded schedule containing document reads, one model-backed question, and occasional
+background indexing. The profile determines the offered request rate; the number 300 alone
+does not.
+
+Run additional profiles representing 100, 600, and 1,000 active sessions while keeping the
+per-session behavior fixed. These are workload labels, not claims about all possible users.
+
+## Use an open-loop generator
+
+Schedule arrivals against a monotonic clock independently of response completion. This is
+an **open-loop load test**: overload remains visible because slow responses do not reduce
+the planned arrival rate.
+
+For every scheduled request, record one terminal row:
+
+```python
+from dataclasses import dataclass
+from typing import Literal
+
+@dataclass(frozen=True)
+class RequestResult:
+    request_id: str
+    kind: str
+    scheduled_ms: float
+    started_ms: float | None
+    finished_ms: float | None
+    outcome: Literal["completed", "rejected", "failed", "cancelled"]
+    status_code: int | None
+    queue_ms: float | None
+    trace_id: str | None
+
+def schedule(profile: dict, *, seed: int) -> list[dict]: ...
+
+def run_open_loop(events: list[dict], target: str, limits: dict) -> list[RequestResult]: ...
+```
+
+Account for offered, accepted, rejected, failed, cancelled, and completed requests. Do not
+calculate latency only from fast successes while dropping rejected or unfinished work.
+
+## State the response goal
+
+Use a concrete service-level objective (SLO), a measured target for this experiment:
+
+> During a ten-minute run, at least 95% of offered interactive requests complete within
+> three seconds, and no accepted background job waits more than 30 seconds to start.
+
+**Goodput** is offered work completed within its applicable goal. Raw throughput may rise
+while goodput falls if a queue grows and responses finish too late.
+
+Little's Law relates average number in the system $L$, completed arrival rate $\lambda$,
+and average time in the system $W$ under a stable period:
+
+$$
+L\approx\lambda W.
+$$
+
+Use it as a consistency check over a steady interval, not as proof that a changing or
+overloaded run is stable.
+
+## Observe each component
+
+Collect the smallest evidence set that can distinguish likely limits:
+
+| Component | Evidence |
+|---|---|
+| API | running requests, event-loop delay, CPU, memory |
+| Database | active connections, query latency, lock waits |
+| Worker | queued jobs, oldest-job age, completions, retries |
+| Fake model | running calls, imposed delay, rate-limit rejections |
+
+Correlate requests with the stage traces introduced earlier. A slow end-to-end request does
+not identify the bottleneck by itself. Form at least two hypotheses and name the observation
+that distinguishes them before changing configuration.
+
+## Bound queues and running work
+
+Set explicit limits for API in-flight requests, database connections, queued jobs, worker
+concurrency, and model calls. Reject or defer excess work with a structured reason before an
+unbounded queue consumes memory and makes every accepted request late.
+
+The baseline intentionally includes one constrained component selected by fixture
+configuration. Diagnose it from telemetry before reading the setting. After recording the
+evidence, reveal the configuration and implement one matching repair, such as increasing a
+too-small database pool, adding a worker, or lowering model concurrency to avoid rate-limit
+thrashing.
+
+Adding a second API process is a separate comparison. It may not help when the database,
+worker, or model is limiting the system.
+
+## Project shape
+
+```text
+week05/
+├── pyproject.toml
+├── fixture/
+│   ├── api.py
+│   ├── worker.py
+│   ├── fake_model.py
+│   └── fault_config.py
+├── capacity_lab/
+│   ├── profiles.py
+│   ├── loadgen.py
+│   ├── limits.py
+│   ├── collect.py
+│   ├── analyze.py
+│   ├── report.py
+│   └── cli.py
+├── deploy/
+│   └── compose.yml
+├── configs/
+├── tests/
+└── artifacts/
+```
+
+Keep workload profiles, safety limits, deployment variants, collection, and analysis in
+versioned files. Record image digests and host resources with every run.
+
+## Compare three configurations
+
+Run the same profiles against:
+
+1. the bounded baseline;
+2. the baseline plus one repair aimed at the diagnosed component;
+3. the original bounded baseline plus a second API process.
+
+Use identical seeds, synthetic data, fake-model behavior, run duration, and response goals.
+Run each configuration at least twice when timings vary and show both observations rather
+than selecting the more favorable one.
+
+For every profile and configuration, report:
+
+- offered, accepted, rejected, failed, cancelled, completed, and timely-completed counts;
+- median, 95th-, and 99th-percentile end-to-end latency;
+- oldest request and job queue age;
+- component utilization and resource limits;
+- estimated cost per timely completed request.
+
+State the largest tested profile meeting the goal. Do not interpolate an untested claim for
+1,000 users from a successful 300-session run.
+
+## Failure-focused tests
+
+Test schedule independence from response time, missed arrival deadlines, bounded queues,
+admission boundary equality, request timeout, complete terminal accounting, percentile
+calculation, profile reproducibility, and cancellation cleanup. The sum of terminal outcomes
+must equal offered requests after the drain deadline.
+
+Test the fake model's delay, failure, and rate-limit controls without network access. Add one
+small integration test that exercises API, database, worker, and fake model in the same
+request/job flow.
+
+## Build sequence — 18 hours
+
+1. **Fixture and workload, 3 hours.** Run one request/job path and define the four seeded
+   session profiles and response goals.
+2. **Open-loop generator, 3 hours.** Schedule independently, impose drain deadlines, and
+   preserve every terminal outcome.
+3. **Boundaries and telemetry, 3 hours.** Configure finite work limits and collect the four
+   component evidence sets.
+4. **Baseline diagnosis, 3 hours.** Run increasing profiles, record hypotheses, and identify
+   the limiting component.
+5. **Two comparisons, 3 hours.** Test one targeted repair and, separately, a second API
+   process under the unchanged workload.
+6. **Report, 3 hours.** Reconcile counts, state the largest passing tested profile, and
+   document what the fake model cannot establish.
+
+## Commands and artifact
+
+```bash
+uv sync
+docker compose -f deploy/compose.yml up -d
+uv run pytest tests -q
+uv run python -m capacity_lab.cli run --config configs/baseline.toml --profiles 100,300,600,1000 --out artifacts/baseline
+uv run python -m capacity_lab.cli run --config configs/repaired.toml --profiles 100,300,600,1000 --out artifacts/repaired
+uv run python -m capacity_lab.cli run --config configs/two-api.toml --profiles 100,300,600,1000 --out artifacts/two-api
+uv run python -m capacity_lab.cli report --runs artifacts --out artifacts/capacity-report.md
+```
+
+The report contains workload definitions, environment metadata, response goals, terminal
+accounting, stage/resource evidence, competing hypotheses, comparisons, cost assumptions,
+and at least one limitation.
+
+## Hardware, cost, and safety
+
+The default fixture runs locally with a fake model and costs $0. Limit offered rate, test
+duration, queues, concurrent work, database size, and Compose resources. Never point the
+generator at a production or billable endpoint.
+
+An optional real-provider smoke run must use a separate configuration with a $5 cap. It can
+measure that provider path for the small sample but cannot replace the controlled fake-model
+capacity experiment.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Fixture Docker Compose stack, open-loop load generator (`asyncio`/Locust), and latency/goodput plots.
+- **Inspect or write yourself:** Open-loop arrival scheduler (avoiding coordinated omission), bottleneck diagnosis via per-component timing, and targeted single-change repair vs. naive horizontal API scaling.
+- **Break on purpose:** Add a second API process *before* fixing a PostgreSQL/model bottleneck — measure that goodput barely moves (Amdahl's Law in action!), then fix the actual bottleneck and re-run.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Gil Tene, *How NOT to Measure Latency* (Coordinated Omission explainer — short video/blog summaries).
+- Marc Brooker, [*Queueing, Little's Law, and Backpressure*](https://brooker.co.za/blog/) — crisp distributed-systems essays.
+
+**Canonical paper / spec (optional 10-min check):**
+- Google SRE Book, [*Handling Overload*](https://sre.google/sre-book/handling-overload/) — concise reference on saturation and load shedding.

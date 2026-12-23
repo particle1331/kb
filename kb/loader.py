@@ -34,6 +34,7 @@ from kb.schemas import (
     School,
     SiteConfig,
     StageSpec,
+    StudyPath,
     is_valid_slug,
     parse_ref,
 )
@@ -104,8 +105,14 @@ def _load_lessons(meta: dict, path: str, diagnostics: list[Diagnostic]) -> tuple
             for key in ("id", "title", "objective")
         ]
         minutes = _learning_field(entry, "minutes", int, where, path, diagnostics, optional=True)
+        question = _learning_field(entry, "question", str, where, path, diagnostics, optional=True)
+        resources = _learning_field(entry, "resources", str, where, path, diagnostics, optional=True)
+        body = _learning_field(entry, "body", str, where, path, diagnostics, optional=True)
+        answer = _learning_field(entry, "answer", str, where, path, diagnostics, optional=True)
+        abstract = _learning_field(entry, "abstract", str, where, path, diagnostics, optional=True)
         if all(values):
-            lessons.append(Lesson(*values, minutes=minutes))
+            lessons.append(Lesson(*values, minutes=minutes, question=question,
+                                  resources=resources, body=body, answer=answer, abstract=abstract))
     return tuple(lessons)
 
 
@@ -526,7 +533,6 @@ def _load_collection(file_path: Path, paths: RepoPaths, diagnostics: list[Diagno
         items=tuple(items),
         file_path=rel_path,
         raw_metadata=meta,
-        start=_learning_field(meta, "start", str, "collection", rel_path, diagnostics, optional=True),
         lessons=_load_lessons(meta, rel_path, diagnostics),
     )
 
@@ -721,6 +727,14 @@ def _load_project(file_path: Path, paths: RepoPaths, diagnostics: list[Diagnosti
         )
         status = "active"
 
+    featured = meta.get("featured", True)
+    if not isinstance(featured, bool):
+        diagnostics.append(Diagnostic(
+            level="error", code="invalid-field-type", path=rel_path,
+            message="Field 'featured' must be a boolean.",
+        ))
+        featured = False
+
     stages: dict[str, StageSpec] = {}
     raw_stages = meta.get("stages")
     if raw_stages is not None:
@@ -829,6 +843,7 @@ def _load_project(file_path: Path, paths: RepoPaths, diagnostics: list[Diagnosti
         raw_metadata=meta,
         language=language,
         roadmap=_load_project_roadmap(file_path.parent, paths, diagnostics),
+        featured=featured,
     )
 
 
@@ -936,6 +951,36 @@ def _load_site_config(
     )
 
 
+def _course_groups(
+    school: dict, where: str, path: str, diagnostics: list[Diagnostic],
+) -> Iterator[tuple[str, dict, StudyPath | None]]:
+    if "paths" not in school:
+        yield where, school, None
+        return
+    if "courses" in school:
+        diagnostics.append(Diagnostic(
+            level="error", code="invalid-learning-field", path=path,
+            message=f"Use either '{where}.paths' or '{where}.courses', not both.",
+        ))
+    paths = _learning_field(school, "paths", list, where, path, diagnostics)
+    if paths == []:
+        diagnostics.append(Diagnostic(level="error", code="invalid-learning-field", path=path,
+                                      message=f"'{where}.paths' must contain a main path."))
+    seen = set()
+    for loc, group in _learning_mappings(paths or [], f"{where}.paths", path, diagnostics):
+        title = _learning_field(group, "title", str, loc, path, diagnostics)
+        outcome = _learning_field(group, "outcome", str, loc, path, diagnostics)
+        if not title or not outcome:
+            continue
+        if title.casefold() in seen or group.get("courses") == []:
+            diagnostics.append(Diagnostic(
+                level="error", code="invalid-learning-field", path=path,
+                message=f"'{loc}' needs a unique path title and at least one course.",
+            ))
+        seen.add(title.casefold())
+        yield loc, group, StudyPath(title, outcome)
+
+
 def _load_curriculum(
     file_path: Path, paths: RepoPaths, diagnostics: list[Diagnostic],
 ) -> Curriculum | None:
@@ -960,19 +1005,20 @@ def _load_curriculum(
             for key in ("id", "title", "purpose")
         ]
         start = _learning_field(entry, "start", str, where, path, diagnostics, optional=True)
-        raw_courses = _learning_field(entry, "courses", list, where, path, diagnostics)
         courses = []
-        for loc, raw in _learning_mappings(raw_courses or [], f"{where}.courses", path, diagnostics):
-            course_id = _learning_field(raw, "id", str, loc, path, diagnostics)
-            code = _learning_field(raw, "code", str, loc, path, diagnostics)
-            title = question = ""
-            if "title" in raw or "question" in raw:
-                title = _learning_field(raw, "title", str, loc, path, diagnostics)
-                question = _learning_field(raw, "question", str, loc, path, diagnostics)
-                if not title or not question:
-                    continue
-            if course_id and code:
-                courses.append(CourseEntry(course_id, code, title, question))
+        for group_loc, group, study_path in _course_groups(entry, where, path, diagnostics):
+            raw_courses = _learning_field(group, "courses", list, group_loc, path, diagnostics)
+            for loc, raw in _learning_mappings(raw_courses or [], f"{group_loc}.courses", path, diagnostics):
+                course_id = _learning_field(raw, "id", str, loc, path, diagnostics)
+                code = _learning_field(raw, "code", str, loc, path, diagnostics)
+                title = question = ""
+                if "title" in raw or "question" in raw:
+                    title = _learning_field(raw, "title", str, loc, path, diagnostics)
+                    question = _learning_field(raw, "question", str, loc, path, diagnostics)
+                    if not title or not question:
+                        continue
+                if course_id and code:
+                    courses.append(CourseEntry(course_id, code, title, question, path=study_path))
         if all(values):
             schools.append(School(*values, start=start, courses=tuple(courses)))
     return Curriculum(path, tuple(schools))

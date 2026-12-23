@@ -33,8 +33,8 @@ def repo(tmp_path):
             Collection("math", "Math", "", "collections/math.yaml", lessons=(
                 Lesson("variance", "Variance", "Predict a variance."),
             )),
-            Collection("layers", "Layers", "", "collections/layers.yaml", start="scale", lessons=(
-                Lesson("inputs", "Inputs", "Trace an input."),
+            Collection("layers", "Layers", "", "collections/layers.yaml", raw_metadata={"start": "scale"}, lessons=(
+                Lesson("inputs", "Inputs", "Trace an input.", question="Where does the input go?"),
                 Lesson("scale", "Scaling", "Predict a logit.", 20),
                 Lesson("mask", "Masking", "Trace a mask."),
             )),
@@ -102,13 +102,14 @@ def test_new_session_file_is_private_with_permissive_umask(repo):
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
 
 
-def test_clean_start_uses_configured_lessons_and_excludes_outlines(repo):
+def test_clean_start_uses_first_lesson_of_configured_course_and_excludes_outlines(repo):
     p = _project(repo)
     assert [s["id"] for s in p["schools"]] == ["ml", "games", "future"]
     assert p["schools"][0]["next"] == {
         "course_id": "layers", "course_code": "ML102", "course_title": "Layers",
-        "lesson_id": "scale", "title": "Scaling", "objective": "Predict a logit.",
-        "minutes": 20, "next_action": "Predict a logit.",
+        "lesson_id": "inputs", "title": "Inputs", "question": "Where does the input go?",
+        "objective": "Trace an input.",
+        "minutes": None, "next_action": "Trace an input.",
     }
     assert p["schools"][1]["next"]["lesson_id"] == "search"
     assert p["schools"][2]["next"] is None

@@ -1,0 +1,63 @@
+id: phase-02
+title: Phase 2 — Deep Learning & Modern Transformer Mechanics (Weeks 10–17)
+description: Understand the transformer residual stream, KV caching, GPU hardware physics, and modern open-weight upgrades
+  in natural dependency order.
+status: active
+lessons:
+- id: week-010
+  title: Regularization & Generalization
+  objective: Dropout, weight decay, BatchNorm vs. LayerNorm closing the train/val gap
+  abstract: Dropout, weight decay, BatchNorm vs. LayerNorm closing the train/val gap
+  resources: '`Deep Core`'
+- id: week-011
+  title: RNN / LSTM & Vanishing Gradients
+  objective: Multiplicative recurrence decay vs. cell-state highway (why Attention exists)
+  abstract: Multiplicative recurrence decay vs. cell-state highway (why Attention exists)
+  resources: '`Deep Core`'
+- id: week-012
+  title: Attention, Multi-Head Attention & RoPE
+  objective: Differentiable soft lookup, $1/\sqrt{d}$ scaling, causal masks & relative-offset RoPE
+  abstract: Differentiable soft lookup, $1/\sqrt{d}$ scaling, causal masks & relative-offset RoPE
+  resources: '`Deep Core`'
+- id: week-013
+  title: Residual Stream, Pre- vs. Post-Norm & Tiny Decoder LM
+  objective: Residual stream as a shared bus; identity gradient path in pre-norm
+  abstract: Residual stream as a shared bus; identity gradient path in pre-norm
+  resources: '`Deep Core`'
+- id: week-014
+  title: Byte-Level BPE Tokenization vs. Production Tokenizers
+  objective: UTF-8 byte fallback, regex pre-tokenization & why arithmetic/spelling break
+  abstract: UTF-8 byte fallback, regex pre-tokenization & why arithmetic/spelling break
+  resources: '`Deep Core`'
+- id: week-015
+  title: Naive vs. KV-Cached Decoding
+  objective: Prefill vs. decode; $O(n^2) \to O(n)$ FLOPs at the cost of linear KV memory
+  abstract: Prefill vs. decode; $O(n^2) \to O(n)$ FLOPs at the cost of linear KV memory
+  resources: '`Deep Core`'
+- id: week-016
+  title: GPU Architecture, the Roofline Model & FlashAttention
+  objective: '**Compute-bound prefill vs. memory-bandwidth-bound decode**; SRAM tiling & online softmax'
+  abstract: '**Compute-bound prefill vs. memory-bandwidth-bound decode**; SRAM tiling & online softmax'
+  resources: '`Deep Core`'
+- id: week-017
+  title: Modern Transformer Anatomy (GQA, RMSNorm, SwiGLU, RoPE Scaling & SSMs)
+  objective: Why Llama/Qwen/DeepSeek swapped MHA→GQA/MLA, LN→RMSNorm, GELU→SwiGLU & hybrid SSMs
+  abstract: Why Llama/Qwen/DeepSeek swapped MHA→GQA/MLA, LN→RMSNorm, GELU→SwiGLU & hybrid SSMs
+  resources: '`Deep Core`'
+items:
+- ref: note:deep-learning-week-03
+  lesson: week-010
+- ref: note:deep-learning-week-04
+  lesson: week-011
+- ref: note:foundations-week-01
+  lesson: week-012
+- ref: note:foundations-week-02
+  lesson: week-013
+- ref: note:foundations-week-03
+  lesson: week-014
+- ref: note:foundations-week-04
+  lesson: week-015
+- ref: note:foundations-week-38
+  lesson: week-016
+- ref: note:foundations-week-39
+  lesson: week-017

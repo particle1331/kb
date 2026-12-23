@@ -1,0 +1,382 @@
+---
+id: foundations-week-08
+title: F08. A ReAct Loop From Raw API Calls
+status: active
+source_path: foundations/week08.md
+---
+# F08. A ReAct Loop From Raw API Calls
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** C — Agents & Harnesses
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Every agent framework wraps the same primitive loop, and building it without a
+framework is the fastest way to demystify all of them at once. This week opens
+Arc C (Agents & Harnesses): you leave the model's internals behind and start
+engineering *around* the model as a component.
+
+## Abstract
+
+Every agent framework wraps the same primitive loop, and building it without a
+framework is the fastest way to demystify all of them at once. This week
+implements a tool-calling loop by hand against a raw chat-completion API —
+prompt, parse an action, execute a tool such as a calculator or a search/lookup,
+feed the observation back — with no agent library involved. A transcript-based
+evaluation over a small task set reports success rate and average steps to
+completion. The action-observation cycle built here is the primitive underneath
+every agent framework you meet afterward.
+
+## Prerequisites
+
+- **Comfort calling a hosted chat-completion API** — you can send a list of
+  role-tagged messages and read back an assistant message. This is the only hard
+  prerequisite. None of the earlier inference-internals guides is required
+  conceptually. (If you completed that arc, forget the
+  internals here — the model is a black box you send text to.)
+- **Basic prompt structure** — you understand the `system` / `user` / `assistant`
+  message roles and that the model continues from the conversation you hand it.
+- **Python fundamentals** — dataclasses, exceptions, string parsing, `subprocess`
+  or a restricted evaluator, and reading library source when docs run out.
+- **A little grammar/parsing intuition** — you'll define a small, strict text
+  protocol the model must emit and you must parse. Regexes or a hand-rolled
+  line scanner are enough; no parser generator needed.
+
+## What "ReAct" actually is
+
+ReAct = **Rea**soning + **Act**ing, interleaved. Instead of asking the model for a
+final answer in one shot, you ask it to alternate between *thinking out loud* and
+*taking an action*, and you — the harness — execute the action and hand back the
+result. The model never runs anything itself; it only emits text. Your loop is the
+thing with hands.
+
+A single turn produces one of two shapes:
+
+- an **action**: the model wants a tool run, e.g. `Action: calculator("12 * 47")`;
+- a **final answer**: the model is done, e.g. `Final Answer: 564`.
+
+The loop is:
+
+$$
+\text{prompt} \rightarrow \underbrace{\text{Thought} \rightarrow \text{Action}}_{\text{model emits}} \rightarrow \underbrace{\text{Observation}}_{\text{you compute}} \rightarrow \text{prompt}' \rightarrow \cdots
+$$
+
+You append each `Observation` back into the transcript and call the model again.
+You stop when the model emits a `Final Answer`, or when a **budget** is exhausted —
+a maximum step count $S_{\max}$ or token ceiling — whichever comes first. Bounding
+the loop is not optional: a model that never emits `Final Answer` must still
+terminate.
+
+Two design notes that matter more than they look:
+
+- **The transcript is the memory.** There is no hidden state. Everything the agent
+  "knows" mid-task is the growing list of messages. Week 9 turns that observation
+  into a whole subject (context management); this week you just let it grow.
+- **Parsing is a contract, not a nicety.** You decide the exact surface syntax for
+  `Action:` and `Final Answer:`, you tell the model that syntax in the system
+  prompt, and you parse it strictly. When the model breaks the contract (it will),
+  your loop must feed back a corrective observation rather than crash.
+
+### Two protocol styles — pick one, know the other exists
+
+1. **Text/ReAct protocol (recommended for this week).** The model emits plain-text
+   `Thought/Action/Observation` lines that you parse yourself. This is the honest,
+   framework-free version and the whole point of the week — you see every seam.
+2. **Native "tool calling" / function calling.** Many APIs return a structured
+   `tool_calls` field so you never parse free text. It's what you'd reach for in
+   production, but it hides the exact seam this week exists to expose. If you want,
+   implement text-protocol first, then add a native-tool-calling adapter behind the
+   same interface as a stretch goal — and compare their parse-failure rates in the
+   eval.
+
+## What you're building
+
+A small, dependency-light package: an agent loop, a couple of tools behind a
+uniform interface, a parser for the action protocol, a thin model-client wrapper,
+and an eval harness that replays a task set and scores transcripts.
+
+```
+week08-react-loop/
+├── README.md
+├── pyproject.toml              # or requirements.txt; keep deps minimal
+├── .env.example                # LLM_API_KEY=..., MODEL=...  (NEVER commit .env)
+├── .gitignore                  # ignores .env, __pycache__, transcripts/
+├── src/
+│   └── react_agent/
+│       ├── __init__.py
+│       ├── client.py           # thin wrapper over the chat-completion API
+│       ├── protocol.py         # parse Thought/Action/Final Answer from text
+│       ├── prompts.py          # system prompt + few-shot scaffold
+│       ├── tools.py            # Tool protocol + calculator, search/lookup
+│       ├── loop.py             # the ReAct loop itself (the heart)
+│       └── transcript.py       # Message/Transcript types, serialization
+├── tasks/
+│   └── tasks.jsonl             # eval task set: prompt + checkable expected answer
+├── eval/
+│   └── run_eval.py             # replays tasks, scores, prints the report
+└── tests/
+    ├── test_protocol.py        # parser unit tests (the highest-ROI tests)
+    └── test_tools.py           # tool correctness + sandbox tests
+```
+
+### Key stub interfaces
+
+Signatures and shells only — you fill the bodies. Do not turn these into a finished
+agent; the learning is in writing the loop and the parser yourself.
+
+```python
+# transcript.py
+from dataclasses import dataclass, field
+from typing import Literal
+
+Role = Literal["system", "user", "assistant"]
+
+@dataclass
+class Message:
+    role: Role
+    content: str
+
+@dataclass
+class Transcript:
+    messages: list[Message] = field(default_factory=list)
+
+    def append(self, role: Role, content: str) -> None:
+        ...  # TODO: push a Message; this list IS the agent's memory
+
+    def to_api(self) -> list[dict]:
+        ...  # TODO: render to the API's message format
+```
+
+```python
+# tools.py
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class Tool(Protocol):
+    name: str
+    description: str          # shown to the model so it knows when to call you
+
+    def run(self, arg: str) -> str:
+        """Execute on a single string arg; return an observation string.
+        MUST NOT raise on bad input — return an error observation instead."""
+        ...
+
+class Calculator:
+    name = "calculator"
+    description = "Evaluate an arithmetic expression, e.g. calculator(\"12*47\")."
+
+    def run(self, arg: str) -> str:
+        ...  # TODO: SAFE arithmetic only — no eval()/exec(). See Security.
+
+class Search:
+    name = "search"
+    description = "Look up a short fact from a local corpus."
+
+    def __init__(self, corpus: dict[str, str]) -> None:
+        ...  # TODO: keep a tiny in-repo corpus; no network required
+
+    def run(self, arg: str) -> str:
+        ...  # TODO: return best match or a 'not found' observation
+```
+
+```python
+# protocol.py
+from dataclasses import dataclass
+
+@dataclass
+class Action:
+    tool: str
+    arg: str
+
+@dataclass
+class FinalAnswer:
+    text: str
+
+@dataclass
+class ParseError:
+    reason: str   # fed back to the model as a corrective observation
+
+def parse_step(text: str) -> Action | FinalAnswer | ParseError:
+    """Parse ONE model turn into exactly one outcome.
+    Contract emitted in the system prompt, e.g.:
+        Thought: <free text>
+        Action: <tool_name>(<arg>)
+      or
+        Final Answer: <text>
+    """
+    ...  # TODO: strict-but-forgiving parse; prefer the last Action/Final block
+```
+
+```python
+# client.py
+from .transcript import Transcript
+
+class ChatClient:
+    def __init__(self, model: str, api_key: str, *, temperature: float = 0.0) -> None:
+        ...  # TODO: read config; do NOT hardcode the key
+
+    def complete(self, transcript: Transcript) -> str:
+        """Send the transcript, return the assistant's raw text.
+        Deterministic settings (temperature≈0) make the eval reproducible."""
+        ...
+```
+
+```python
+# loop.py
+from dataclasses import dataclass
+from .transcript import Transcript
+from .tools import Tool
+from .client import ChatClient
+
+@dataclass
+class RunResult:
+    final_answer: str | None
+    steps: int
+    stopped_reason: str       # "final_answer" | "step_budget" | "token_budget"
+    transcript: Transcript
+
+def run_react(
+    task: str,
+    client: ChatClient,
+    tools: dict[str, Tool],
+    *,
+    max_steps: int = 8,
+) -> RunResult:
+    """The heart of the week. Roughly:
+      1. seed transcript with system prompt + the task
+      2. loop up to max_steps:
+         - text = client.complete(transcript)
+         - outcome = parse_step(text)
+         - FinalAnswer -> return
+         - Action      -> obs = tools[a.tool].run(a.arg); append observation
+         - ParseError  -> append a corrective observation and continue
+      3. exhausting the budget returns stopped_reason != 'final_answer'."""
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Client + smoke test.** Wrap the chat-completion API in `ChatClient`, load
+   config from the environment, and confirm a single round-trip works. Set
+   `temperature=0` so runs are reproducible.
+2. **The protocol + parser first.** Before any loop, nail `parse_step`. Write the
+   system prompt that *specifies* the `Thought/Action/Final Answer` grammar, then
+   unit-test the parser against clean output, trailing prose, wrong tool names, and
+   malformed `Action:` lines. This is the single highest-leverage component — a
+   flaky parser looks like a "dumb model."
+3. **Tools behind one interface.** Implement `Calculator` (safe evaluator) and
+   `Search` (tiny local corpus). Both return strings, never raise. Unit-test them,
+   including hostile inputs.
+4. **The loop.** Wire `run_react`: complete → parse → dispatch → observe → repeat,
+   with a hard `max_steps` and a `stopped_reason`. Feed `ParseError` back as an
+   observation ("I could not parse your action; reply with `Action: tool(arg)` or
+   `Final Answer: ...`") rather than crashing.
+5. **Transcript logging.** Persist each run's transcript to `transcripts/` (gitignored)
+   so you can eyeball failures and so the eval can score them.
+6. **The eval harness.** Replay `tasks.jsonl`, score each, print the report.
+
+## Evaluation (the checkable artifact)
+
+Build a **transcript-based evaluation** over a small, fixed task set and report two
+headline numbers, exactly as the abstract claims:
+
+- **Success rate** — fraction of tasks whose `final_answer` matches the expected
+  answer under a task-appropriate check (exact match for arithmetic, normalized
+  string / substring match for lookups). Define the checker per task so a correct
+  answer phrased differently still counts.
+- **Average steps to completion** — mean number of model turns across *successful*
+  tasks (report separately from failures, which hit the step budget by definition).
+
+Task file shape (`tasks/tasks.jsonl`, one JSON object per line):
+
+```jsonl
+{"id": "calc-01", "prompt": "What is 12 * 47 plus 6?", "expected": "570", "check": "exact"}
+{"id": "look-01", "prompt": "In what year did the toy corpus say X shipped?", "expected": "1998", "check": "substring"}
+{"id": "multi-01", "prompt": "Square the number of vowels in 'observation'.", "expected": "16", "check": "exact"}
+```
+
+Aim for ~10–20 tasks mixing single-tool, multi-step, and a couple that need **no**
+tool (the agent should answer directly and *not* invent a tool call — a common
+failure worth measuring). The report is a small table:
+
+| metric | value |
+| --- | --- |
+| tasks | 15 |
+| success rate | 0.80 |
+| avg steps (successful) | 2.4 |
+| parse-error rate | 0.06 |
+| step-budget timeouts | 2 |
+
+**Expected shape of the result**, not a target to hit: single-tool tasks should be
+near-solved (mostly 1–2 steps); multi-step tasks pull the average up and account
+for most failures; parse-error rate should be low but nonzero, and driving it down
+by tightening the system prompt (not the model) is the intended lesson. If you also
+build the native-tool-calling adapter, add its row and compare parse-error rates —
+that delta is the concrete payoff of structured tool calls.
+
+Keep the harness deterministic: fixed task set, `temperature=0`, fixed `max_steps`,
+and log every transcript so any score is auditable line by line.
+
+## How to run and test it
+
+- `pytest` — parser and tool unit tests are the ones that catch real regressions;
+  write those first and keep them fast (they need no API calls — mock the client).
+- A single-task CLI entry (`python -m react_agent.loop "What is 12*47?"`) for
+  eyeballing one run and reading its transcript.
+- `python eval/run_eval.py` — replays the task set and prints the report table.
+  This is the artifact you keep.
+
+## Security
+
+This week executes model-directed actions and handles an API key, so treat it like
+any code that runs untrusted output:
+
+- **Never `eval()`/`exec()` the model's arithmetic.** Parse the expression and
+  evaluate it with a restricted evaluator — an `ast` walk that allows only numeric
+  literals and `+ - * / ** ( )`, or a vetted safe-math routine. The model's
+  `Action` arg is untrusted input; a naive `eval` is a remote-code-execution hole.
+- **Whitelist tools.** Dispatch only through `tools[name]`; an unknown tool name is
+  a parse/observation error, never a dynamic import or `getattr` call.
+- **Bound everything.** Enforce `max_steps` and a token/character ceiling so a
+  looping or adversarial transcript can't run unbounded or run up cost.
+- **Keep secrets out of git.** Load the API key from the environment; commit
+  `.env.example` (with placeholder values) and add `.env` to `.gitignore`. Never
+  print the key in a transcript or log.
+- **Sanitize tool inputs.** The `Search` corpus is local and read-only this week —
+  keep it that way; don't let a "search" arg touch the filesystem or network.
+
+## Mental model to carry forward
+
+You just built the atom that every agent framework is made of: a loop that turns
+model text into actions and actions into observations, bounded by a budget. Weeks
+9–12 add exactly one thing each on top of this atom — a real harness (context,
+budgets, reflection), delegation across agents, a standardized tool protocol (MCP),
+and trajectory evals. Nothing replaces this loop; everything wraps it.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. All heavy compute is a hosted API call away; a laptop is
+  plenty.
+- **Cost:** a few dollars at most. Small prompts, small task set, `temperature=0`,
+  and a bounded step count keep token usage low. Cache/log transcripts so you don't
+  re-run the eval more than needed.
+- **Subscriptions:** one hosted LLM API key (OpenAI, Anthropic, Azure OpenAI/Azure
+  AI Foundry, AWS Bedrock, or a free-tier provider such as Groq/Together). No Docker
+  and no GPU required this week. Store the key in `.env` (never committed); ship a
+  `.env.example` instead.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** API client wrapper, JSONL task loader, transcript serializer, and eval summary printer.
+- **Inspect or write yourself:** The ReAct `while step < max_steps` loop, the strict `Action:` / `Final Answer:` parser, and error-as-observation feedback when parsing or tool execution fails.
+- **Break on purpose:** Remove the step budget `S_max` on an unsolvable tool query (watch an infinite loop burn tokens) and raise uncaught exceptions from a tool instead of returning an error observation (watch the agent crash instead of self-correcting).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Lilian Weng (Lil'Log), [*LLM Powered Autonomous Agents*](https://lilianweng.github.io/posts/2023-06-23-agent/) — clean overview of the ReAct action–observation loop.
+- Simon Willison, *Building tool-calling loops from scratch* blog posts.
+
+**Canonical paper / spec (optional 10-min check):**
+- Yao et al. (2022), [*ReAct: Synergizing Reasoning and Acting in Language Models*](https://arxiv.org/abs/2210.03629) — Figure 1 (Reason-only vs. Act-only vs. ReAct).

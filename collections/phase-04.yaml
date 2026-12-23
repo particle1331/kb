@@ -1,0 +1,77 @@
+id: phase-04
+title: Phase 4 — Search, Retrieval & Document Intelligence (Weeks 25–34)
+description: Master lexical, dense, hybrid, evaluated RAG, layout-aware, cross-modal, SQL-extracted, and graph-augmented retrieval
+  — and know when each wins.
+status: active
+lessons:
+- id: week-025
+  title: BM25 From Scratch
+  objective: Inverted index, IDF, TF saturation ($k_1$) & length norm ($b$) — the baseline to beat
+  abstract: Inverted index, IDF, TF saturation ($k_1$) & length norm ($b$) — the baseline to beat
+  resources: '`Deep Core`'
+- id: week-026
+  title: ANN Vector Search From Scratch (HNSW / IVF)
+  objective: Recall-vs-latency (`ef`/`nprobe`) & recall-vs-memory (binary quant, Matryoshka)
+  abstract: Recall-vs-latency (`ef`/`nprobe`) & recall-vs-memory (binary quant, Matryoshka)
+  resources: '`Deep Core`'
+- id: week-027
+  title: Hybrid Search + Cross-Encoder Reranking
+  objective: Reciprocal Rank Fusion combining sparse+dense strengths + cross-encoder precision
+  abstract: Reciprocal Rank Fusion combining sparse+dense strengths + cross-encoder precision
+  resources: '`Agent-Lab + Audit`'
+- id: week-028
+  title: RAG With Decomposed Eval & Access Control
+  objective: Separating retrieval miss, ungrounded claim, irrelevance & permission leaks
+  abstract: Separating retrieval miss, ungrounded claim, irrelevance & permission leaks
+  resources: '`Agent-Lab + Audit`'
+- id: week-029
+  title: Layout-Aware PDF & Table Chunking
+  objective: Bounding-box structure & reconstructed tables beating model upgrades in RAG
+  abstract: Bounding-box structure & reconstructed tables beating model upgrades in RAG
+  resources: '`Agent-Lab + Audit`'
+- id: week-030
+  title: Production Vector Search With `pgvector`
+  objective: Relational + vector co-storage; **pre-filtering vs. post-filtering** under selective `WHERE`
+  abstract: Relational + vector co-storage; **pre-filtering vs. post-filtering** under selective `WHERE`
+  resources: '`Agent-Lab + Audit`'
+- id: week-031
+  title: Contrastive Fine-Tuning for Code Retrieval
+  objective: AST chunking + InfoNCE in-batch negatives closing domain-embedding gaps cheaply
+  abstract: AST chunking + InfoNCE in-batch negatives closing domain-embedding gaps cheaply
+  resources: '`Agent-Lab + Audit`'
+- id: week-032
+  title: Claim-Level Citation Verification
+  objective: Atomic claim decomposition + entailment verification (presence $\neq$ faithfulness)
+  abstract: Atomic claim decomposition + entailment verification (presence $\neq$ faithfulness)
+  resources: '`Agent-Lab + Audit`'
+- id: week-033
+  title: Cross-Modal Retrieval With Incremental Media Index
+  objective: CLIP/SigLIP dual-encoder shared space + content-hash incremental index lifecycle
+  abstract: CLIP/SigLIP dual-encoder shared space + content-hash incremental index lifecycle
+  resources: '`Agent-Lab + Audit`'
+- id: week-034
+  title: Structured Extraction & Knowledge Graphs vs. Vector RAG
+  objective: Offline typed extraction→SQL for aggregations & GraphRAG+entity resolution for multi-hop/global
+  abstract: Offline typed extraction→SQL for aggregations & GraphRAG+entity resolution for multi-hop/global
+  resources: '`Deep Core`'
+items:
+- ref: note:foundations-week-13
+  lesson: week-025
+- ref: note:foundations-week-14
+  lesson: week-026
+- ref: note:foundations-week-15
+  lesson: week-027
+- ref: note:foundations-week-16
+  lesson: week-028
+- ref: note:ai-apps-week-03
+  lesson: week-029
+- ref: note:ai-apps-week-20
+  lesson: week-030
+- ref: note:ai-apps-week-13
+  lesson: week-031
+- ref: note:ai-apps-week-15
+  lesson: week-032
+- ref: note:ai-apps-week-16
+  lesson: week-033
+- ref: note:ai-apps-week-24
+  lesson: week-034

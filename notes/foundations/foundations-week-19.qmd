@@ -1,0 +1,491 @@
+---
+id: foundations-week-19
+title: F19. Streaming Chat With Real Cancellation
+status: active
+source_path: foundations/week19.md
+---
+# F19. Streaming Chat With Real Cancellation
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** E — Full-Stack & Productionization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Overview
+
+Backpressure and cancellation are harder than they look once tokens are
+streaming, and a stop button that only halts the UI while generation continues
+server-side is a bug, not a minor gap. This week opens Arc E (Productionization).
+
+## Abstract
+
+Backpressure and cancellation are harder than they look once tokens are
+streaming, and a stop button that only halts the UI while generation continues
+server-side is a bug, not a minor gap. This week builds a chat backend that
+streams tokens over SSE or WebSockets and correctly cancels the underlying
+generation — not just its rendering — when the user stops it. Simulated stop
+events at random points in generation measure the compute saved by correct
+cancellation compared to letting generation run to completion. Cancellation turns
+out to be a resource-cost and API-design problem, not a frontend nicety.
+
+## Prerequisites
+
+- **Async Python.** You must be comfortable with `async`/`await`, `asyncio`
+  tasks, `asyncio.CancelledError`, `asyncio.Queue`, and task cancellation
+  semantics. This week *is* an async-control-flow exercise; the LLM is almost
+  incidental.
+- **HTTP streaming basics.** A rough mental model of chunked transfer, Server-Sent
+  Events (SSE), and WebSockets — what each gives you and what each costs. You'll
+  pick one as the primary transport and understand why.
+- **A web framework you can serve async endpoints with.** FastAPI/Starlette is the
+  assumed default (ASGI, native async, `StreamingResponse` and WebSocket support),
+  but the ideas port to any ASGI stack.
+- **Conceptual only, not code:** the idea of a serving loop that emits tokens one
+  at a time.
+  You do **not** re-implement a model here — the token source is a hosted API's
+  streaming endpoint. Re-derive the "tokens arrive incrementally" mental model
+  rather than importing anything.
+- **HTTP client with cancellation support.** An async client (`httpx.AsyncClient`
+  or the vendor SDK's async streaming interface) whose request context can be torn
+  down mid-stream. This capability is the whole ballgame — verify it before you
+  build on it.
+
+## The problem, stated precisely
+
+Streaming a chat response is easy. The hard part is what happens when the user
+clicks **Stop** halfway through a 2,000-token answer.
+
+There are three distinct places a stream can be "stopped," and naive
+implementations only stop the first one:
+
+1. **The renderer.** The browser stops appending tokens to the DOM. Trivial, and
+   what most tutorials mean by "stop."
+2. **The transport.** The client closes the SSE connection or WebSocket. Better —
+   but on its own, a server that isn't *listening* for the disconnect will keep
+   generating into a socket nobody is reading.
+3. **The generator.** The server-side task driving the upstream LLM request is
+   cancelled, and the upstream HTTP request to the provider is actually torn down,
+   so the provider stops billing you and stops spending GPU time.
+
+**Real cancellation means reaching level 3.** If a stop only reaches level 1, you
+pay for every token of a response the user will never see. At scale, with users
+who bail on long answers, that is a large fraction of your inference bill spent on
+output that is discarded the instant it's produced.
+
+Formally, let a response have $N$ total tokens if run to completion, and let the
+user issue a stop after observing $k$ tokens. With correct cancellation you pay
+for $\approx k + \Delta$ tokens, where $\Delta$ is the small overshoot between the
+stop signal and the generation actually halting (in-flight chunk, propagation
+latency). With no real cancellation you pay for all $N$. The **wasted fraction**
+is
+
+$$w = \frac{N - (k + \Delta)}{N} = 1 - \frac{k + \Delta}{N}.$$
+
+The week's artifact is a direct measurement of $\Delta$ and of the aggregate saved
+tokens $\sum_i \big(N_i - (k_i + \Delta_i)\big)$ across many simulated stops. Your
+job is to drive $\Delta$ as small as the transport and provider allow, and to
+prove you did.
+
+### Why "just closing the socket" isn't enough
+
+Two failure modes make this subtle:
+
+- **The server doesn't notice the disconnect.** In a request-scoped streaming
+  handler, you only learn the client left when you next try to *write* to the
+  closed connection — which may be one full token-generation step later, or never
+  if you're blocked awaiting the upstream provider. You must **actively poll for
+  disconnection** (`await request.is_disconnected()` in Starlette) or structure
+  the code so a disconnect cancels the producing task.
+- **Cancelling the task doesn't cancel the upstream request.** `task.cancel()`
+  raises `CancelledError` at the next `await` point *inside your code*. If your
+  code is parked inside a context manager that owns the upstream HTTP stream, you
+  must ensure that context manager's `__aexit__` (or `aclose()`) actually aborts
+  the socket to the provider rather than draining it. Verify this against your
+  specific client — some clients drain-then-close by default.
+
+This is the core lesson of the week: **cancellation is cooperative and it must be
+plumbed end to end.** A break in the chain anywhere silently degrades you back to
+level 1.
+
+## What you're building
+
+A small, real service: a chat backend that accepts a prompt, streams tokens to the
+client, and cancels the underlying generation the moment the client goes away or
+sends an explicit stop — plus a harness that proves cancellation works and
+measures what it saves.
+
+Keep it a *backend* with a thin client. You may reuse a minimal Flet or plain-HTML
+client conceptually (re-derived, not imported from Week 17), but the UI is not the
+point; the cancellation plumbing and the benchmark are.
+
+### Suggested file structure
+
+```
+week19-streaming-cancellation/
+├── README.md
+├── pyproject.toml
+├── .env.example              # LLM_API_KEY=, LLM_BASE_URL=, MODEL=
+├── .gitignore                # must ignore .env
+├── docker-compose.yml        # the service as a real container
+├── Dockerfile
+├── src/
+│   └── streamchat/
+│       ├── __init__.py
+│       ├── config.py         # settings loaded from env, validated
+│       ├── llm.py            # streaming token source + cancellation contract
+│       ├── stream_sse.py     # SSE transport endpoint
+│       ├── stream_ws.py      # WebSocket transport endpoint (alternative/second)
+│       ├── cancellation.py   # the cancellation scope / registry
+│       ├── metering.py       # per-request token + wall-clock accounting
+│       └── app.py            # FastAPI app wiring transports + routes
+├── bench/
+│   ├── mock_provider.py      # deterministic fake token source for tests
+│   ├── run_bench.py          # injects random stops, records saved tokens
+│   └── report.py             # aggregates runs → the checkable artifact
+├── clients/
+│   └── index.html            # trivial browser client with a Stop button
+└── tests/
+    ├── test_cancellation.py  # proves generation stops, not just rendering
+    └── test_metering.py
+```
+
+Do not treat this tree as gospel — merge or split modules as your design wants.
+It exists to show the seams: **token source**, **transport**, **cancellation
+scope**, and **metering** are the four things that must be separable so you can
+test cancellation without a real provider.
+
+### The token source and its cancellation contract
+
+The single most important interface is the boundary between "your service" and
+"the thing producing tokens." Make it an async generator whose teardown is
+*guaranteed* to release the upstream resource.
+
+```python
+# src/streamchat/llm.py
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import AsyncIterator, Protocol
+
+
+@dataclass(frozen=True)
+class Token:
+    text: str
+    index: int          # 0-based position in this response
+    finish: bool = False
+
+
+class TokenSource(Protocol):
+    """Anything that can stream tokens for a prompt and stop cleanly.
+
+    Contract: if the consumer stops iterating (breaks, or the surrounding
+    task is cancelled), the underlying resource (HTTP stream to the provider)
+    MUST be released promptly. Implementations own that guarantee in their
+    `aclose()` / context-manager exit.
+    """
+
+    def stream(self, prompt: str) -> "AsyncIterator[Token]":
+        ...
+
+
+class HostedLLMSource:
+    """Streams tokens from a hosted provider over async HTTP.
+
+    Key requirement: entering the upstream stream must happen inside an
+    `async with` (or try/finally) so that cancellation of the consuming
+    task aborts the socket, not drains it.
+    """
+
+    def __init__(self, client, model: str) -> None:
+        ...  # store async HTTP client + model
+
+    async def stream(self, prompt: str) -> AsyncIterator[Token]:
+        # TODO: open the provider's streaming completion inside `async with`.
+        # TODO: yield Token(...) per SSE/delta chunk from the provider.
+        # TODO: in finally/__aexit__, ensure the upstream response is aborted
+        #       (NOT read-to-completion). This is the line that saves money.
+        ...
+```
+
+> Verification you must actually do: instrument `finally` in `stream()` and prove,
+> in a test, that after the consumer cancels, no further upstream chunks are
+> requested. If your client library drains on close, switch to an explicit
+> `response.aclose()` / abort path.
+
+### The cancellation scope
+
+Bind each response to a cancellable unit so *any* of three triggers — explicit
+stop message, transport disconnect, or a server-side budget — tears the same task
+down through one path.
+
+```python
+# src/streamchat/cancellation.py
+import asyncio
+from dataclasses import dataclass, field
+
+
+@dataclass
+class GenerationHandle:
+    """One in-flight response. Cancelling it must reach the TokenSource."""
+    request_id: str
+    task: asyncio.Task
+    reason: str | None = None
+
+    def cancel(self, reason: str) -> None:
+        # TODO: record reason, then task.cancel(); idempotent.
+        ...
+
+
+class Registry:
+    """Tracks live generations so an out-of-band stop can find one by id."""
+    _handles: dict[str, GenerationHandle] = field(default_factory=dict)
+
+    def register(self, request_id: str, task: asyncio.Task) -> GenerationHandle:
+        ...  # TODO
+
+    def stop(self, request_id: str, reason: str) -> bool:
+        ...  # TODO: look up + cancel; return whether one was found
+
+    def _reap(self, request_id: str) -> None:
+        ...  # TODO: remove on done, avoid leaks
+```
+
+The registry matters most for the **WebSocket** design, where a `{"type":"stop"}`
+message arrives on the *same* connection while the generator task runs
+concurrently. For **SSE**, the primary stop signal is the transport disconnect
+plus an optional side-channel `POST /stop/{request_id}` — which is exactly what the
+registry serves.
+
+### Transport A — SSE
+
+SSE is one-directional (server→client) and rides plain HTTP, so the client's
+"stop" is expressed by **closing the connection** (and optionally hitting a stop
+endpoint). Your server must watch for that disconnect.
+
+```python
+# src/streamchat/stream_sse.py
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+
+router = APIRouter()
+
+@router.get("/chat/sse")
+async def chat_sse(request: Request, prompt: str):
+    async def event_stream():
+        # TODO: create the generation task from a TokenSource
+        # TODO: loop: race "next token" against request.is_disconnected()
+        #       - on token: yield f"data: {json}\n\n"
+        #       - on disconnect: cancel the generation task, break
+        # TODO: in finally, ensure the task is cancelled + awaited
+        ...
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+```
+
+The non-negotiable detail: you cannot just `async for token in source.stream()`
+and yield. You must **concurrently** watch `request.is_disconnected()`, because
+while you're awaiting the next token you'd otherwise be deaf to the client leaving.
+A common shape is to pump tokens into an `asyncio.Queue` from a child task and
+`await` on both the queue and a disconnect poll with `asyncio.wait(...,
+return_when=FIRST_COMPLETED)`.
+
+### Transport B — WebSocket
+
+Bidirectional, so an explicit `{"type":"stop"}` can arrive mid-stream on the same
+socket — more precise than SSE (you can stop without dropping the connection).
+
+```python
+# src/streamchat/stream_ws.py
+from fastapi import APIRouter, WebSocket
+
+router = APIRouter()
+
+@router.websocket("/chat/ws")
+async def chat_ws(ws: WebSocket):
+    await ws.accept()
+    # TODO: read the initial prompt frame
+    # TODO: spawn a generation task that sends tokens as frames
+    # TODO: concurrently read inbound frames; on {"type":"stop"} -> cancel
+    # TODO: also cancel on WebSocketDisconnect
+    # TODO: send a terminal {"type":"done"|"cancelled", "usage": {...}} frame
+    ...
+```
+
+Build **one** transport fully and the other at least to a working stop; the
+benchmark should be runnable on whichever you make primary. SSE is the simpler,
+more instructive default for *this* week's lesson (disconnect detection); do that
+one first.
+
+### Metering
+
+To measure savings you must count tokens and time per request, and record *why*
+each request ended.
+
+```python
+# src/streamchat/metering.py
+from dataclasses import dataclass
+from enum import Enum
+import time
+
+
+class EndReason(str, Enum):
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    DISCONNECTED = "disconnected"
+    ERROR = "error"
+
+
+@dataclass
+class Meter:
+    request_id: str
+    started: float = 0.0
+    tokens_emitted: int = 0          # tokens actually produced upstream
+    tokens_delivered: int = 0        # tokens the client received before stop
+    end_reason: EndReason | None = None
+
+    def on_token(self) -> None:
+        ...  # TODO increment emitted; delivered tracked at transport edge
+
+    def finish(self, reason: EndReason) -> None:
+        ...  # TODO stamp wall-clock, reason
+
+    @property
+    def overshoot(self) -> int:
+        """tokens_emitted - tokens_delivered = Δ (post-stop overshoot)."""
+        ...  # TODO
+```
+
+The `overshoot` (the $\Delta$ above) is the headline number: with correct
+cancellation it should be tiny and roughly constant; with fake cancellation it
+grows to "the rest of the whole response."
+
+## How to build it (milestones)
+
+1. **Mock provider first.** Write `bench/mock_provider.py`: a `TokenSource` that
+   emits deterministic tokens at a configurable delay and records exactly how many
+   tokens it was asked to produce. This lets you test cancellation with zero API
+   cost and no flakiness. *Everything* about the lesson is provable against the
+   mock.
+2. **Naive streaming.** SSE endpoint that streams the mock to a browser. No
+   cancellation yet. Confirm tokens render.
+3. **Wire real cancellation.** Add disconnect detection + task cancellation.
+   Prove, against the mock, that after the client disconnects the mock stops being
+   asked for tokens (assert on the mock's internal counter).
+4. **Add the WebSocket transport + explicit stop message.** Prove an in-band stop
+   cancels without needing a disconnect.
+5. **Swap in the hosted LLM source.** Confirm the upstream request is genuinely
+   torn down on cancel (watch provider-side usage or network teardown). Keep runs
+   short/cheap.
+6. **Build the benchmark + report.** Inject random stops, aggregate, produce the
+   artifact below.
+
+Deliberately keep the LLM swap for step 5: if cancellation is correct against the
+mock, the only new risk with a real provider is whether *its* client aborts the
+socket — which is precisely the one thing left to verify.
+
+## Checkable artifact — the Cancellation Savings benchmark
+
+**Claim to demonstrate (from the abstract):** correct cancellation saves real
+compute versus letting generation run to completion, and the saving is measured,
+not asserted.
+
+**Methodology.**
+
+- Configure the mock provider (and optionally a small hosted model) to produce
+  responses of a known length $N$ (or draw $N$ from a fixed distribution).
+- For each of many trials, pick a stop point $k \sim \mathcal{U}(0, N)$ tokens.
+  Start a stream, let it deliver $k$ tokens, then trigger a stop (disconnect for
+  SSE; stop message for WS).
+- Record, per trial: $N$, $k$, `tokens_emitted` (how many the source was actually
+  driven to produce), and $\Delta = \texttt{tokens\_emitted} - k$.
+- Run the **same** trials in two modes:
+  - **Real cancellation ON** (your correct path).
+  - **Real cancellation OFF** (a deliberately broken mode that only stops
+    delivery/rendering and lets the source run to $N$) — the strawman you're
+    beating.
+
+**Expected shape of the result.** A table plus one plot:
+
+| mode                | mean $\Delta$ (tokens) | mean tokens paid | wasted fraction $w$ |
+| ------------------- | ---------------------- | ---------------- | ------------------- |
+| cancellation ON     | small, ~constant       | $\approx k+\Delta$ | low, $\to 0$ as $N$ grows |
+| cancellation OFF    | $\approx N-k$          | $\approx N$      | high                |
+
+- A scatter/line plot of **tokens paid vs. stop point $k$**: the ON line hugs
+  $y=x$ (plus a flat offset $\Delta$); the OFF line is flat at $y=N$ regardless of
+  $k$. The vertical gap between them at each $k$ is the compute saved.
+- A single **aggregate saved-tokens** figure across all trials:
+  $\sum_i (N_i - (k_i + \Delta_i))$, and the same as a percentage of total tokens
+  that *would* have been generated. This one number is what you report.
+
+**Pass criteria.** With cancellation ON, $\Delta$ is bounded and independent of
+$N$ (it does not grow as responses get longer); the OFF/ON gap widens linearly
+with $N-k$. If $\Delta$ grows with $N$ in your "ON" mode, cancellation is not
+actually reaching the source — go back to the `finally`/`aclose` path.
+
+## How to run and test it
+
+- **Run the service:** `docker compose up` starts the backend as a real container
+  (the point of running it as a service, per the course's Docker-from-Week-4
+  requirement). Open `clients/index.html` against it and click **Stop** mid-answer.
+- **Unit tests (no API cost):**
+  - `test_cancellation.py` asserts that after a simulated disconnect/stop, the
+    mock provider's "tokens requested" counter stops advancing within a small
+    bound — i.e. generation halted, not just rendering.
+  - `test_metering.py` asserts `overshoot` ($\Delta$) is small in the ON path and
+    large in the OFF path, locking in the benchmark's core distinction as a
+    regression test.
+- **Benchmark:** `python bench/run_bench.py` runs the trials against the mock;
+  `python bench/report.py` emits the table + plot described above.
+- **Smoke test against the real provider:** a handful of short prompts with a mid
+  stream stop, confirming the upstream request tears down (short and cheap by
+  design).
+
+## Security & operational notes
+
+This week exposes a **network service that spends money per request**, so treat it
+like one:
+
+- **Secrets:** the LLM API key comes from the environment only. Commit
+  `.env.example`, never `.env`; ensure `.gitignore` excludes `.env`. No key in
+  code, logs, or error responses.
+- **Input validation at the boundary:** cap prompt length and reject oversized or
+  malformed frames before starting a generation — an unbounded prompt is both a
+  cost and a DoS vector.
+- **Per-connection limits:** enforce a max concurrent generations per client and a
+  server-side token/time budget on each generation (a `GenerationHandle` your
+  registry can cancel), so a client that opens streams and walks away can't pin
+  resources. This budget-cancel path reuses the exact same cancellation plumbing —
+  a nice proof that the abstraction is right.
+- **Don't trust the client to stop for you.** The whole week's thesis is that the
+  server must own cancellation. Disconnect detection and budgets are the
+  server-side backstops for clients that never send a clean stop.
+- You are streaming model output to a browser but **not executing it**, so no code
+  sandboxing is needed here — just standard output-escaping in the client so token
+  text can't inject markup.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. No local model runs; the token source is a hosted API
+  (or, for all tests and the benchmark, the zero-cost mock provider).
+- **Cost:** a few dollars at most. Nearly all development and the entire benchmark
+  run against the mock provider for **\$0**; only the step-5 swap and the final
+  smoke test spend on real short, small-model streaming calls.
+- **Subscriptions:** one hosted LLM API key (OpenAI, Anthropic, Azure AI Foundry,
+  Bedrock, or a free-tier provider such as Groq/Together — any that offers a
+  **streaming** completion endpoint whose async client can abort mid-stream).
+- **Docker:** required — the backend runs as a real containerized service via
+  `docker compose up`, consistent with the course's from-Week-4 service
+  convention.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** FastAPI SSE/WebSocket boilerplate, simulated client disconnect driver, and compute-savings chart.
+- **Inspect or write yourself:** Server-side disconnect detection (`request.is_disconnected()` / `asyncio.CancelledError`) propagated all the way into the model-generation stream (`aclose()` / abort signal).
+- **Break on purpose:** Stop reading on the client without propagating cancellation server-side — log server token count after disconnect to see the exact 'zombie generation' compute leak.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- FastAPI & Starlette Docs, *StreamingResponse, SSE, and Client Disconnect Handling*.
+- MDN Web Docs, [*Using Server-Sent Events (SSE)*](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events).
+
+**Canonical paper / spec (optional 10-min check):**
+- WHATWG *Server-Sent Events Specification* & RFC 9110 — skim connection lifecycle & cancellation semantics.

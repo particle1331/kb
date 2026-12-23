@@ -1,0 +1,478 @@
+---
+id: optional-electives-week-102
+title: MISC2. An MCP Server From Scratch
+status: active
+source_path: optional_electives/week102.md
+---
+# MISC2. An MCP Server From Scratch
+
+- **Course:** [Foundations of AI Engineering](../foundations/README.md)
+- **Arc:** C — Agents & Harnesses
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** Implementing Model Context Protocol (MCP) from the wire format is outside
+> the 99-build core. The active agent guide integrates tools through a maintained MCP SDK.
+
+## Overview
+
+Standardized tool-calling is infrastructure now, and implementing the Model
+Context Protocol directly against the spec — no SDK — is the fastest way to see
+what an SDK is actually doing on your behalf.
+
+## Abstract
+
+Standardized tool-calling is infrastructure now, and implementing the Model
+Context Protocol directly against the spec — no SDK — is the fastest way to see
+what an SDK is actually doing on your behalf. This week builds an MCP server
+exposing two or three tools with proper schema definitions and discovery, then
+connects a client (the Week 8/9 agent) to it over the protocol. The result is a
+working client-server exchange: tool discovery, schema validation, and at least
+one multi-step tool-use task completed end-to-end. Every MCP-based integration
+encountered afterward is demystified by having built the protocol layer once by
+hand.
+
+## Prerequisites
+
+- **The ReAct loop and agent harness (Weeks 8–9), conceptually.** The client side is
+  your existing agent — its parse-action / execute-tool / feed-observation cycle —
+  with the "execute a local Python function" step swapped for "send a `tools/call`
+  request over the protocol." You re-derive that agent glue here; you don't import a
+  finished harness.
+- **JSON Schema, at a working level.** MCP describes each tool's inputs with a JSON
+  Schema `inputSchema`. You should be comfortable reading and writing `type`,
+  `properties`, `required`, and simple constraints (`minimum`, `enum`), and you'll
+  implement a small validator against a subset of it.
+- **A structured-messaging mental model.** You don't need to have used JSON-RPC
+  before — this week teaches it — but comfort with request/response framing over a
+  byte stream (length-delimited or newline-delimited) will help.
+- **Basic async/concurrency in Python.** A server reads requests and writes
+  responses; even the single-client stdio case is cleaner with an explicit read loop.
+- **Docker basics (from Week 4 onward).** Used to run the server as a real standalone
+  process the client connects to, rather than an in-process function.
+
+## What MCP actually is
+
+Strip away the branding and MCP is three things stacked:
+
+1. **A wire format — JSON-RPC 2.0.** Every message is a JSON object. A *request* has
+   an `id`, a `method`, and `params`; a *response* echoes that `id` and carries
+   either a `result` or an `error`; a *notification* is a request with **no `id`**
+   and expects no reply. That's the entire envelope. The `id` is what lets a client
+   fire several requests and match each reply to its request.
+2. **A lifecycle.** Before any tool call, client and server perform a handshake:
+   the client sends `initialize` (announcing its protocol version and
+   capabilities), the server replies with its own version and capabilities, and the
+   client then sends an `initialized` *notification* to signal "handshake done, you
+   may proceed." Skipping or reordering this is the single most common
+   from-scratch bug.
+3. **A set of methods with agreed shapes.** For this week you need three:
+   `initialize`, `tools/list` (discovery — return the catalog of tools and their
+   schemas), and `tools/call` (invoke one tool by name with arguments and return
+   its result). Everything an MCP SDK exposes as a decorator or a registry is,
+   underneath, just routing these method names to handlers.
+
+The insight the week is designed to produce: **an "MCP tool" is not a special
+object — it's a name, a JSON-Schema description of its inputs, and a function.** The
+protocol is the boring, valuable part: a stable contract for *discovering* those
+three things and *calling* them across a process boundary.
+
+### The JSON-RPC envelope, concretely
+
+A tool call and its reply look like this on the wire (pretty-printed; on stdio each
+is a single line):
+
+```jsonc
+// client → server
+{ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+  "params": { "name": "calculator", "arguments": { "expression": "2 + 2" } } }
+
+// server → client (success)
+{ "jsonrpc": "2.0", "id": 7,
+  "result": { "content": [{ "type": "text", "text": "4" }], "isError": false } }
+
+// server → client (protocol-level failure, e.g. unknown method)
+{ "jsonrpc": "2.0", "id": 7,
+  "error": { "code": -32601, "message": "Method not found" } }
+```
+
+Note the two distinct failure channels, which you must keep separate:
+
+- A **protocol error** (`error` field) means the request itself was malformed or
+  couldn't be dispatched — bad JSON, unknown method, arguments that fail schema
+  validation. Use the standard JSON-RPC codes.
+- A **tool error** (`result` with `"isError": true`) means the request was valid and
+  the tool *ran* but failed — a division by zero, a file not found. This still comes
+  back as a successful JSON-RPC `result` so the agent can read the error text and
+  react. Conflating these two is a design smell worth avoiding deliberately.
+
+The JSON-RPC error codes you'll use:
+
+| code | meaning | when |
+| --- | --- | --- |
+| `-32700` | Parse error | body wasn't valid JSON |
+| `-32600` | Invalid request | not a well-formed JSON-RPC object |
+| `-32601` | Method not found | unknown `method` |
+| `-32602` | Invalid params | args fail the tool's `inputSchema`, or unknown tool |
+| `-32603` | Internal error | handler raised unexpectedly |
+
+## Transports
+
+MCP is transport-agnostic; the message shapes above are identical regardless of how
+bytes move. Implement **stdio first** — it's the simplest and the one most local MCP
+integrations use — then optionally add HTTP.
+
+- **stdio (do this one).** The server is a child process; the client writes requests
+  to its `stdin` and reads responses from its `stdout`. Frame messages one JSON
+  object per line (newline-delimited), and keep the server's own logs on `stderr` so
+  they never corrupt the message stream. This constraint — *stdout is sacred, logs go
+  to stderr* — is a real one people get wrong.
+- **Streamable HTTP (optional stretch).** The server is an HTTP endpoint; requests
+  are POSTed and responses returned (optionally as an SSE stream for
+  server-initiated messages). Reuse a minimal HTTP layer here; the point is to prove
+  the *same* dispatcher serves both transports unchanged — the transport is a byte
+  pipe, not part of the protocol logic.
+
+Keeping transport and protocol cleanly separated (a `Transport` that only moves
+framed messages, a `dispatcher` that only maps method → handler) is the design lever
+that makes the HTTP add-on nearly free and is worth calling out as an explicit goal.
+
+## What you're building
+
+A standalone MCP server process exposing **two or three tools**, plus a from-scratch
+client that lets your Week 8/9 agent discover and call them over the protocol. Pick
+tools that force real schema validation and at least one multi-step task — a good
+default trio:
+
+- `calculator(expression: str) -> str` — arithmetic; forces safe evaluation.
+- `read_file(path: str) -> str` — reads a text file **inside a sandboxed root**;
+  forces path validation.
+- `list_dir(path: str = ".") -> str` — lists that same sandboxed root; pairs with
+  `read_file` so a task like *"find the file mentioning X and report the line"*
+  genuinely needs two tool calls in sequence.
+
+### Suggested file structure
+
+```text
+mcp-from-scratch/
+├── README.md
+├── pyproject.toml
+├── .env.example                # LLM API key placeholder — never commit .env
+├── Dockerfile                  # runs the server as a standalone process
+├── mcp/
+│   ├── __init__.py
+│   ├── jsonrpc.py              # envelope types, error codes, (de)serialization
+│   ├── transport.py            # StdioTransport (+ optional HttpTransport)
+│   ├── schema.py               # minimal JSON-Schema validator
+│   ├── server.py               # dispatcher, lifecycle, tool registry
+│   └── client.py               # connects, initializes, list/call
+├── server_tools/
+│   ├── __init__.py
+│   ├── calculator.py
+│   └── files.py               # read_file + list_dir, sandboxed
+├── agent/
+│   └── mcp_agent.py           # Week 8/9 ReAct loop, tools sourced via MCP
+├── run_server.py              # entrypoint: wire tools → server → stdio
+└── tests/
+    ├── conformance/           # protocol-assertion suite
+    │   └── test_protocol.py
+    └── tasks/                 # multi-step task eval
+        └── task_set.jsonl
+```
+
+### Key stub interfaces
+
+Give yourself the contracts, not the bodies. Fill these in as you go.
+
+```python
+# mcp/jsonrpc.py
+from dataclasses import dataclass
+from typing import Any
+
+# Standard JSON-RPC 2.0 error codes.
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+
+@dataclass
+class Request:
+    id: int | str | None      # None ⇒ this is a notification
+    method: str
+    params: dict[str, Any]
+
+    @property
+    def is_notification(self) -> bool:
+        ...  # TODO: a request with no id expects no response
+
+
+@dataclass
+class Response:
+    id: int | str | None
+    result: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    # Invariant: exactly one of result/error is set.
+
+
+def parse_message(line: str) -> Request:
+    """Decode one wire line into a Request.
+
+    Raise a well-typed error carrying PARSE_ERROR for bad JSON and
+    INVALID_REQUEST for a JSON value that isn't a valid JSON-RPC object.
+    """
+    ...
+
+
+def make_error(id_, code: int, message: str) -> Response: ...
+def make_result(id_, result: dict) -> Response: ...
+```
+
+```python
+# mcp/transport.py
+from typing import Iterator, Protocol
+
+
+class Transport(Protocol):
+    """Moves framed JSON-RPC messages; knows nothing about their meaning."""
+
+    def read_messages(self) -> Iterator[str]:
+        """Yield one raw JSON string per inbound message."""
+        ...
+
+    def write_message(self, raw: str) -> None:
+        """Send one raw JSON string as a single framed message."""
+        ...
+
+
+class StdioTransport:
+    """Newline-delimited JSON over stdin/stdout.
+
+    Contract: reads requests from stdin, writes responses to stdout, and MUST
+    keep all logging on stderr so it never corrupts the message stream.
+    """
+    ...  # TODO
+```
+
+```python
+# mcp/schema.py
+from typing import Any
+
+
+def validate(instance: Any, schema: dict) -> None:
+    """Validate `instance` against a JSON-Schema subset.
+
+    Support at least: type (object/string/number/integer/boolean/array),
+    properties, required, and simple constraints (minimum, enum).
+    Raise a validation error (mapped by the caller to INVALID_PARAMS) on failure.
+    Deliberately partial — implementing a slice of JSON Schema by hand is the point.
+    """
+    ...
+```
+
+```python
+# mcp/server.py
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .transport import Transport
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    input_schema: dict[str, Any]        # advertised via tools/list
+    handler: Callable[[dict], str]      # takes validated arguments, returns text
+
+
+class MCPServer:
+    def __init__(self, transport: Transport, tools: list[Tool]) -> None:
+        self._transport = transport
+        self._tools = {t.name: t for t in tools}
+        self._initialized = False
+
+    def serve_forever(self) -> None:
+        """Read → dispatch → write, one message at a time."""
+        ...  # TODO: loop over transport.read_messages()
+
+    # --- method handlers -------------------------------------------------
+    def _handle_initialize(self, params: dict) -> dict:
+        """Return protocolVersion + server capabilities; mark handshake open.
+
+        Reject tools/list or tools/call that arrive before this completes.
+        """
+        ...
+
+    def _handle_tools_list(self, params: dict) -> dict:
+        """Return {"tools": [{name, description, inputSchema}, ...]}."""
+        ...
+
+    def _handle_tools_call(self, params: dict) -> dict:
+        """Look up the named tool, validate arguments against its schema,
+        run the handler, and wrap the outcome as content blocks.
+
+        - unknown tool / invalid args  → INVALID_PARAMS (protocol error)
+        - handler raises expected error → result with isError=True (tool error)
+        - handler raises unexpected     → INTERNAL_ERROR (protocol error)
+        """
+        ...
+```
+
+```python
+# mcp/client.py
+from typing import Any
+
+from .transport import Transport
+
+
+class MCPClient:
+    def __init__(self, transport: Transport) -> None: ...
+
+    def initialize(self) -> dict:
+        """Perform the handshake: send initialize, read the reply, then send
+        the `initialized` notification. Return the server's capabilities."""
+        ...
+
+    def list_tools(self) -> list[dict]:
+        """Call tools/list and return the tool catalog for the agent."""
+        ...
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict:
+        """Call tools/call and return the result (content + isError)."""
+        ...
+```
+
+```python
+# agent/mcp_agent.py
+from mcp.client import MCPClient
+
+
+def run_agent(task: str, client: MCPClient, *, max_steps: int = 8) -> str:
+    """Week 8/9 ReAct loop, but tools come from MCP.
+
+    1. client.initialize(); tools = client.list_tools()
+    2. Render the tool catalog into the system prompt from the MCP schemas.
+    3. Loop: ask the model for the next action → parse tool name + args →
+       client.call_tool(...) → feed the observation back → repeat until the
+       model emits a final answer or max_steps is hit.
+    """
+    ...  # TODO
+```
+
+## Build path
+
+Work in small, independently testable slices — each milestone leaves you with
+something you can exercise from a `tests/` file before moving on.
+
+1. **Envelope + errors.** Implement `jsonrpc.py`: parse/serialize, the two response
+   shapes, the standard error codes. Unit-test round-tripping and that malformed JSON
+   yields `-32700`, a non-object yields `-32600`.
+2. **Stdio transport.** Implement newline-framed read/write. Prove logs land on
+   stderr, messages on stdout.
+3. **Dispatcher + lifecycle.** Wire `serve_forever` to route `method` → handler.
+   Implement `initialize` and enforce that `tools/list`/`tools/call` before the
+   handshake are rejected. This is where the handshake ordering bug hides — test it.
+4. **Discovery.** Register the tool trio and implement `tools/list`. Confirm the
+   advertised `inputSchema` matches what each handler expects.
+5. **Schema validation + calling.** Implement `schema.validate`, then `tools/call`:
+   valid args run the tool; invalid args return `-32602`; a raised tool error returns
+   `isError=True`. Test all three branches per tool.
+6. **The tools.** Implement `calculator` (evaluate arithmetic **safely** — no bare
+   `eval`), and `read_file` / `list_dir` confined to a sandbox root.
+7. **Client + agent.** Implement `MCPClient`, then swap your Week 8/9 agent's local
+   tool-execution step for `client.call_tool`, sourcing the tool catalog from
+   `list_tools()`. Run one multi-step task end-to-end (e.g. *list the sandbox, read
+   the file that mentions "budget", and compute the total in it* — which requires
+   `list_dir` → `read_file` → `calculator`).
+8. **Package as a service.** Add the `Dockerfile` so the server runs as a standalone
+   process the client launches and talks to over stdio, matching how real MCP
+   integrations deploy.
+
+## Security
+
+This week executes model-chosen actions against real tools, so treat the tool
+boundary as a trust boundary:
+
+- **Sandbox the filesystem tools.** `read_file`/`list_dir` must resolve the requested
+  path, canonicalize it, and reject anything that escapes a fixed root
+  (path-traversal via `..` or absolute paths). Validate *before* touching disk.
+- **No `eval` in the calculator.** Parse and evaluate a restricted arithmetic grammar
+  (or an AST-walking evaluator with a whitelist of node types). A `tools/call` payload
+  is untrusted input — the model can be steered into hostile arguments via a poisoned
+  observation, so a tool must be safe on *any* input, not just cooperative ones.
+- **Validate at the boundary.** Every `tools/call` argument goes through
+  `schema.validate` before the handler sees it; malformed input is an `-32602`, never
+  a crash.
+- **Keep secrets out of the repo.** The client's LLM key lives in `.env` (git-ignored);
+  commit only `.env.example`. The server itself needs no secret — another reason to
+  keep the model on the client side of the boundary.
+- **stdout hygiene.** On stdio, accidental prints from a tool handler corrupt the
+  protocol stream — route all diagnostics to stderr.
+
+## Evaluation — protocol conformance + task success
+
+The checkable artifact has two parts, because the abstract makes two claims (a
+correct *protocol* exchange, and a *completed multi-step task*).
+
+**Part 1 — Conformance harness (`tests/conformance/`).** A suite of assertions that
+drive the server directly over the transport and check spec-level behavior. Each row
+is a `(scenario, expected)` pair; the output is a pass/fail table.
+
+| assertion | expectation |
+| --- | --- |
+| `tools/list` before `initialize` | rejected (pre-handshake guard) |
+| handshake, then `tools/list` | returns all tools with valid `inputSchema` |
+| valid `tools/call` | `result.content` text is correct, `isError=false` |
+| args violating schema | `error.code == -32602` |
+| unknown method | `error.code == -32601` |
+| unknown tool name | `error.code == -32602` |
+| non-JSON body | `error.code == -32700` |
+| tool runtime failure (e.g. divide by zero) | `result` with `isError=true` |
+
+Expected shape of the result: **every conformance row passing** — report it as an
+`N/N assertions passed` line plus the table, so a regression shows up as a specific
+failing row rather than a vibe.
+
+**Part 2 — Task-success eval (`tests/tasks/task_set.jsonl`).** A small labeled set
+(~8–12 tasks) of natural-language requests, each with an expected final answer and
+the tool(s) it should require. Run the MCP-backed agent on each and score:
+
+- **Task success rate** — fraction whose final answer matches the label.
+- **Tool-call correctness** — did it call the expected tools (and, for the
+  multi-step tasks, in the right dependency order)?
+- **Steps to completion** — average agent steps, to catch looping.
+
+Expected shape: a short results table (`success_rate`, `avg_steps`, and a
+`multi_step_success` column isolating the tasks that need ≥2 chained calls), with the
+headline being that **the multi-step task completes end-to-end over the protocol** —
+the concrete evidence the abstract promises.
+
+## How to run and test
+
+- **Server standalone (sanity):** launch `run_server.py`, then pipe a hand-written
+  `initialize` line into its stdin and confirm a well-formed reply on stdout.
+- **Full loop:** run the agent entrypoint with a task string; it spawns the server
+  (or connects to the Docker container), performs the handshake, discovers tools, and
+  drives the task to completion, printing the trajectory.
+- **Conformance:** `pytest tests/conformance` — the assertion table above.
+- **Task eval:** a `pytest tests/tasks` run (or a small `eval.py`) that emits the
+  success/steps table over `task_set.jsonl`.
+- **Containerized:** build the image and run the server as a standalone process, then
+  point the client at it — proving the protocol works across a genuine process
+  boundary, not just an in-process shortcut.
+
+## Hardware, cost & subscriptions
+
+- **Hardware:** CPU-only. Nothing here trains or serves a model locally — the server
+  and client are lightweight processes.
+- **Cost:** a few dollars at most. The only paid dependency is the hosted LLM key used
+  by the *client* agent for the task eval; the small-model, short-context calls this
+  week needs keep it to pocket change. The server, protocol, tools, and conformance
+  harness all run at $0.
+- **Subscriptions:** one hosted LLM API key (OpenAI / Anthropic / Azure AI Foundry /
+  Bedrock, or a free-tier provider like Groq/Together) for the client agent — stored
+  in `.env` (git-ignored), never committed. **Docker** is recommended so the MCP
+  server runs as a real standalone service the client connects to, mirroring how MCP
+  integrations actually deploy.

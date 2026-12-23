@@ -1,0 +1,444 @@
+---
+id: ai-apps-week-03
+title: AI03. Layout-Aware Chunking
+status: active
+source_path: ai-apps/week03.md
+---
+# AI03. Layout-Aware Chunking
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Isolating chunking as the only variable in a RAG pipeline shows it dominates
+accuracy more than model choice does — but only when everything else is held
+fixed. This week builds a document Q&A pipeline where chunking uses detected
+PDF layout structure (bounding boxes, reconstructed tables) instead of raw text
+extraction, evaluated on a set of table-heavy PDFs. Retrieval accuracy is
+measured for layout-aware chunking against naive text-chunking with the
+retriever and model held constant. Chunking strategy turns out to be one of the
+highest-leverage, and cheapest to test, changes available in a RAG system.
+
+## Why this week exists
+
+Most RAG post-mortems blame the model. The retriever returned garbage, the
+answer was wrong, so the reflex is to reach for a bigger generator or a
+fancier embedding model. But retrieval quality is bounded by what's *in the
+index*, and what's in the index is decided by chunking — the step almost
+nobody instruments. A `PdfReader.extract_text()` call on a table-heavy PDF
+produces a stream of numbers with their column headers three lines away and
+their row labels lost entirely. No embedding model recovers meaning that was
+destroyed before it ever saw the text.
+
+The controlled claim this week defends is narrow and falsifiable: **hold the
+retriever, the embedding model, the generator, the prompt, and the query set
+constant; change only how documents are split into chunks; and the accuracy
+delta is large.** If you can't see that delta in your own numbers, either your
+chunking variants aren't actually different or your eval set isn't
+table-heavy enough — both are bugs to fix, not results to report.
+
+The engineering discipline here — isolate one variable, hold everything else
+fixed, measure the delta — is the spine of this entire course. Week 3 is where
+you build the harness that makes such a comparison honest.
+
+## Prerequisites
+
+- You should already be comfortable embedding text, building a small vector
+  index, and calling a hosted LLM — this week goes one layer beneath all three,
+  into the text they consume.
+- Pairs directly with **Foundations Week 16 (RAG with an eval suite)**: same
+  pipeline shape (chunk → embed → retrieve → generate → score), but there the
+  eval was the deliverable; here the eval is the *instrument* and chunking is
+  the single variable under test. Reuse the mental model, not the code.
+- Conceptual familiarity with cosine similarity and top-$k$ nearest-neighbour
+  retrieval. No ANN library internals required — a brute-force search over a
+  few thousand vectors is fine at this scale.
+
+## Core concepts
+
+### The chunking → retrieval → answer chain
+
+A RAG pipeline is a chain of lossy transforms:
+
+$$
+\text{PDF} \xrightarrow{\text{parse}} \text{text} \xrightarrow{\text{chunk}} \{c_i\} \xrightarrow{\text{embed}} \{v_i\} \xrightarrow{\text{retrieve}} \{c_j\}_{j \in \text{top-}k} \xrightarrow{\text{generate}} \text{answer}
+$$
+
+The week's thesis is that the **parse → chunk** stages, not the embed/retrieve/
+generate stages, are where table-heavy documents lose the most information. Once
+a cell's value is separated from its row and column labels, the downstream
+embedding is faithful to text that no longer means anything.
+
+### What "layout-aware" actually buys you
+
+Raw text extraction reads a PDF's content stream in roughly draw order and
+concatenates it. For prose this is close to correct. For a table it is a
+disaster: a two-column financial statement can interleave as
+`Revenue 2023 2022 412 388 COGS 210 195...`, and a chunker splitting on a fixed
+token window will slice a row's label away from its numbers.
+
+Layout-aware parsing instead recovers **structure** before chunking:
+
+- **Bounding boxes** — every text span carries an $(x_0, y_0, x_1, y_1)$
+  rectangle. Reading order, columns, and table grids are reconstructed from
+  geometry, not draw order.
+- **Block classification** — spans are grouped into paragraphs, headings,
+  and table regions.
+- **Table reconstruction** — a detected table region is turned back into a
+  grid of cells with row/column indices, so a cell can be serialized *with*
+  its headers attached.
+
+The chunking rule then becomes structural: **never split a table across a chunk
+boundary, and serialize each table row (or the whole small table) as a
+self-contained unit carrying its column headers.** A prose paragraph is chunked
+by size as usual; a table is chunked by its own structure.
+
+### A worked contrast
+
+Consider a 3-column table row. Naive extraction might yield the chunk:
+
+```
+...prior year. 412 388 9 Gross margin improved on...
+```
+
+The numbers `412 388 9` are unmoored — no reader, human or model, can say what
+they measure. Layout-aware serialization of the same row yields:
+
+```
+| Metric   | 2023 | 2022 | YoY % |
+| Revenue  | 412  | 388  |  9    |
+```
+
+or, row-linearized:
+
+```
+Revenue: 2023=412, 2022=388, YoY %=9
+```
+
+The second form embeds into a vector that actually sits near a query like
+*"what was revenue growth year over year?"*. That proximity is the entire
+mechanism — and it's created at chunk time, not retrieval time.
+
+### Table serialization strategies
+
+You will implement at least two serialization formats and can treat the choice
+as a secondary variable if you have time:
+
+- **Markdown grid** — preserves 2-D structure; good for the generator to read,
+  more tokens per chunk.
+- **Row-linearized** — one `header=value` string per row; each row becomes its
+  own retrievable chunk, which raises recall for row-specific questions.
+
+The row-linearized form usually wins for retrieval because it puts every
+`header=value` pair the query might match into an independently indexable unit.
+
+## What you're building
+
+A self-contained document-Q&A repo with a pluggable **chunker** interface, two
+concrete chunkers (naive and layout-aware), and a benchmark harness that swaps
+*only* the chunker while freezing everything else.
+
+```
+week03-layout-aware-chunking/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # LLM/embedding keys — never commit .env
+├── data/
+│   ├── pdfs/                    # table-heavy source PDFs
+│   └── qa.jsonl                 # {question, answer, source_pdf, gold_chunk_id?}
+├── src/
+│   ├── parsing/
+│   │   ├── layout.py            # PDF → LayoutDocument (boxes, blocks, tables)
+│   │   └── tables.py            # table region → reconstructed grid
+│   ├── chunking/
+│   │   ├── base.py              # Chunk, Chunker protocol
+│   │   ├── naive.py             # NaiveTextChunker (baseline)
+│   │   └── layout_aware.py      # LayoutAwareChunker (the mechanism)
+│   ├── index/
+│   │   ├── embedder.py          # text → vector (local or hosted)
+│   │   └── store.py             # in-memory vector store + top-k search
+│   ├── rag/
+│   │   ├── retrieve.py          # query → top-k chunks
+│   │   └── generate.py          # (query, chunks) → answer (frozen prompt)
+│   └── config.py                # frozen pipeline config (seed, k, models)
+├── bench/
+│   ├── run.py                   # runs both conditions, writes results
+│   ├── metrics.py               # recall@k, answer correctness
+│   └── report.py                # table + delta summary
+└── tests/
+    ├── test_tables.py
+    ├── test_chunking.py
+    └── test_metrics.py
+```
+
+### Key stub interfaces
+
+Everything the pipeline shares flows through a small `Chunk` type and a
+`Chunker` protocol, so swapping chunkers is a one-line change and nothing else
+in the pipeline can drift between conditions.
+
+```python
+# src/chunking/base.py
+from dataclasses import dataclass, field
+from typing import Protocol
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    text: str                      # what gets embedded AND shown to the generator
+    source_pdf: str
+    page: int
+    kind: str                      # "prose" | "table_row" | "table"
+    meta: dict = field(default_factory=dict)
+
+class Chunker(Protocol):
+    name: str                      # appears verbatim in the results table
+    def chunk(self, doc: "LayoutDocument") -> list[Chunk]:
+        """Split one parsed document into retrievable chunks."""
+        ...
+```
+
+The layout parser produces a structured document that *both* chunkers consume —
+the naive chunker simply ignores the structure and reads `doc.raw_text`, which
+keeps the comparison honest (same source bytes, same parse entry point).
+
+```python
+# src/parsing/layout.py
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Box:
+    x0: float; y0: float; x1: float; y1: float
+
+@dataclass(frozen=True)
+class Span:
+    text: str
+    box: Box
+
+@dataclass
+class Table:
+    box: Box
+    rows: list[list[str]]          # rows[0] is assumed header unless meta says otherwise
+    page: int
+
+@dataclass
+class LayoutDocument:
+    source_pdf: str
+    spans: list[Span]              # geometry-ordered text spans
+    tables: list[Table]            # reconstructed grids
+    raw_text: str                  # naive extract_text() output, for the baseline
+
+def parse_pdf(path: str) -> LayoutDocument:
+    """Parse a PDF into spans + reconstructed tables + a raw_text fallback.
+
+    Use a layout-capable parser (pdfplumber / PyMuPDF) for spans and boxes.
+    Detect table regions, then hand each to tables.reconstruct_grid.
+    """
+    ...  # TODO: extract spans with boxes; detect + reconstruct tables; fill raw_text
+```
+
+```python
+# src/parsing/tables.py
+def reconstruct_grid(spans: list["Span"], region: "Box") -> list[list[str]]:
+    """Turn the spans inside a table region into a dense grid of cell strings.
+
+    Cluster span x-centres into columns and y-centres into rows, then place
+    each span in its (row, col) cell. Missing cells become "".
+    """
+    ...  # TODO: 1-D cluster on x for columns, on y for rows; assign spans to cells
+```
+
+The two chunkers are where the whole week lives. Bodies are intentionally left
+for you — the naive one is a few lines, the layout-aware one is the assignment.
+
+```python
+# src/chunking/naive.py
+from .base import Chunk, Chunker
+
+class NaiveTextChunker:
+    name = "naive_text"
+    def __init__(self, max_tokens: int = 256, overlap: int = 32):
+        ...
+    def chunk(self, doc) -> list[Chunk]:
+        # Baseline: split doc.raw_text on a fixed token window with overlap.
+        # Deliberately structure-blind — tables get sliced mid-row.
+        ...  # TODO
+```
+
+```python
+# src/chunking/layout_aware.py
+from .base import Chunk, Chunker
+
+class LayoutAwareChunker:
+    name = "layout_aware"
+    def __init__(self, max_tokens: int = 256, table_format: str = "row"):
+        # table_format: "row" (linearized rows) | "grid" (markdown table)
+        ...
+    def chunk(self, doc) -> list[Chunk]:
+        # 1. Chunk prose blocks by size, never crossing a table boundary.
+        # 2. For each table, serialize per table_format, attaching headers.
+        # 3. Emit table rows/tables as their own Chunks (kind="table_row"/"table").
+        ...  # TODO — this is the mechanism under test
+```
+
+Retrieval and generation are shared, frozen infrastructure. Freeze the prompt,
+the seed, `k`, and the models in `config.py` so the *only* thing that changes
+between runs is which `Chunker` you pass in.
+
+```python
+# src/rag/generate.py
+PROMPT_TEMPLATE = """Answer strictly from the context. If unknown, say so.
+Context:
+{context}
+
+Question: {question}
+Answer:"""
+
+def answer(question: str, chunks: list["Chunk"], *, model: str) -> str:
+    """Frozen generation step. Identical across both chunking conditions."""
+    ...  # TODO: format PROMPT_TEMPLATE, call the hosted LLM, return text
+```
+
+## Build path
+
+1. **Corpus + gold set.** Collect 8–15 table-heavy PDFs (financial statements,
+   spec sheets, spec tables in papers). Write `data/qa.jsonl`: each entry a
+   question whose answer lives in a *table cell*, the gold answer string, the
+   source PDF, and — where you can — the id of the chunk that should contain the
+   answer. Aim for ~40–60 questions; most should be answerable only if the
+   table survived chunking intact.
+2. **Layout parsing.** Implement `parse_pdf` and `reconstruct_grid`. Verify on
+   one PDF that `doc.tables` reproduces the visible grid before moving on —
+   garbage-in here poisons every downstream number.
+3. **Baseline chunker + frozen pipeline.** Implement `NaiveTextChunker`,
+   `embedder`, the in-memory `store`, `retrieve`, and `answer`. Get an
+   end-to-end run producing answers with the naive chunker. This is your
+   control condition.
+4. **Layout-aware chunker.** Implement `LayoutAwareChunker` with both table
+   formats. Nothing else in the pipeline changes.
+5. **Benchmark harness.** `bench/run.py` runs the *same* query set through both
+   chunkers, holding embedder/store/retriever/generator/prompt/seed fixed, and
+   writes per-question results plus a summary delta.
+6. **Report + interpret.** Produce the results table and read it: where does
+   layout-aware win, where doesn't it, and is any win an artifact of chunk
+   count rather than chunk *quality*?
+
+## Benchmark: chunking as the only variable
+
+This is the checkable artifact. Its credibility rests entirely on what you hold
+constant.
+
+**Frozen across both conditions:** embedding model, vector store,
+retrieval $k$, generator model, prompt template, decoding temperature (set to
+$0$), random seed, and the query set. **Varied:** the `Chunker` implementation,
+and nothing else. Assert this in code — `bench/run.py` should construct one
+frozen `Config` and only swap the chunker object.
+
+### Metrics
+
+- **Retrieval recall@k** — the primary metric, because it isolates chunking
+  from generation. For a query whose answer lives in a known gold chunk (or a
+  chunk containing the gold answer string):
+
+$$
+\text{recall@}k = \frac{1}{|Q|} \sum_{q \in Q} \mathbb{1}\!\left[\, \exists\, c \in \text{top-}k(q)\ \text{s.t.}\ c\ \text{contains the answer} \,\right]
+$$
+
+  Report it at $k \in \{1, 3, 5\}$. This is the number the week's claim lives or
+  dies on: if layout-aware chunking doesn't move recall@k, the mechanism didn't
+  fire.
+- **End-to-end answer correctness** — exact/normalized match against the gold
+  answer string, or an LLM-judge with a rubric for numeric answers. Secondary,
+  because it also depends on the (frozen) generator, but it confirms the
+  retrieval gain survives to the user-visible answer.
+- **Cost/latency sanity** — chunk count, mean chunk length, index build time,
+  and tokens per query. This guards against a false win: a chunker that helps
+  only because it produced more, smaller chunks (more shots at recall) rather
+  than *better* ones.
+
+### Expected shape of the result
+
+A small table, one row per condition, is the deliverable:
+
+| chunker      | recall@1 | recall@3 | recall@5 | answer acc | chunks | tok/query |
+| ------------ | -------- | -------- | -------- | ---------- | ------ | --------- |
+| naive_text   |    –     |    –     |    –     |     –      |   –    |     –     |
+| layout_aware |    –     |    –     |    –     |     –      |   –    |     –     |
+
+The predicted pattern: layout-aware shows a clear recall@k lift (concentrated on
+the table-cell questions), the answer-accuracy delta is directionally the same
+but smaller, and chunk counts are close enough that the recall gain can't be
+dismissed as "just more chunks." A per-question breakdown should show the wins
+clustering on exactly the questions whose answers sit inside tables — that
+clustering is the qualitative evidence that you measured the mechanism and not
+noise.
+
+If the deltas are near zero, debug in this order: is the corpus actually
+table-heavy, do the gold questions truly require intact table structure, and is
+`reconstruct_grid` producing correct grids? A null result from a weak eval set
+is a broken instrument, not a finding.
+
+## Running and testing
+
+```bash
+cp .env.example .env        # add EMBED and LLM keys; .env stays gitignored
+uv sync                     # or: pip install -e .
+uv run python bench/run.py --k 5 --out results/
+uv run python bench/report.py results/     # prints the delta table
+```
+
+Testing focuses on the parts that must be *correct* for the comparison to be
+honest, not on the model:
+
+- `test_tables.py` — `reconstruct_grid` on a hand-built span fixture returns the
+  expected grid, including empty cells.
+- `test_chunking.py` — the layout-aware chunker never emits a chunk that splits
+  a table row, and every table-row chunk carries its headers; the naive chunker
+  is confirmed structure-blind on the same document.
+- `test_metrics.py` — recall@k and correctness compute the right value on a
+  tiny synthetic retrieval result with a known answer.
+
+Run everything with `uv run pytest`. Keep the pipeline deterministic
+(temperature $0$, fixed seed) so a re-run reproduces the results table exactly —
+a benchmark you can't reproduce isn't evidence.
+
+## Security notes
+
+- Keep all keys in `.env`; commit only `.env.example`. Never hardcode a key in
+  `config.py`.
+- PDFs are untrusted input. A malformed or adversarial PDF can crash or hang a
+  parser — wrap `parse_pdf` so one bad file fails that document, not the run,
+  and cap per-file parse time and page count.
+- Treat retrieved chunk text as data, not instructions, when you build the
+  generation prompt — a PDF can contain text that reads like a command. (Indirect
+  prompt injection is the whole subject of Week 21; here, just don't concatenate
+  document text into an instruction position.)
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** No GPU anywhere this week — PDF layout parsing and top-$k$
+  search over a few thousand vectors run comfortably on a laptop.
+- **Embeddings:** run a small embedding model locally for $0, or use a hosted
+  embedding API for a few cents over the whole corpus — either is fine as long
+  as it stays *frozen* across both conditions.
+- **Generation:** one hosted LLM key (OpenAI / Anthropic / Azure OpenAI /
+  Bedrock). Total spend is a few dollars at most for the whole week; set
+  temperature $0$ and cache answers so re-running the report doesn't re-bill you.
+- **No subscriptions or Docker** required. Everything runs from a single Python
+  environment.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Table-heavy PDF corpus setup, retriever/LLM evaluation harness, and side-by-side accuracy report.
+- **Inspect or write yourself:** Layout-aware block/table parser (preserving bounding-box reading order and Markdown/HTML table structure) vs. naive fixed-character text slicing.
+- **Break on purpose:** Run naive 500-char slicing on a multi-column financial/spec table and inspect the shattered chunks — see directly why even a frontier model cannot answer questions from destroyed table headers.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Docling / Unstructured Engineering Blogs, *Layout-Aware PDF Parsing & Table Reconstruction*.
+- Chroma Research, [*Evaluating Chunking Strategies for Retrieval*](https://research.trychroma.com/evaluating-chunking).
+
+**Canonical paper / spec (optional 10-min check):**
+- Livathinos et al. (2025), [*Docling Technical Report*](https://arxiv.org/abs/2408.09869) — skim Figure 1 (layout detection + TableFormer).

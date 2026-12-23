@@ -1,0 +1,522 @@
+---
+id: ai-apps-week-05
+title: AI05. Structured Perception vs. Pixels
+status: active
+source_path: ai-apps/week05.md
+---
+# AI05. Structured Perception vs. Pixels
+
+- **Course:** [AI Engineering Applications](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Perception modality is a design choice with a measurable cost/accuracy
+tradeoff, not a framework default to accept unexamined. The same
+browser-automation task is built twice inside a sandboxed browser: once
+grounded on the accessibility tree/DOM, once on raw screenshots with vision.
+Success rate, token cost, and a catalog of failure modes are compared directly
+between the two modalities on an identical task set. The result is a concrete,
+numbers-backed answer to whether a given agent should see the DOM or the
+pixels.
+
+## The one variable under test
+
+Almost every "computer use" or "browser agent" demo makes a perception choice
+without arguing for it. The vision-first products screenshot the page and let a
+multimodal model point at pixels. The DOM-first frameworks serialize the
+accessibility tree into text and let a text model pick an element by id. Both
+work in the demo. Neither demo tells you what the choice *cost*.
+
+This week the application — an agent that completes tasks on web pages — is
+deliberately a vehicle. Everything about it is held fixed: the same task suite,
+the same underlying model family, the same action space, the same success
+checker, the same retry budget. The **only** thing that changes between the two
+builds is how the current page state is presented to the model:
+
+- **Structured perception (A11y/DOM):** the page is converted to a compact text
+  representation — the accessibility tree, or a filtered DOM — where each
+  interactable element carries a stable handle. The model reasons over text and
+  emits actions that reference those handles.
+- **Pixel perception (vision):** the page is captured as a screenshot. The model
+  reasons over the image and emits actions in pixel/coordinate space (or by
+  naming what it sees), which are then mapped back onto real elements.
+
+Because the two agents differ in exactly one dimension, any gap in success rate,
+token cost, or failure behavior is attributable to modality — not to a better
+prompt, a smarter planner, or a lucky task selection. That attribution *is* the
+deliverable. The essay you can already read online is "vision is more general";
+the thing you can't buy is the number next to it on your own task suite.
+
+## Concepts you need first
+
+### The accessibility tree is not the DOM
+
+Browsers expose two related-but-different structures. The **DOM** is the full
+element tree, including thousands of layout `div`s that carry no semantics. The
+**accessibility (a11y) tree** is the browser's own reduction of that DOM to the
+things assistive technology cares about: this is a `button` named "Submit", this
+is a `textbox` labeled "Email", this is a `link` with the accessible name
+"Cart (3)". For an agent, the a11y tree is usually the better structured
+representation — it is already pruned to interactable, named things, and its
+roles/names are exactly the vocabulary a model can plan against.
+
+You will still fall back to the DOM for elements the a11y tree hides or mislabels
+(a common failure worth cataloging). Playwright exposes both:
+`page.accessibility.snapshot()` for the a11y tree and normal locators/`evaluate`
+for the DOM.
+
+### Grounding: turning a decision into an action
+
+Both agents produce a *decision* ("click the Add to Cart button"). The hard part
+is **grounding** — mapping that decision to a real, clickable thing on the live
+page.
+
+- In the DOM agent, grounding is a lookup: the model returns an element handle it
+  was given, and you click that handle. Grounding is nearly exact; the risk is
+  the model picking the *wrong* handle from an ambiguous list.
+- In the vision agent, grounding is a projection: the model returns a pixel
+  coordinate or a described target, and you must resolve it to an element to
+  click. Grounding is approximate; the risk is a few-pixel miss, a coordinate
+  that lands on an overlapping element, or a target the screenshot showed but the
+  model localized wrongly.
+
+Define grounding accuracy precisely so you can measure it. For a proposed click
+target $\hat{p}$ and the true element's bounding box $B$, a click succeeds when
+$\hat{p} \in B$. If the model returns a point, this is a hit test; if it returns
+a described element you resolve, it's an exact match or miss. The per-step
+grounding success probability compounds over a task: a task needing $n$ correct
+actions in sequence succeeds (absent retries) with probability
+
+$$P(\text{task}) = \prod_{i=1}^{n} p_i,$$
+
+so even a small per-step edge for one modality becomes a large task-level gap as
+$n$ grows. That compounding is a big part of what the benchmark will surface, and
+it's why "95% per click" is not as comforting as it sounds.
+
+### Cost: where the tokens actually go
+
+The two modalities pay for information differently, and this is the crux of the
+tradeoff.
+
+- **Structured tokens** scale with page complexity. A serialized a11y tree of a
+  dense page (a data table, a busy dashboard) can be many thousands of text
+  tokens per step, and you pay them every step.
+- **Image tokens** scale with resolution/tiling, not with semantic density. A
+  screenshot of a simple page and a screenshot of a dense page cost roughly the
+  same number of image tokens — but that fixed cost is often large, and vision
+  models frequently need higher resolution to read small text, pushing tiling up.
+
+A useful mental model per step, with $T_{\text{struct}}$ the serialized-tree
+token count and $T_{\text{img}}$ the image token count for a screenshot at your
+chosen resolution:
+
+$$\text{cost}_{\text{step}} \approx c_{\text{in}} \cdot T_{\text{perception}} + c_{\text{in}} \cdot T_{\text{history}} + c_{\text{out}} \cdot T_{\text{action}},$$
+
+and the interesting comparison is $T_{\text{struct}}$ (page-dependent, sometimes
+huge) versus $T_{\text{img}}$ (roughly fixed, often not small). Which one wins is
+an empirical question about *your* task suite's pages — exactly what you'll
+answer, not assume.
+
+### Failure modes are data, not accidents
+
+The number that matters most is not the win — it's *why* each modality lost.
+Treat every failed task as a labeled observation. You are building a taxonomy,
+and each modality has characteristic failures:
+
+- **DOM/a11y agent:** element hidden from the a11y tree; stale handle after the
+  DOM re-rendered; ambiguous accessible names ("Edit" ×12); canvas/`<svg>`
+  widgets with no semantic children; content inside an iframe or shadow DOM the
+  snapshot didn't traverse.
+- **Vision agent:** off-by-a-few-pixel misclick; misread small text; two visually
+  similar controls confused; scrolled-off elements the screenshot never showed;
+  hallucinated a control that isn't there; correct target, wrong coordinate.
+
+The catalog of these, with counts, is a first-class artifact of the week.
+
+## Prerequisites
+
+- You should be comfortable calling a hosted LLM API and standing up a small
+  Docker-backed service.
+- Comfort with a browser-automation library (Playwright assumed throughout) —
+  launching a page, reading the accessibility tree, taking screenshots, and
+  clicking locators.
+- No prior week is required; weeks in this course are largely independent.
+
+## What you're building
+
+A small harness that runs two agents — identical except for the perception layer
+— against one shared, deterministic task suite inside a Dockerized browser, and
+emits a report comparing them.
+
+```
+week05-perception/
+├── README.md
+├── pyproject.toml
+├── .env.example                 # LLM_API_KEY=...   (never commit .env)
+├── docker/
+│   ├── Dockerfile               # Playwright + browser, no host network to secrets
+│   └── compose.yaml             # sandboxed browser service + fixed task sites
+├── tasks/
+│   ├── sites/                   # self-hosted static/JS pages served in-sandbox
+│   └── suite.yaml               # the shared task set (goal + success check per task)
+├── src/
+│   └── perception/
+│       ├── browser.py           # sandboxed browser session wrapper
+│       ├── actions.py           # the shared action space (click/type/scroll/...)
+│       ├── perceivers.py        # A11yPerceiver + PixelPerceiver (the one variable)
+│       ├── agent.py             # perception-agnostic loop (planner + executor)
+│       ├── llm.py               # thin model client (text + vision)
+│       ├── checks.py            # deterministic success checkers per task
+│       └── runner.py            # runs suite × modality, logs every step
+├── bench/
+│   ├── run_benchmark.py         # entrypoint: run both modalities over the suite
+│   ├── metrics.py               # success rate, cost, grounding, failure taxonomy
+│   └── report.py                # renders the comparison table + failure catalog
+├── results/                     # generated run logs + report (gitignored)
+└── tests/
+    └── test_actions.py          # action-space + checker unit tests (you write)
+```
+
+The design rule that makes the experiment valid: `agent.py` must never know which
+perceiver it's running. It asks the perceiver for "the current observation" and
+gets back a modality-agnostic object; it asks the model for the next action; it
+executes it through the shared action space. Swap the perceiver, change nothing
+else.
+
+### The shared action space
+
+Both agents emit actions from the *same* vocabulary, so the only difference is
+how they refer to targets. Model that difference explicitly in the target type.
+
+```python
+# src/perception/actions.py
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Literal, Union
+
+
+@dataclass(frozen=True)
+class ElementTarget:
+    """Structured target: a stable handle the perceiver issued this step."""
+    handle: str          # e.g. "e17" -> resolves to a real locator
+
+
+@dataclass(frozen=True)
+class PointTarget:
+    """Pixel target: a coordinate in the screenshot's space."""
+    x: int
+    y: int
+
+
+Target = Union[ElementTarget, PointTarget]
+
+
+@dataclass(frozen=True)
+class Click:
+    target: Target
+
+
+@dataclass(frozen=True)
+class Type:
+    target: Target
+    text: str
+
+
+@dataclass(frozen=True)
+class Scroll:
+    dy: int
+
+
+@dataclass(frozen=True)
+class Done:
+    answer: str | None = None
+
+
+Action = Union[Click, Type, Scroll, Done]
+
+
+def parse_action(raw: dict) -> Action:
+    """Validate model output into a typed Action. Reject anything unknown.
+
+    Security boundary: the model's output is untrusted. Never eval it, never
+    let it name arbitrary URLs or shell commands — only the actions above.
+    """
+    ...  # TODO: strict schema validation; raise on unknown action / bad target
+```
+
+### The perceivers — the one thing that differs
+
+```python
+# src/perception/perceivers.py
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Protocol
+from .browser import BrowserSession
+from .actions import Action, Target
+
+
+@dataclass
+class Observation:
+    """Modality-agnostic snapshot the agent reasons over.
+
+    Exactly one of `text` / `image` is populated per modality; `perception_tokens`
+    is filled after the model call so the benchmark can attribute cost.
+    """
+    text: str | None = None          # serialized a11y tree / filtered DOM
+    image_png: bytes | None = None   # screenshot bytes
+    perception_tokens: int = 0
+
+
+class Perceiver(Protocol):
+    modality: str  # "dom" | "pixel"
+
+    def observe(self, page: BrowserSession) -> Observation:
+        """Capture the current page as this modality's observation."""
+        ...
+
+    def resolve(self, page: BrowserSession, target: Target) -> object:
+        """Ground a model-chosen target to something clickable on the live page.
+
+        DOM: handle -> locator (near-exact). Pixel: (x, y) -> element hit test.
+        """
+        ...
+
+
+class A11yPerceiver:
+    modality = "dom"
+
+    def observe(self, page: BrowserSession) -> Observation:
+        # TODO: snapshot a11y tree; prune to interactable roles; assign stable
+        # handles (e17...) and remember handle -> locator for resolve().
+        ...
+
+    def resolve(self, page, target):
+        # TODO: look up the handle issued this step; error on stale handle.
+        ...
+
+
+class PixelPerceiver:
+    modality = "pixel"
+
+    def observe(self, page: BrowserSession) -> Observation:
+        # TODO: screenshot at a fixed, documented resolution; record image tokens.
+        ...
+
+    def resolve(self, page, target):
+        # TODO: hit-test the (x, y) point to the topmost element; the miss cases
+        # here are exactly the failure catalog you want to measure.
+        ...
+```
+
+### The perception-agnostic agent
+
+```python
+# src/perception/agent.py
+from __future__ import annotations
+from dataclasses import dataclass, field
+from .perceivers import Perceiver
+from .browser import BrowserSession
+from .actions import Action, Done
+from .llm import ModelClient
+
+
+@dataclass
+class StepLog:
+    modality: str
+    perception_tokens: int
+    action_tokens_in: int
+    action_tokens_out: int
+    action: str
+    grounded_ok: bool
+
+
+@dataclass
+class Agent:
+    perceiver: Perceiver
+    model: ModelClient
+    max_steps: int = 15
+    steps: list[StepLog] = field(default_factory=list)
+
+    def run(self, page: BrowserSession, goal: str) -> Action:
+        """Perception → decision → grounded execution, looped until Done.
+
+        This method must contain NO modality-specific branching. If you find
+        yourself writing `if self.perceiver.modality == "pixel"` here, push it
+        down into the perceiver — the experiment's validity depends on it.
+        """
+        for _ in range(self.max_steps):
+            obs = self.perceiver.observe(page)          # modality differs here...
+            action = self.model.next_action(goal, obs)  # ...and only here
+            # TODO: resolve + execute via shared action space; log tokens/grounding
+            if isinstance(action, Done):
+                return action
+        # TODO: return a timeout/failure sentinel
+        ...
+```
+
+### The sandbox
+
+```python
+# src/perception/browser.py
+from __future__ import annotations
+from dataclasses import dataclass
+
+
+@dataclass
+class BrowserSession:
+    """Wrapper over a Playwright page running inside the Docker sandbox.
+
+    The browser navigates only to the fixed, self-hosted task sites. Do not let
+    task goals or model output steer navigation to arbitrary URLs.
+    """
+
+    def goto(self, url: str) -> None:
+        # TODO: allowlist-check url against the sandbox's known task hosts.
+        ...
+
+    def click_locator(self, locator) -> None: ...
+    def type_into(self, locator, text: str) -> None: ...
+    def screenshot(self) -> bytes: ...
+    def a11y_snapshot(self) -> dict: ...
+```
+
+## Build path
+
+1. **Sandbox first.** Get a Playwright browser running inside Docker driving a
+   couple of *self-hosted* pages (serve them from the compose file). The browser
+   should reach only those hosts. Verify screenshots and a11y snapshots both come
+   back before writing any agent logic.
+2. **Freeze the task suite.** Author ~10–15 tasks in `tasks/suite.yaml`, each with
+   a natural-language goal and a *deterministic* success check (a DOM assertion, a
+   final URL, a value in a field — never "ask the model if it succeeded"). Spread
+   difficulty: simple forms, a data table, a page with icon-only buttons, a page
+   with small text, a multi-step flow. Difficulty spread is what makes the two
+   modalities diverge.
+3. **Shared action space + agent loop.** Implement `actions.py`, `agent.py`, and
+   `llm.py` with a single perceiver stubbed out so you can run one modality end to
+   end. Prove the loop terminates and logs every step.
+4. **Two perceivers.** Implement `A11yPerceiver` then `PixelPerceiver`. Keep all
+   modality logic inside them. This is the moment the experiment exists.
+5. **Grounding + logging.** Make `resolve()` honest: on the DOM side, error on
+   stale/ambiguous handles instead of silently clicking; on the pixel side, record
+   whether the point actually hit the intended element. Log per-step tokens split
+   into perception / history / output.
+6. **Benchmark + report.** Run both modalities over the full suite, aggregate, and
+   render the comparison table and failure catalog.
+
+Budget: this is a ~15–20 hour week. The sandbox and the task suite are the time
+sinks; resist adding a planner, memory, or a third modality until the two-way
+comparison is producing real numbers.
+
+## Benchmark: DOM vs. pixels on the same tasks
+
+This is the checkable artifact. Run the identical suite $S$ through both
+modalities $m \in \{\text{dom}, \text{pixel}\}$, with identical model, retry
+budget, and success checkers. Report, per modality:
+
+- **Success rate** — fraction of tasks whose deterministic checker passed:
+  $\text{success}_m = \frac{1}{|S|}\sum_{t \in S} \mathbb{1}[\text{check}_t \text{ passed}]$.
+  Report a bootstrap confidence interval, not just the point estimate — with ~12
+  tasks the difference between 9/12 and 10/12 is one lucky click.
+- **Token cost** — mean total tokens per task, and mean **perception tokens** per
+  step (this is where the modalities separate most). Convert to $ using your
+  provider's rate so the tradeoff is in money.
+- **Grounding accuracy** — per-step fraction where the executed action hit the
+  intended target. This isolates *localization* quality from *planning* quality.
+- **Steps to completion** — mean successful-task length; a modality that needs
+  more corrective steps costs more even at equal success.
+- **Failure catalog** — every failed task tagged with a taxonomy label (from the
+  lists above), reported as a count table per modality.
+
+Expected shape of the result (illustrative structure, not target numbers — fill
+with your own):
+
+```
+modality   success    mean $/task   perception tok/step   grounding
+--------   --------    -----------   -------------------   ---------
+dom        <x>/12      $<..>         <..>                  <..>%
+pixel      <y>/12      $<..>         <..>                  <..>%
+
+failure catalog (counts)
+  dom    : stale-handle <n>  ambiguous-name <n>  hidden-in-a11y <n>  ...
+  pixel  : off-by-pixels <n> misread-text <n>    scrolled-off <n>    ...
+```
+
+The week's claim is checkable only from this table. A defensible conclusion is
+*not* "vision wins" or "DOM wins" globally — it's "on these pages, DOM was
+cheaper and more reliable except on the icon-only and canvas tasks, where the
+a11y tree gave the model nothing and pixels was the only modality that
+succeeded." If you can't point at the rows that justify your sentence, the week
+isn't done.
+
+### Optional ablation: resolution and pruning
+
+Two cheap knobs deepen the story if you have time. On the pixel side, sweep
+screenshot resolution and watch success on the small-text task trade against
+image-token cost. On the DOM side, sweep how aggressively you prune the a11y tree
+and watch perception tokens trade against the model's ability to find the target.
+Each is the same "one variable, held everything else" move as the main
+experiment.
+
+## Running and testing
+
+- `docker compose -f docker/compose.yaml up` brings up the sandboxed browser and
+  the self-hosted task sites.
+- `python bench/run_benchmark.py --modality dom` and `--modality pixel` run each
+  arm; `--modality both` runs the full comparison and writes `results/report.md`.
+- Unit tests (`tests/test_actions.py`) should cover: `parse_action` rejects
+  malformed/unknown actions; the DOM perceiver errors on a stale handle; the pixel
+  perceiver correctly reports a miss when a point lands outside the target box.
+  Keep the model out of these tests — feed recorded observations so they're fast
+  and deterministic.
+- Make the whole run reproducible: fixed task suite, fixed model + temperature,
+  fixed screenshot resolution, seed anything stochastic, and log the exact config
+  into `results/` alongside the numbers.
+
+### Security notes (non-optional)
+
+The agent drives a real browser and acts on model output over untrusted page
+content — treat both as hostile.
+
+- **Sandbox the browser.** Run it in Docker with no access to host secrets and a
+  network allowlist limited to the self-hosted task sites. The model must not be
+  able to navigate off-suite.
+- **Validate every action.** `parse_action` is a security boundary: only the typed
+  actions above, never arbitrary URLs, JS, or shell. Never `eval` model output.
+- **Keep secrets out of the repo.** The LLM key lives in `.env` (gitignored);
+  commit only `.env.example`. Nothing the agent sees should include your key.
+- **Assume page content is adversarial.** Text on a page (or in the a11y tree) can
+  contain instructions aimed at the model. For this week that mostly means: don't
+  let page-derived text expand the action space or change the target host. (The
+  full treatment of this is Week 21 — here, just don't build the hole.)
+
+## Hardware, cost & subscriptions
+
+- **CPU-only.** No GPU anywhere this week — the browser runs on CPU and all
+  perception/reasoning is a hosted API call.
+- **Docker required** for the sandboxed browser and the self-hosted task sites, as
+  the course README specifies for Week 5.
+- **One hosted, vision-capable LLM API key** (OpenAI / Anthropic / Azure OpenAI /
+  Bedrock). Both modalities should use the same model family so the comparison
+  stays honest; you just send text observations to one arm and image observations
+  to the other.
+- **Budget a few dollars.** Vision steps and large a11y-tree steps are the token
+  cost drivers; a ~12-task suite run a handful of times per modality sits
+  comfortably inside the course's overall under-\$50 target. Cache observations
+  during development so you're not re-paying for perception on every code change.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Playwright sandboxed browser harness, task scripts, token-cost logger, and failure-mode table.
+- **Inspect or write yourself:** Accessibility-tree / DOM serializer (interactive elements with stable IDs) vs. screenshot-to-coordinate vision loop.
+- **Break on purpose:** Test a canvas/icon-only UI with DOM-only (watch accessibility tree go blind) and a dense 200-link table with raw pixels (watch token cost explode and click coordinates drift).
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Playwright Docs, [*Accessibility Tree & Locators*](https://playwright.dev/docs/locators).
+- Browser-Use / WebVoyager Engineering Blogs, *DOM Grounding vs. Vision-Based Browser Agents*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Zhou et al. (2023), [*WebArena*](https://arxiv.org/abs/2307.13854) & He et al. (2024), [*WebVoyager*](https://arxiv.org/abs/2401.13919) — skim error breakdown tables.

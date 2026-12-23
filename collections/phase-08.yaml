@@ -1,0 +1,112 @@
+id: phase-08
+title: Phase 8 — Reinforcement Learning, Fine-Tuning & Post-Training Alignment (Weeks 62–76)
+description: Master the entire post-training stack — from LoRA and core RL foundations through SFT, Reward Models, PPO, DPO,
+  RLVR/GRPO, Distillation, and MoE.
+status: active
+lessons:
+- id: week-062
+  title: Parameter-Efficient Fine-Tuning in Practice (LoRA / QLoRA)
+  objective: Low-rank updates $\Delta W = \frac{\alpha}{r}BA$, target modules & rank/VRAM sweeps
+  abstract: Low-rank updates $\Delta W = \frac{\alpha}{r}BA$, target modules & rank/VRAM sweeps
+  resources: '`Agent-Lab + Audit`'
+- id: week-063
+  title: Preference Alignment in Practice (DPO)
+  objective: Turning pairwise preferences into behavioral shifts with order-swapped win rates
+  abstract: Turning pairwise preferences into behavioral shifts with order-swapped win rates
+  resources: '`Agent-Lab + Audit`'
+- id: week-064
+  title: Multi-Armed Bandits
+  objective: 'Pure exploration–exploitation: $\varepsilon$-greedy vs. UCB vs. Thompson Sampling'
+  abstract: 'Pure exploration–exploitation: $\varepsilon$-greedy vs. UCB vs. Thompson Sampling'
+  resources: '`Deep Core`'
+- id: week-065
+  title: MDPs & Dynamic Programming
+  objective: Bellman optimality equation as a contractive fixed-point operator ($\gamma < 1$)
+  abstract: Bellman optimality equation as a contractive fixed-point operator ($\gamma < 1$)
+  resources: '`Deep Core`'
+- id: week-066
+  title: REINFORCE (Policy Gradient) & Baselines
+  objective: Log-derivative trick & why subtracting a value baseline crushes gradient variance
+  abstract: Log-derivative trick & why subtracting a value baseline crushes gradient variance
+  resources: '`Deep Core`'
+- id: week-067
+  title: PPO With Generalized Advantage Estimation
+  objective: Clipped trust-region surrogate + GAE $\lambda$ bias–variance dial
+  abstract: Clipped trust-region surrogate + GAE $\lambda$ bias–variance dial
+  resources: '`Deep Core`'
+- id: week-068
+  title: Reward Hacking, Made Visible
+  objective: Goodhart's Law (proxy vs. true objective) & why the KL tether $\beta$ is load-bearing
+  abstract: Goodhart's Law (proxy vs. true objective) & why the KL tether $\beta$ is load-bearing
+  resources: '`Deep Core`'
+- id: week-069
+  title: Supervised Fine-Tuning (SFT) From Scratch
+  objective: Format/behavior shaping via strict assistant-only loss masking
+  abstract: Format/behavior shaping via strict assistant-only loss masking
+  resources: '`Deep Core`'
+- id: week-070
+  title: Reward Modeling From Scratch
+  objective: Bradley-Terry pairwise preference loss & spotting length bias
+  abstract: Bradley-Terry pairwise preference loss & spotting length bias
+  resources: '`Deep Core`'
+- id: week-071
+  title: RLHF With PPO From Scratch
+  objective: Policy vs. frozen $\pi_{\text{ref}}$; removing $\beta$ to witness reward-hacking collapse
+  abstract: Policy vs. frozen $\pi_{\text{ref}}$; removing $\beta$ to witness reward-hacking collapse
+  resources: '`Deep Core`'
+- id: week-072
+  title: DPO From Scratch, and PPO vs. DPO
+  objective: RL-free implicit reward margin vs. online RLHF on identical checkpoint & data
+  abstract: RL-free implicit reward margin vs. online RLHF on identical checkpoint & data
+  resources: '`Deep Core`'
+- id: week-073
+  title: Verifiable-Reward Post-Training (RLVR & GRPO)
+  objective: Programmatic verifiers + critic-free group-relative advantages + $k_3$ KL estimator
+  abstract: Programmatic verifiers + critic-free group-relative advantages + $k_3$ KL estimator
+  resources: '`Deep Core`'
+- id: week-074
+  title: Synthetic Data Generation, Curation & Decontamination
+  objective: Quality filtering, diversity balancing & proving how contamination fakes evals
+  abstract: Quality filtering, diversity balancing & proving how contamination fakes evals
+  resources: '`Agent-Lab + Audit`'
+- id: week-075
+  title: Knowledge Distillation From Scratch
+  objective: Soft-target teacher distributions, $\tau^2$ gradient scaling & student size curves
+  abstract: Soft-target teacher distributions, $\tau^2$ gradient scaling & student size curves
+  resources: '`Deep Core`'
+- id: week-076
+  title: Mixture-of-Experts & Weight-Space Model Merging
+  objective: Top-$k$ sparse routing + load-balancing loss; Task Arithmetic & SLERP merging
+  abstract: Top-$k$ sparse routing + load-balancing loss; Task Arithmetic & SLERP merging
+  resources: '`Deep Core`'
+items:
+- ref: note:foundations-week-23
+  lesson: week-062
+- ref: note:foundations-week-24
+  lesson: week-063
+- ref: note:reinforcement-learning-week-01
+  lesson: week-064
+- ref: note:reinforcement-learning-week-02
+  lesson: week-065
+- ref: note:reinforcement-learning-week-07
+  lesson: week-066
+- ref: note:reinforcement-learning-week-09
+  lesson: week-067
+- ref: note:reinforcement-learning-week-15
+  lesson: week-068
+- ref: note:deep-learning-week-13
+  lesson: week-069
+- ref: note:deep-learning-week-14
+  lesson: week-070
+- ref: note:deep-learning-week-15
+  lesson: week-071
+- ref: note:deep-learning-week-16
+  lesson: week-072
+- ref: note:deep-learning-week-19
+  lesson: week-073
+- ref: note:deep-learning-week-20
+  lesson: week-074
+- ref: note:deep-learning-week-17
+  lesson: week-075
+- ref: note:deep-learning-week-18
+  lesson: week-076

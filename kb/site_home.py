@@ -8,6 +8,7 @@ from typing import Any
 
 from kb.loader import RepositoryData
 from kb.schemas import Collection, Note, Project
+from kb.site_routes import authored_course_codes, collection_page_path
 from kb.site_theme import render_collection_card_html
 from kb.source_explorer import _safe_json_for_script_tag
 
@@ -466,7 +467,7 @@ def _render_tags(tags: tuple[str, ...]) -> str:
 
 def _select_home_projects(repo: RepositoryData, limit: int = 3) -> list[Project]:
     """Select featured Home projects using site.yaml order with active-first backfill."""
-    presentable = [p for p in repo.projects if p.presentation is not None]
+    presentable = [p for p in repo.projects if p.featured and p.presentation is not None]
     by_id = {p.id: p for p in presentable}
     selected: list[Project] = []
     seen: set[str] = set()
@@ -574,14 +575,9 @@ def build_home_qmd(
     """Build the Home index.qmd with offline instant search and curated entries."""
     search_records: list[dict[str, Any]] = []
     tag_counts: dict[str, int] = {}
-    presentable_projects = [p for p in repo.projects if p.presentation is not None]
+    presentable_projects = [p for p in repo.projects if p.featured and p.presentation is not None]
     has_curriculum = repo.curriculum is not None
-    course_codes = {
-        entry.id: entry.code
-        for school in repo.curriculum.schools
-        for entry in school.courses
-        if not entry.is_outline
-    } if repo.curriculum is not None else {}
+    course_codes = authored_course_codes(repo.curriculum)
 
     for note in repo.notes:
         note_tags = list(dict.fromkeys((note.topic, *note.tags) if note.topic else note.tags))
@@ -627,14 +623,17 @@ def build_home_qmd(
             "title": col.title,
             "summary": col.description,
             "tags": list(col.tags),
-            "href": f"collections/{col.id}/index.html",
+            "href": collection_page_path(col.id, course_codes),
         }
         if code := course_codes.get(col.id):
             record["code"] = code
             count = len(col.lessons)
             if count:
                 record["subtype"] = f"{count} {'lesson' if count == 1 else 'lessons'}"
-            text_parts.extend(f"{lesson.title} {lesson.objective}" for lesson in col.lessons)
+            text_parts.extend(
+                " ".join(filter(None, (lesson.title, lesson.abstract, lesson.question, lesson.body, lesson.objective)))
+                for lesson in col.lessons
+            )
         record["text"] = " ".join(text_parts).strip()
         search_records.append(record)
 
@@ -673,7 +672,7 @@ def build_home_qmd(
                 col,
                 note_titles,
                 project_titles,
-                href=f"collections/{col.id}/index.html",
+                href=collection_page_path(col.id, course_codes),
                 course_code=course_codes.get(col.id, ""),
                 show_importance=not has_curriculum,
             )

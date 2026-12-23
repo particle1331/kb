@@ -397,7 +397,7 @@ def project_learning(
 
     ``schools`` is an ordered list of {id, title, last_session_date, next}.
     ``next`` is null (choose a question) or {course_id, course_code,
-    course_title, lesson_id, title, objective, minutes, next_action}.
+    course_title, lesson_id, title, question, objective, minutes, next_action}.
     ``lessons`` is an ordered map keyed by course/lesson, with the same link
     fields plus school_id, school_title, phase, encountered, last_session_date,
     needs_review, capitalized mastery (initially ``Unassessed``), and nullable
@@ -405,6 +405,8 @@ def project_learning(
     The latest_assessment summary is {date, result, assistance} or null.
     Evidence and mastery_evidence labels are {urn, title, type} or null.
     ``courses`` maps authored course IDs to {school_id, code, title, done, total}.
+    For named paths, ``queue`` orders lesson keys for the board, keeping
+    unchosen paths behind the active sequences without changing lesson order.
     ``today`` is an ISO date; ``activity`` maps ISO dates to counts (including
     project sessions) from Monday 52 weeks ago through today, oldest first.
     Future dates are omitted.
@@ -412,7 +414,7 @@ def project_learning(
     """
     today = today or date.today()
     fields = (
-        "course_id", "course_code", "course_title", "lesson_id", "title", "objective", "minutes",
+        "course_id", "course_code", "course_title", "lesson_id", "title", "question", "objective", "minutes",
     )
     lessons: dict[str, dict[str, Any]] = {}
     courses: dict[str, dict[str, Any]] = {}
@@ -439,7 +441,7 @@ def project_learning(
                     "school_id": school.id, "school_title": school.title,
                     "course_id": course.id, "course_code": entry.code,
                     "course_title": course.title, "lesson_id": lesson.id, "title": lesson.title,
-                    "objective": lesson.objective, "minutes": lesson.minutes,
+                    "question": lesson.question, "objective": lesson.objective, "minutes": lesson.minutes,
                 }
 
     for session in sorted(sessions, key=_order):
@@ -492,35 +494,47 @@ def project_learning(
             ),
         )
 
+    queue, electives = [], []
     for school in school_entries:
         entries = school_courses[school.id]
         last = by_school.get(school.id)
-        next_key = None
-        if last and last.phase != "done":
-            next_key = last.lesson
-        elif last:
-            course_id = lessons[last.lesson]["course_id"]
-            course_keys = [key for key, card in lessons.items() if card["course_id"] == course_id]
-            pos = course_keys.index(last.lesson)
-            # Continue forward in this course, then revisit any skipped lessons.
-            candidates = course_keys[pos + 1:] + course_keys[:pos] + [
-                key for key, card in lessons.items()
-                if card["school_id"] == school.id and card["course_id"] != course_id
-            ]
-            next_key = next((key for key in candidates if lessons[key]["phase"] != "done"), None)
-        else:
-            authored = [course for _, course in entries if course.lessons]
-            if authored:
-                course = next((course for course in authored if course.id == school.start), authored[0])
-                starter = f"{course.id}/{course.start}"
-                next_key = starter if starter in lessons else f"{course.id}/{course.lessons[0].id}"
+        # Finish the current course, then its path. An elective is opt-in:
+        # after it, return to unfinished main work rather than another elective.
+        keys = {course.id: [f"{course.id}/{lesson.id}" for lesson in course.lessons]
+                for _, course in entries if course.lessons}
+        current_path, main_path = [], []
+        for index, (_, group) in enumerate(school.paths):
+            ids = [entry.id for entry in group if entry.id in keys]
+            # Each path has its own bookmark. An elective must not erase
+            # where the learner stopped in the main sequence.
+            bookmark = max(
+                (latest[key] for course_id in ids for key in keys[course_id] if key in latest),
+                key=_order, default=None,
+            )
+            if bookmark is not None and bookmark is last:
+                target = current_path
+            else:
+                target = main_path if index == 0 else electives
+            active = lessons[bookmark.lesson]["course_id"] if bookmark else school.start
+            if active in ids:
+                pos = ids.index(active)
+                ids = ids[pos:] + ids[:pos]
+                if bookmark:
+                    current = keys[active]
+                    start = current.index(bookmark.lesson)
+                    keys[active] = current[start:] + current[:start]
+            for course_id in ids:
+                target.extend(keys[course_id])
+        candidates = current_path + main_path
+        queue.extend(candidates)
+        next_key = next((key for key in candidates if lessons[key]["phase"] != "done"), None)
 
         next_lesson = None
         if next_key is not None:
             card = lessons[next_key]
             next_lesson = {field: card[field] for field in fields}
             next_lesson["next_action"] = (
-                last.next_action if last and last.lesson == next_key else card["objective"]
+                latest[next_key].next_action if next_key in latest else card["objective"]
             )
         schools.append({
             "id": school.id, "title": school.title, "last_session_date": local_date(last),
@@ -534,5 +548,6 @@ def project_learning(
     }
     return {
         "schools": schools, "courses": courses, "lessons": lessons,
+        **({"queue": queue + electives} if any(s.courses and s.courses[0].path for s in school_entries) else {}),
         "today": today.isoformat(), "activity": activity,
     }

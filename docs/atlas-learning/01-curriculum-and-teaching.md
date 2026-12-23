@@ -4,34 +4,49 @@
 
 ## Deliver learner-owned sources
 
-- [ ] `learning/profile.md`: math degree; six years in Python, pipelines, recommenders, model training and experiment interpretation; technical/data leadership. Prefer concise notation and experiments. Assume basic ML fluency; diagnose independent systems/PyTorch fluency with tasks. Time is variable. Protect game AI as shared, playful exploration. Keep private context out of published content.
+- [ ] `learning/profile.md`: math degree; six years in Python, pipelines, recommenders, model training and experiment interpretation; technical/data leadership. Prefer concise notation and experiments. Assume basic ML fluency; diagnose independent systems/PyTorch fluency with tasks. Time is variable. Keep private context out of published content.
 - [ ] `learning/pedagogy.md`: combine the learning philosophy and tutor contract below. Put a short pointer in `AGENTS.md` for learning requests only. Distinguish “teach me” from “implement the platform.” Avoid a separate agent or integration for each mode.
 - [ ] `curriculum.yaml`: four ordered schools, each with a one-line purpose and an ordered list of course outlines. An outline holds a stable slug, display code, title and motivating question. Once developed, replace the outline with the course reference; the authored manifest then owns its title, objectives and lesson order. See plan 2.
 - [ ] Author the four starter course manifests as plain readable YAML using plan 2's contract, plus one fully worked learning note per school. Coordinate parser support in plan 2 before running the integrated build. Use broad folders for new notes only; leave existing files in place. Curate verified editions/chapters in `references.bib` and cite them with Pandoc keys. Give one essential reading per first lesson and at most one extension.
 - [ ] Before the session log exists, the learner can leave a next question in a scratch dump. After plan 3, the session log is the journal. No parallel status document.
 
-## Syllabus map
+## Follow one question through each school
+
+`curriculum.yaml` owns the order. A school starts with a single path, not
+a choice between all its courses. Other paths are independent investigations.
+
+| School | Main path | What to carry forward |
+|---|---|---|
+| Machine Intelligence | ML101 → ML102 → ML103 → ML206 → ML301 | Keep `cad` and its token IDs fixed. Replace the lookup with a decoder, check cached logits, then test a latency prediction. |
+| Computer Systems | SYS101 | Take the service demand from one count request into a replica budget. |
+| Agentic Systems | AG101 → AG103 → AG102 → AG104 → AG201 → AG301 | Replay the same incorrect count and compare policies against the same verifier. |
+| Deep Reinforcement Learning | RL101 → RL102 → RL201 | Compare return at fixed interaction cost. Replace two actions with a torque, then hide velocity. |
+
+Have the learner explain one result before moving on. When entering mid-path,
+use the small example in that lesson rather than requiring earlier coursework.
+
+## Source coverage
 
 Use the following stable labels. Prior conversations used conflicting SYS101/SYS105 labels; adopt **SYS101 Performance Engineering**. Numbers aid lookup. No automatic prerequisites based on numbers.
 
 | School | Courses to outline now, author progressively |
 |---|---|
 | Computer Systems | SYS101 Performance Engineering; 102 Computer Architecture; 103 Operating Systems; 104 Python Runtime and Concurrency; 105 Networking; 201 Database Internals; 202 Distributed Systems; 203 Streaming and Data Pipelines; 204 Applied Security and Tenant Isolation; 205 Reliability and Capacity Planning |
-| Machine Intelligence | ML101 Neural Computation and PyTorch; 102 Transformer Architecture; 103 Autoregressive Inference; 104 Modern Architectures; 105 Training Dynamics; 201 Small-Scale Pretraining; 202 SFT, LoRA and QLoRA; 203 Distillation; 204 Preference Learning and RL; 205 GPU Computing; 206 Inference Engines; 207 Distributed ML; 301 Model Research |
+| Machine Intelligence | NPFL129 diagnostics (ML100), NPFL138 neural training and applications (ML101, 106–108), [CS336 assignments](../../notes/ml/cs336-assignment-guide.qmd) and a standalone inference engine (ML103, 206). Extend with ML104–105, 203 and 301. |
 | Agentic Systems | AG101 Execution Models and Evaluation; 102 Context Engineering; 103 Tools and Environments; 104 Memory and Skills; 201 Specialized Harnesses; 202 Planning and Test-Time Compute; 203 Multi-Agent Coordination; 204 Durable Execution; 301 Evaluation Science; 302 Automated Harness Optimization; 303 Self-Improving Agents; 304 Trajectory Learning. Keep open-ended research questions in the school overview. |
-| Game AI & RL | AI101 Classical Game AI; 102 Search and Planning; 103 Sequential Decisions; 201 Tabular RL; 202 Deep RL; 203 Multi-Agent Learning; 204 Artificial Life |
+| Deep Reinforcement Learning | NPFL139: RL101 Deep Q-Learning and Policy Gradients; RL102 Continuous Control; RL201 Memory and World Models. Connect verifiable rewards to ML204. |
 
-Mathematics is shared. Link to a concept when it first matters: variance → attention; queues → serving; KL → distillation; Bellman recursion → game AI and agent training. Use a short just-in-time exercise for missing background, not an entire prerequisite school.
+Mathematics is shared. Link to a concept when it first matters: variance → attention; queues → serving; KL → distillation; Bellman recursion → neural value estimates. Use a short just-in-time exercise for missing background, not an entire prerequisite school.
 
-## First four courses
+## Starting points
 
 For each course, include a practical motivation, independently assessable objectives, an ordered path with a question and a finish condition for each lesson, an experiment and an unfamiliar transfer task. Future lessons can be meaningful prompts without linked files. Add resources only when they exist. Do not generate final student answers or fabricate findings.
 
 ### ML101 · Neural Computation and PyTorch — recommended first session
 
 Predict the shifted targets, scored positions and changed weight rows in a
-single CPU training step. Stanford CS 312 experiments then continue through
-ML102, ML105, ML104 and ML201; A7 belongs to the optional Deep RL path.
+single CPU training step. Stanford CS 312 experiments are optional extensions
+in ML102, ML105, ML104, ML201 and RL101, not prerequisites.
 
 ### ML102 · Transformer Architecture
 
@@ -49,9 +64,9 @@ Path: observations and actions → minimal loop → action validation → termin
 
 Give AG201 and AG303 particularly concrete outlines: design a data-science harness with typed dataset tools, bounded execution and statistical checks; then improve one component from failure traces. Freeze the model and budget; compare against a baseline on unseen tasks. Distinguish prompt, memory, tool, harness and weight changes. Reuse this later for ML203/AG304 trajectory distillation. Never use the held-out split to pick changes.
 
-### AI101 · Classical Game AI
+### RL101 · Deep Q-Learning and Policy Gradients
 
-Path: seek → arrive → flee → obstacles → finite states → utility scoring → emergent behavior. First note: `notes/game-ai/seek-and-arrive.qmd`. Move a dot toward food; predict overshoot and add a slowing radius. Compare two trajectories on a simple plot. Optional shared activity: let the child place food or choose the rule, then predict what happens. No quizzes required. Reading: Reynolds, *Steering Behaviors for Autonomous Characters*.
+Predict the effect of one fixed-target update at three states in `notes/ml/one-neural-td-update.qmd`. Compare replay, Double DQN and distributional returns, then move to actor–critic and PPO. Use control tasks rather than game programming.
 
 ## Tutor contract
 

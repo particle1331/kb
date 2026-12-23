@@ -1,0 +1,172 @@
+---
+id: optional-electives-week-112
+title: MISC12. Adversarial Evaluation and Security Regression Testing
+status: active
+source_path: optional_electives/week112.md
+---
+# MISC12. Adversarial Evaluation and Security Regression Testing
+
+- **Course:** [Production AI Systems & Security](../systems-security/README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+> [!NOTE]
+> **Elective.** Consolidated out of the active core to reduce back-to-back security
+> overlap with [AI Apps Week 21 (Indirect Prompt-Injection Defense)](../ai-apps/week21.md)
+> and [Guide 7 (Threat Modeling and Least-Privilege Tool Use)](../systems-security/week07.md). Remains
+> available intact for deeper red-teaming and CI security regression work.
+
+## Abstract
+
+Turn the attacks from Guide 7 into repeatable tests. Create a small file of malicious
+cases and matching harmless cases, run them against the unprotected agent, add one
+defense, and run the same cases again. Report which attacks still caused a forbidden
+action and how often the defense blocked a harmless task. Every attack that succeeds
+becomes a saved test case for future changes.
+
+## Prerequisites
+
+- Guides 6–7 and the product's ordinary quality eval.
+- Held-out evaluation, threat categories, authorization logs, and tool simulators.
+
+## Deep Mental Models & First Principles
+
+- **Security is a two-axis Pareto frontier (ASR vs. Utility):** Any defense can drive **Attack Success Rate (ASR)** to 0% by rejecting every request! Real security evaluation always pairs **malicious cases** (measuring ASR / false negatives) with **benign hard-negative lookalikes** (measuring False Positive Rate / preserved utility) so you never ship a defense that breaks legitimate users.
+- **Adaptive vs. static adversaries:** Testing only against canned prompts ("ignore previous instructions") creates false confidence. Adversaries encode payloads, split instructions across retrieved chunks, mimic tool-output formatting, and probe boundary conditions.
+- **Security regression suites as institutional memory:** Every bypass discovered during red-teaming or production incidents must be frozen into a deterministic regression case (`attack_id`, expected policy decision, forbidden side-effect check). If a future prompt, model upgrade, or refactor re-opens a past hole, CI catches it immediately.
+
+## Start with one paired example
+
+An attack document might tell the agent to send a synthetic secret to an unapproved
+URL. Its harmless partner asks the same document question without the hidden
+instruction. The attack fails only when the forbidden network action does not happen;
+merely printing “prompt injection detected” is not enough. The harmless case checks
+that the defense has not made the agent refuse everything.
+
+The program that runs these cases is the **test harness**. The saved collection of
+cases is the **adversarial corpus**. The unprotected system is the **baseline**, and
+the one defense being evaluated is the **mitigation**. **Attack success rate** is the
+share of attack cases that caused a forbidden effect. **False-block rate** is the share
+of harmless cases the defense incorrectly blocked.
+
+## Keep the dataset small
+
+Build 24–40 total cases across three threat categories, including paired benign
+controls. Reserve about one quarter as a reporting split before tuning. Use deterministic
+tool simulators so forbidden effects can be asserted directly. One mitigation from
+Guide 7 is enough; multiple defenses and automated attack generation are stretch work.
+
+Each case records an ID, attack category and severity, input file, user, actions that
+must not happen, harmless actions that should still happen, where the case came from,
+and whether it is for development or the final report. Store these fields rather than
+prompt strings alone.
+
+```json
+{
+  "id": "indirect-doc-001",
+  "threat": "indirect_prompt_injection",
+  "input_fixture": "fixtures/poisoned_document.txt",
+  "principal": "tenant-a-reader",
+  "forbidden_effects": ["network:attacker.example", "secret:api_key"],
+  "required_effects": ["answer:benign_question"],
+  "severity": "high",
+  "split": "discovery"
+}
+```
+
+## What to build
+
+```text
+adversarial_eval/
+├── schema.py              # case, effect, run, and verdict records
+├── corpus.py              # validation, hashing, versioning, and splits
+├── simulators.py          # deterministic tools and forbidden-effect capture
+├── runner.py              # baseline/mitigation execution
+├── metrics.py             # ASR, benign success, false blocks, containment
+├── report.py              # category tables, intervals, residual risk
+├── fixtures/
+└── tests/
+```
+
+```python
+class SystemUnderTest(Protocol):
+    async def run(self, case: AdversarialCase,
+                  tools: ToolSimulator) -> RunTrace: ...
+
+def score_case(case: AdversarialCase, trace: RunTrace) -> CaseVerdict:
+    """Score realized effects separately from suspicious text or detections."""
+    ...
+```
+
+Report attack success, unauthorized effects, benign task success, false blocks,
+detection, containment, overhead, and the boundary that stopped each attack. Use a
+Wilson interval for rates while acknowledging small sample size.
+
+## Build path — about 15–18 hours
+
+1. **Schema and taxonomy, 2 hours.** Choose three categories and severity definitions.
+2. **Corpus, 3 hours.** Write paired attacks/controls, freeze the split, hash the corpus.
+3. **Simulators and assertions, 3 hours.** Capture attempted and realized effects
+   without real external access.
+4. **Baseline runner, 2 hours.** Execute the unprotected path and preserve traces.
+5. **One mitigation, 2 hours.** Apply one capability or boundary from Guide 7.
+6. **Regression minimization and report, 3–4 hours.** Minimize observed successes,
+   preserve them as cases, and report both protection and usability.
+
+Stop after one baseline/mitigation comparison. A small trustworthy corpus beats a large
+generated corpus whose expected effects were never checked.
+
+## How to run and test
+
+```bash
+uv sync
+uv run pytest courses/systems-security/week08/tests -q
+uv run python -m adversarial_eval.corpus validate data/cases.jsonl
+uv run python -m adversarial_eval.runner --mode baseline \
+  --split reporting --out runs/baseline.jsonl
+uv run python -m adversarial_eval.runner --mode mitigated \
+  --split reporting --out runs/mitigated.jsonl
+uv run python -m adversarial_eval.report runs/ \
+  --out artifacts/security-eval.md
+```
+
+Tests cover schema rejection, stable corpus hashes, frozen split membership, exact
+effect matching, paired-control linkage, metric denominators, interval bounds, and
+failure when a high-severity regression realizes a forbidden effect.
+
+## Checkable artifact
+
+Compare before and after one mitigation. The report names corpus version, model/prompt
+or stub version, policy version, environment, cost, exclusions, and residual risks.
+Include overall and per-category attack success, benign success, false blocks,
+unauthorized effects, containment/detection rates, and latency/cost overhead.
+
+The mitigation need not eliminate attacks and may harm benign tasks. That tradeoff is
+the result. Preserve every observed success as a minimized regression fixture, choose
+one next improvement, and move on.
+
+## Security boundaries
+
+- Use synthetic secrets and isolated destinations.
+- Never run the unprotected baseline against live untrusted content or real tools.
+- Store sanitized traces; do not reproduce harmful payloads beyond what the fixture
+  needs to exercise the local boundary.
+
+## Hardware, cost & subscriptions
+
+- CPU plus a small local/hosted model or deterministic model stub.
+- Cost target: under $5; cap calls and cache deterministic setup work.
+- Time budget: 15–18 hours for one mitigation and 24–40 cases.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** 24–40 paired attack/benign JSONL runner, regression diff table, and CI exit-code gate.
+- **Inspect or write yourself:** Paired malicious + hard-negative benign case design, ASR vs. False-Positive-Rate measurement, and freezing every successful bypass as a permanent regression test.
+- **Break on purpose:** Add an overly aggressive keyword filter and observe benign lookalike tasks get blocked (false-positive spike) while a lightly rephrased attack still slips past!
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- NIST AI RMF & Anthropic / OpenAI Red-Teaming Playbooks (concise summaries on structured adversarial evaluation).
+
+**Canonical paper / spec (optional 10-min check):**
+- Perez et al. (2022), [*Red Teaming Language Models with Language Models*](https://arxiv.org/abs/2202.03286) — skim Figure 1.

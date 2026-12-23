@@ -1,0 +1,242 @@
+---
+id: systems-security-week-09
+title: SS09. Reliability Game Day
+status: active
+source_path: systems-security/week09.md
+---
+# SS09. Reliability Game Day
+
+- **Course:** [Production AI Systems & Security](README.md)
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Run a supplied disposable application and deliberately cause three known failures: stop a
+worker during a job, make a dependency too slow, and release an incompatible API response.
+Use short recovery instructions written before the exercise, verify application behavior
+and stored data after each repair, then improve one weak instruction or control and repeat
+one failure.
+
+The fixture contains an API, PostgreSQL database, job worker, and fake model service. It
+uses synthetic data and local Docker Compose, so the exercise does not depend on a portfolio
+application or a system assembled across previous labs.
+
+## Prerequisites and scope
+
+- Returning to a previous version from [Guide 1](week01.md).
+- Worker recovery and repeated-delivery concepts from [Guide 2](week02.md).
+- Backup and restoration checks from [Guide 12](week12.md).
+- Reading traces, metrics, and logs from [Guide 14](week14.md).
+
+The three failure mechanisms and healthy checks are supplied. You write recovery pages,
+run the exercise, improve one thing, and record evidence. Random undisclosed faults,
+production incident command, disaster recovery across regions, and a broad chaos-engineering
+platform are outside the core.
+
+## Deep Mental Models & First Principles
+
+- **Untested recovery plans are fiction:** Runbooks written once and filed away rot silently as configs, ports, credentials, and schemas evolve. A **Game Day** (controlled fault injection) tests both the *system's* resilience and the *operator's* ability to diagnose and recover under realistic failure conditions.
+- **Failure modes compound along dependencies:** A slow model dependency rarely fails cleanly on its own — without strict **timeouts**, **bounded concurrency**, and **circuit breakers**, slow upstream calls tie up every API worker and PostgreSQL connection until the *entire* application collapses (cascading failure).
+- **Mean Time to Detect (MTTD) + Mean Time to Recover (MTTR):** Availability is $rac{	ext{MTBF}}{	ext{MTBF} + 	ext{MTTR}}$. Because failures are inevitable in distributed AI services, cutting MTTR from 45 minutes to 3 minutes via clear telemetry, rehearsed runbooks, and fast rollback delivers far higher real reliability than chasing mythical zero-bug perfection.
+
+## Establish healthy behavior first
+
+Start the fixture and run one command that checks:
+
+- a normal API question returns the expected response shape;
+- one accepted background job produces exactly one lasting database effect;
+- seeded rows and their content hashes remain present;
+- the fake model's healthy response begins within the stated two-second target.
+
+Record the image digests, database fixture hash, API schema version, and check output. Do
+not inject a failure until this baseline passes and the cleanup command has been tested.
+
+A **game day** is a planned practice session that causes bounded failures in a disposable
+environment. A **runbook** is the short recovery instruction used during that session. The
+goal is to find unclear system behavior and unclear instructions, not to perform a flawless
+drill.
+
+## Use three bounded failures
+
+### Worker stopped during lasting work
+
+Pause the worker after it accepts a job but before or just after the database effect. The
+fixture exposes a synchronization point so timing is repeatable. Restart the worker and
+check whether the job disappears, repeats its lasting effect, completes once, or reaches a
+documented final failure state.
+
+### Slow model dependency
+
+Configure the fake model to respond after three seconds. Observe the API timeout, whether
+the dependency call is cancelled, whether a queue grows, and how a normal request behaves
+after the delay is removed. A client timeout alone does not prove server work stopped.
+
+### Incompatible API release
+
+Release a candidate that renames the required `answer` field to `text`. Use the supplied
+behavior test to detect the mismatch and return the proxy to the recorded previous version.
+Verify both the response shape and stored data afterward.
+
+Every failure switch has `enable`, `status`, and `undo` operations, a maximum duration, and
+a check that refuses any target except `local-staging`.
+
+## Write one-screen recovery pages
+
+Before the exercise, write one page per failure answering:
+
+1. What symptom should be visible?
+2. Which two observations should be checked first?
+3. What action repairs or contains the problem?
+4. How are the user path and stored data verified afterward?
+5. How is the injected condition removed?
+
+Use ordinary commands and expected outputs. “Check the logs” is incomplete; name the
+service, event, and request or job identifier to look for. Test each page once while setup
+is visible, then freeze it for the game-day run.
+
+## Project shape and incomplete interfaces
+
+```text
+week09/
+├── pyproject.toml
+├── fixture/
+│   ├── api.py
+│   ├── worker.py
+│   ├── fake_model.py
+│   └── schema.py
+├── game_day/
+│   ├── config.py
+│   ├── failures.py
+│   ├── health.py
+│   ├── exercise.py
+│   ├── timeline.py
+│   └── cli.py
+├── runbooks/
+├── deploy/
+│   └── compose.yml
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass(frozen=True)
+class HealthResult:
+    passed: bool
+    checks: dict[str, bool]
+    details: dict[str, str]
+
+class Failure(Protocol):
+    name: str
+    def enable(self, target: str) -> None: ...
+    def status(self, target: str) -> dict: ...
+    def undo(self, target: str) -> None: ...
+
+def check_health(base_url: str, expected_fixture_hash: str) -> HealthResult: ...
+```
+
+Failure code changes only fixture controls. Recovery code follows normal service, release,
+and data interfaces. This separation prevents the repair from silently deleting evidence
+or bypassing the behavior being tested.
+
+## Run the exercise
+
+Use a fixed seed to shuffle the three failure names and reveal them one at a time. The cause
+is known after reveal; this lesson practises recovery rather than unknown-fault diagnosis.
+
+For each failure:
+
+1. record its start time and identifier;
+2. enable it and use the application until the symptom appears;
+3. record the first useful observation;
+4. follow the frozen recovery page without editing it;
+5. run the complete health and data check;
+6. undo the injected condition and verify cleanup;
+7. save the trace, relevant bounded logs, and timeline row.
+
+Stop the exercise if a control targets anything outside `local-staging`, the verified backup
+is unavailable, fixture hashes differ unexpectedly, or cleanup fails.
+
+## Record recovery evidence
+
+The report includes this table:
+
+| Failure | First useful signal | Time to notice | Time to verified recovery | User impact | Data check |
+|---|---|---:|---:|---|---|
+| Worker stopped | … | … | … | … | pass/fail |
+| Dependency slow | … | … | … | … | pass/fail |
+| Incompatible release | … | … | … | … | pass/fail |
+
+Times are observations rather than pass thresholds. Also record jobs lost or repeated,
+requests left running after timeout, the final active release digest, and any data written
+after the backup that would not appear in a restore.
+
+Choose one weakness supported by the evidence: for example, a missing job-state check, an
+unclear log field, a dependency cancellation gap, or a hard-to-find previous image digest.
+Make one bounded change and repeat only the related failure. Compare the two attempts without
+claiming the change generally improves all incidents.
+
+## Failure-focused tests
+
+Test refusal of non-staging targets, maximum failure duration, idempotent `undo`, cleanup
+after an interrupted exercise, detection of each failure by the health command, job-effect
+counting, response-schema validation, data hashes, and restoration into a separate database.
+
+One integration test enables and undoes each failure in turn. It must leave the fixture
+healthy and all seeded rows intact. Keep failure controls unavailable from the application
+API.
+
+## Build sequence — 16 hours
+
+1. **Fixture and baseline, 3 hours.** Start the supplied services, verify behavior and data,
+   and test cleanup and restoration.
+2. **Recovery pages, 3 hours.** Write and dry-run the three one-screen instructions.
+3. **Game day, 3 hours.** Run the shuffled failures, preserve timelines, and verify recovery.
+4. **Evidence review, 2 hours.** Reconcile jobs, requests, releases, and stored data.
+5. **One improvement and repeat, 3 hours.** Repair one observed weakness and rerun its
+   related failure.
+6. **Report, 2 hours.** Compare attempts and record remaining limits.
+
+## Commands and artifact
+
+```bash
+uv sync
+docker compose -f deploy/compose.yml up -d
+uv run pytest tests -q
+uv run python -m game_day.cli baseline --target local-staging --out artifacts/baseline.json
+uv run python -m game_day.cli exercise --target local-staging --seed 100 --out artifacts/first-run
+uv run python -m game_day.cli repeat --target local-staging --failure selected --out artifacts/repeat-run
+uv run python -m game_day.cli report --runs artifacts --out artifacts/report.md
+docker compose -f deploy/compose.yml down
+```
+
+The report contains the baseline identity, frozen recovery pages, timeline, health/data
+checks, bounded logs and traces, first/repeat comparison, cleanup result, and at least one
+limitation.
+
+## Hardware, cost, and safety
+
+A laptop running Docker Compose is sufficient, and the fake model keeps cost at $0. Use
+only synthetic data in the disposable fixture. Keep backups outside disrupted volumes,
+give every failure a maximum duration and explicit undo, and verify no fixture containers
+remain after cleanup.
+
+Hosted incident tooling, Kubernetes fault injection, and additional failures are optional.
+The core stops after the three local failures and one measured repeat.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Disposable Docker Compose app, fault-injection scripts, and incident timeline log.
+- **Inspect or write yourself:** Pre-written concise **recovery runbooks** (written *before* breaking things!), post-recovery data-integrity verification, and tightening one weak control/instruction + re-running the fault.
+- **Break on purpose:** Attempt to recover from a stalled dependency without timeouts/circuit-breakers — observe cascading worker exhaustion, then add bounded timeouts and verify fast recovery on the repeat fault.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Google SRE Book, [*Managing Incidents*](https://sre.google/sre-book/managing-incidents/) & [*Testing for Reliability*](https://sre.google/sre-book/testing-reliability/).
+- Principles of Chaos Engineering ([principlesofchaos.org](https://principlesofchaos.org/)).
+
+**Canonical paper / spec (optional 10-min check):**
+- Allspaw / Etsy *Blameless Postmortems* — short, foundational guide to turning game-day failures into durable system fixes.

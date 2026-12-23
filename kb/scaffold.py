@@ -275,7 +275,7 @@ def create_project(
         milestones = project_dir / "milestones"
         milestones.mkdir(parents=True)
         manifest = {
-            "id": project_id, "title": resolved_title, "summary": resolved_summary, "status": "idea",
+            "id": project_id, "title": resolved_title, "summary": resolved_summary, "status": "idea", "featured": False,
             **({"language": language.strip()} if language is not None else {}),
             "presentation": {"entry": "report.qmd"},
             "test": False,
@@ -325,6 +325,7 @@ def create_project(
         f"title: {resolved_title}\n"
         f"summary: {resolved_summary}\n"
         "status: active\n"
+        "featured: false\n"
         "tags: []\n"
         "notes: []\n"
         "references: []\n\n"

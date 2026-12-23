@@ -1,0 +1,336 @@
+---
+id: foundations-week-04
+title: F04. Naive vs. KV-Cached Decoding
+status: active
+source_path: foundations/week04.md
+---
+# F04. Naive vs. KV-Cached Decoding
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** A — Transformer Mechanics
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## Abstract
+
+Autoregressive decoding is quadratic in sequence length if every step recomputes
+the key/value projections for all prior tokens — and knowing where the fix lives
+in memory, not just its name, is the entry point to every later inference
+optimization. This week you implement both a naive recompute-everything decoding
+loop and a KV-cached loop for a small open model, benchmarking latency and peak
+memory as sequence length grows. The resulting plots make the $O(n^2)$-versus-$O(n)$
+divergence directly visible, including the crossover length at which caching
+starts to matter. Everything in the inference-internals arc that follows (continuous
+batching, quantization, speculative decoding) assumes hands-on familiarity with
+this cache, not just the term.
+
+## Prerequisites
+
+- **Week 2 (The Full Transformer Block)** — conceptually. You need a working
+  decoder-only model with a residual stream and per-layer self-attention to decode
+  from. Reuse your own Week 2 model *or* load any small open checkpoint
+  (`gpt2`, `distilgpt2`, or a ≤1–2B instruct model). Re-derive the forward pass;
+  don't import Week 2's files.
+- **Week 1 (Attention)** — conceptually. You must be comfortable with the shapes of
+  the query/key/value projections and how the causal mask makes token $t$ attend
+  only to positions $\le t$. The cache is literally "the $K$ and $V$ rows for
+  positions $< t$, saved so you never recompute them."
+- **Software**: PyTorch tensor ops, Python packaging/venv, basic profiling
+  (`time.perf_counter`, `torch.cuda.max_memory_allocated`). No Docker this week.
+
+## The core idea
+
+A decoder-only transformer generates one token at a time. To produce token $t$,
+every attention layer needs the keys and values of *all* previous positions
+$0 \dots t-1$ plus the current one. The naive loop re-runs the whole model on the
+growing prefix each step, so at step $t$ it recomputes $K,V$ for all $t$ positions
+it already computed on previous steps.
+
+### Why naive decoding is quadratic
+
+Let $d$ be the model width and assume generating $n$ tokens. At step $t$ the naive
+loop does attention work proportional to the prefix length $t$ (projecting and
+attending over $t$ positions). Summing over all steps:
+
+$$
+\text{total work}_\text{naive} \;\propto\; \sum_{t=1}^{n} t \;=\; \frac{n(n+1)}{2} \;=\; O(n^2).
+$$
+
+Per token the cost *grows* with how much has already been generated — latency per
+step creeps upward as the sequence lengthens.
+
+### Why the KV cache makes it linear
+
+The key observation: for a causal model, the key and value vectors at position $i$
+depend only on the hidden state at position $i$, which never changes once produced.
+So once you have computed $k_i, v_i$ you can store them and reuse them at every
+future step. With the cache, step $t$ only computes $K,V$ for the *single* new
+token and attends it against the $t$ cached rows:
+
+$$
+\text{total work}_\text{cached} \;\propto\; \sum_{t=1}^{n} 1 \;=\; O(n)
+$$
+
+for the projection work, with attention itself contributing the unavoidable
+$O(n^2)$ dot-products but *without* recomputing projections. In practice the
+projection + MLP recompute is what dominates the naive loop, so the wall-clock
+curve you measure bends from quadratic toward linear.
+
+There is a memory cost in exchange. The cache stores, per layer, a key and value
+tensor of shape roughly
+
+$$
+[\,L,\ 2,\ H,\ n,\ d_\text{head}\,]
+$$
+
+where $L$ = layers, $H$ = heads, $n$ = current length, $d_\text{head} = d/H$.
+Cache size grows **linearly** in $n$ — the crossover you'll measure is exactly this
+trade: naive spends compute to save memory, cached spends memory to save compute.
+
+### Where the cache lives
+
+The cache is not a global — it is threaded through the forward pass. Each attention
+layer receives its slice of past keys/values, concatenates the new token's $k,v$,
+and writes the extended slice back. Getting this plumbing right (per-layer, per-head,
+correctly positioned) is the actual engineering of the week.
+
+## What you're building
+
+A small, importable library with two interchangeable decode functions over the same
+model and sampler, plus a benchmark harness that produces the artifact. Suggested
+layout (you create every file — nothing is provided):
+
+```
+week04-kv-cache/
+├── README.md
+├── pyproject.toml
+├── src/
+│   └── kvdecode/
+│       ├── __init__.py
+│       ├── model.py         # load/adapt a small decoder-only model; expose per-layer attn hook points
+│       ├── cache.py         # KVCache dataclass + append/slice logic
+│       ├── decode.py        # decode_naive(...) and decode_cached(...), shared sampler
+│       ├── sampling.py      # greedy + temperature/top-k sampler (deterministic under a seed)
+│       └── bench.py         # sweep over sequence length, record latency + peak memory
+├── scripts/
+│   └── run_bench.py         # CLI entry: emits results.json + plots
+├── tests/
+│   ├── test_parity.py       # naive and cached produce identical token ids
+│   └── test_cache_shapes.py # cache tensors have expected shapes as n grows
+└── results/
+    ├── results.json
+    └── latency_vs_length.png
+```
+
+### Key stub interfaces
+
+Fill in the `...` / `# TODO` bodies yourself. These are contracts, not solutions.
+
+```python
+# cache.py
+from dataclasses import dataclass, field
+import torch
+
+@dataclass
+class LayerKV:
+    """Cached keys/values for one attention layer: shape [B, H, T, d_head]."""
+    k: torch.Tensor
+    v: torch.Tensor
+
+    def append(self, k_new: torch.Tensor, v_new: torch.Tensor) -> "LayerKV":
+        """Concatenate the new token's k/v along the time axis and return the extended slice."""
+        ...  # TODO: cat on dim=-2, return new LayerKV (or mutate in place — pick one and be consistent)
+
+@dataclass
+class KVCache:
+    """One LayerKV per transformer layer. Starts empty; grows by one position per step."""
+    layers: list[LayerKV | None] = field(default_factory=list)
+
+    @property
+    def seq_len(self) -> int:
+        """Current cached length T (0 if empty)."""
+        ...
+
+    def reset(self) -> None:
+        ...  # TODO: clear all layers
+```
+
+```python
+# decode.py
+import torch
+
+@torch.no_grad()
+def decode_naive(model, input_ids: torch.Tensor, max_new_tokens: int, sampler) -> torch.Tensor:
+    """Recompute-everything loop.
+
+    Each step: run the FULL model on the entire running sequence, take the last-position
+    logits, sample the next token, append it, repeat. No cache is kept between steps.
+    Returns the full sequence including the prompt.
+    """
+    ...  # TODO: for _ in range(max_new_tokens): logits = model(seq); next = sampler(logits[:, -1]); seq = cat(seq, next)
+
+@torch.no_grad()
+def decode_cached(model, input_ids: torch.Tensor, max_new_tokens: int, sampler) -> torch.Tensor:
+    """KV-cached loop.
+
+    Prefill: one forward pass over the whole prompt, populating a KVCache.
+    Decode: each step feeds ONLY the single newest token, passing the cache so each
+    attention layer appends its new k/v and attends against the cached prefix.
+    Must return token ids identical to decode_naive under the same seed/sampler.
+    """
+    ...  # TODO: cache = KVCache(); prefill; then step-by-step with 1 token + cache
+```
+
+```python
+# sampling.py
+import torch
+
+def make_sampler(mode: str = "greedy", *, temperature: float = 1.0,
+                 top_k: int | None = None, seed: int | None = None):
+    """Return a callable sampler(logits[B, vocab]) -> next_ids[B, 1].
+
+    Greedy mode must be fully deterministic so the parity test can assert exact
+    equality between the naive and cached loops.
+    """
+    ...  # TODO
+```
+
+```python
+# bench.py
+from dataclasses import dataclass
+
+@dataclass
+class BenchPoint:
+    length: int           # total generated length n
+    method: str           # "naive" | "cached"
+    latency_s: float      # wall-clock to generate `length` new tokens
+    peak_mem_bytes: int   # torch.cuda.max_memory_allocated (or RSS proxy on CPU)
+    tokens_per_s: float
+
+def run_sweep(model, lengths: list[int], repeats: int = 3) -> list[BenchPoint]:
+    """For each length and each method, time generation and record peak memory.
+
+    Warm up once (kernels/allocator), reset peak-memory counters per run, take the
+    median of `repeats`. Return one BenchPoint per (length, method).
+    """
+    ...  # TODO
+```
+
+## How to build it (milestones)
+
+1. **Load a model you can see inside.** Wrap a small decoder-only checkpoint (or your
+   Week 2 model) so each attention layer exposes a hook point to (a) accept past
+   $K,V$ and (b) return its new $K,V$. If you use a stock HF model, you may lean on
+   its `past_key_values` interface for the *cached* path, but implement the naive
+   path yourself so the contrast is honest.
+2. **Naive loop first.** Get `decode_naive` producing sensible text. This is your
+   correctness oracle.
+3. **Cache plumbing.** Build `KVCache`/`LayerKV`, thread it through the forward pass,
+   implement `decode_cached`. Handle position ids correctly for the single-token
+   decode step (positions must continue from the cached length, not restart at 0).
+4. **Parity.** Make the two loops produce byte-identical token ids under greedy
+   sampling and a fixed seed. If they diverge, it's almost always positions or the
+   causal mask on the single-token step.
+5. **Benchmark harness.** Implement `run_sweep`, emit `results.json`, and plot.
+6. **Read the crossover off the plot.** Sweep lengths that straddle the crossover
+   (e.g. 8, 16, 32, 64, 128, 256, 512).
+
+## Checkable artifact — Benchmarks
+
+The deliverable that demonstrates the abstract's claim is a **latency-and-memory
+sweep** comparing the two loops.
+
+**Methodology**
+
+- Fix the prompt length and model; vary the number of generated tokens
+  $n \in \{8, 16, 32, 64, 128, 256, 512\}$ (extend if hardware allows).
+- For each $(n, \text{method})$: warm up once, reset the CUDA peak-memory counter
+  (`torch.cuda.reset_peak_memory_stats()`), generate, record wall-clock latency and
+  `torch.cuda.max_memory_allocated()`. On CPU, time only and use a process-RSS proxy
+  for memory (note the caveat). Take the median of ≥3 repeats.
+- Keep sampling identical across methods (greedy, fixed seed) so you're timing the
+  loop, not sampling variance.
+
+**Expected shape of the result**
+
+- **Latency vs. length**: naive curves *super-linearly* (fit it — a quadratic
+  $a n^2 + b n$ should fit the naive points noticeably better than a line; the
+  cached points should be close to linear). Report the fitted exponent or the
+  $R^2$ of each fit.
+- **Crossover length**: at small $n$ the cache's per-step overhead can make it
+  *slower*; report the $n^\*$ where cached latency drops below naive and stays there.
+- **Peak memory vs. length**: cached memory rises roughly linearly in $n$ (the cache
+  itself); naive stays flatter but pays it back in recompute time. State the
+  trade in one sentence backed by your numbers.
+
+A minimal results table to include in your repo's README:
+
+| n   | naive latency (s) | cached latency (s) | speedup | cached peak mem (MB) |
+| --- | ----------------- | ------------------ | ------- | -------------------- |
+| 32  | …                 | …                  | …×      | …                    |
+| 128 | …                 | …                  | …×      | …                    |
+| 512 | …                 | …                  | …×      | …                    |
+
+The one required plot: `latency_vs_length.png` with both methods, log-scaled axes,
+and the crossover annotated.
+
+## How to run and test
+
+```bash
+uv venv && source .venv/bin/activate    # or python -m venv
+uv pip install -e .
+python scripts/run_bench.py --model distilgpt2 --lengths 8,16,32,64,128,256,512
+pytest -q
+```
+
+Tests that must pass:
+
+- **`test_parity.py`** — `decode_naive` and `decode_cached` return identical token
+  ids for several prompts under greedy decoding + fixed seed. This is the single
+  most important test; a fast cache that changes outputs is a broken cache.
+- **`test_cache_shapes.py`** — after prefill of length $p$ then $s$ decode steps,
+  each `LayerKV.k`/`.v` has time dimension $p + s$ and the head/`d_head` dims match
+  the model config.
+
+**Security / hygiene note.** This week runs a local model and writes benchmark
+artifacts — no network service, no secrets. If you later load a checkpoint from an
+untrusted source, prefer `safetensors` over pickled weights (arbitrary-code-execution
+risk in `torch.load` of untrusted pickles). Don't commit large model weights or a
+`.env`; if you add any provider key later, use `.env.example` and keep `.env`
+git-ignored.
+
+## Stretch goals (optional)
+
+- Add **prefix reuse**: run the cached decode from a partially pre-filled cache and
+  confirm outputs still match — this is the seed of Week 5's prefix caching.
+- Plot **per-step latency** (not just total) to *see* naive's per-token cost climb
+  while cached stays flat.
+- Measure the effect of **dtype** (fp32 vs fp16) on both the crossover and the cache
+  memory footprint.
+
+## Hardware, cost & subscriptions
+
+- **Hardware**: a single consumer GPU (8 GB VRAM+) or a free/cheap cloud GPU
+  (Colab free tier, or a RunPod/Vast spot instance at ~\$0.20–\$0.40/hr) makes the
+  latency/memory curves clean and meaningful. CPU-only is fine for *correctness* and
+  the parity tests, but timing will be noisier and the memory story is weaker (no
+  `max_memory_allocated`; use an RSS proxy and note the caveat).
+- **Model**: small by design — `gpt2`/`distilgpt2` or any ≤1–2B open checkpoint. No
+  training this week, only inference.
+- **Cost**: **\$0** on local or free-tier GPU. No hosted LLM API is required. If you
+  rent a GPU purely for cleaner plots, budget a dollar or two of spot time.
+- **Subscriptions**: none. No Docker this week (that starts next arc).
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Model loading wrapper, timing/peak-memory profiler, and latency-vs-length plots.
+- **Inspect or write yourself:** `KVCache.update()` concatenation along sequence axis, single-token cached forward pass, and exact `position_ids` continuation (`cache_len` instead of `0`).
+- **Break on purpose:** Reset `position_ids` to `0` on each cached decode step (watch RoPE/position drift destroy parity with `decode_naive`!) and verify $O(n^2)$ vs. $O(n)$ divergence past the crossover length.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- Sebastian Raschka, [*Understanding and Coding the KV Cache in LLMs from Scratch*](https://magazine.sebastianraschka.com/p/coding-the-kv-cache-in-llms) — clean step-by-step code & diagrams.
+- Hugging Face Blog, *LLM Inference Optimization & KV Caching*.
+
+**Canonical paper / spec (optional 10-min check):**
+- Pope et al. (2023), [*Efficiently Scaling Transformer Inference*](https://arxiv.org/abs/2211.05102) — Section 2 (memory & bandwidth math of KV caching).

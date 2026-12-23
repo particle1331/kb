@@ -1,0 +1,13 @@
+id: sabbatical-retrospective
+title: Week 100 — Sabbatical & Retrospective
+description: Week 100 — Sabbatical & Retrospective
+status: active
+lessons:
+- id: week-100
+  title: Sabbatical and Retrospective
+  objective: '`RETROSPECTIVE.md` — 3 artifacts, 3 changed beliefs, 1 open edge & next sustained block'
+  abstract: '`RETROSPECTIVE.md` — 3 artifacts, 3 changed beliefs, 1 open edge & next sustained block'
+  resources: '`Design / Reading`'
+items:
+- ref: note:week-100-retrospective
+  lesson: week-100

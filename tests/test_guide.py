@@ -36,7 +36,7 @@ def test_guide_is_a_single_static_page_with_one_close_control() -> None:
     assert len(text.split()) <= 250
     for phrase in (
         "Home → Continue learning",
-        "Open curriculum for the full paths; the learning board",
+        "skim the abstracts, then open a lesson",
         "ML101 → One training step",
         "AI chat with this repository open",
         "Atlas is static",

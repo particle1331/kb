@@ -1,0 +1,277 @@
+---
+id: foundations-week-22
+title: F22. Instrumenting an LLM Request Path
+status: active
+source_path: foundations/week22.md
+---
+# F22. Instrumenting an LLM Request Path
+
+- **Course:** [Foundations of AI Engineering](README.md)
+- **Arc:** E — Full-Stack & Productionization
+- **Program:** [AI engineering in 100 weeks](../README.md)
+
+## What you will build
+
+Instrument a supplied document-question application so one request can be followed through
+validation, permission filtering, retrieval, prompt assembly, and a model call. Run four
+known workloads and use their traces, metrics, and correlated logs to explain where time,
+tokens, errors, and estimated model cost appear.
+
+The exercise teaches how telemetry represents behavior you already know. You will compare
+a healthy request with a deliberately slow retrieval, an oversized context, and a model
+error whose locations are disclosed in advance. Diagnosing an unfamiliar production
+failure is a later Systems exercise.
+
+## Prerequisites and scope
+
+- Python context managers, exceptions, concurrency, and monotonic timing from
+  [Guide 32](week32.md), or equivalent experience.
+- Familiarity with an application that calls retrieval and a model is useful, but the
+  lesson supplies a deterministic stand-in.
+
+Use the maintained OpenTelemetry Python libraries for trace and metric concepts. Export to
+an in-memory or local file sink for the core exercise; no collector, dashboard service,
+Docker setup, hosted model, or cloud account is required. The paths and commands below
+describe files you will create around the supplied fixture.
+
+## Observe one request first
+
+Run `ask("What is the Orbit launch month?", principal="alex")`. The fixture returns the
+answer from one public document through these named stages:
+
+```text
+request
+├── validate
+├── authorize
+├── retrieve
+├── assemble_prompt
+└── model.generate
+```
+
+A **trace** is the complete timed path for one request. Each timed operation inside it is a
+**span**. A span records a name, start and end times, status, attributes, and identifiers
+that connect it to its parent. A **metric** aggregates measurements across requests, such
+as a latency distribution or error count. A **log** records a discrete event and can carry
+the trace identifier so you can find the surrounding request.
+
+Instrument this request and print the span tree. The child durations need not sum exactly
+to the parent duration because application work may happen between spans. Sibling spans may
+also overlap when work runs concurrently.
+
+## Use a stable telemetry contract
+
+Define names and attributes before adding instrumentation. This lesson uses:
+
+| Span | Required attributes |
+|---|---|
+| `app.request` | route, outcome, synthetic principal ID |
+| `auth.filter` | candidate count, readable count, permission snapshot |
+| `retrieval.search` | requested $k$, returned count, index revision |
+| `prompt.assemble` | selected chunk count, estimated input tokens |
+| `model.generate` | model label, input/output tokens, response status |
+
+Do not store query text, document text, prompt text, access tokens, or group memberships in
+telemetry by default. Counts, stable synthetic identifiers, revisions, and bounded error
+categories answer this exercise's questions without copying sensitive content.
+
+Attribute names form a data contract. Keep them in one module, test their presence, and
+version deliberate changes. Avoid placing high-cardinality values such as full request IDs
+or arbitrary error messages in metric labels because each distinct value creates another
+time series. Request and trace IDs belong in traces and logs.
+
+## Preserve context across the call path
+
+The active trace and span identifiers are **context** that instrumentation carries through
+nested calls. A child span receives its parent from that active context rather than from a
+global variable shared by all requests. Run two requests concurrently and assert that each
+child attaches to the correct root.
+
+Record exceptions on the span where they occur, set an error status, and close every span
+in `finally` behavior. Instrumentation must not swallow the application's exception or
+change its return value. Turning telemetry off should leave application behavior unchanged.
+
+Create one structured log when the fixture model raises its known error. Include the trace
+ID, span ID, component, and bounded error category. Use those identifiers to join the log
+to the failed trace in the report.
+
+## Add measurements with explicit units
+
+Record durations in milliseconds, token counts as integers, and estimated cost in US
+dollars. For request $r$ using model label $m$, calculate the estimate from a checked-in,
+synthetic price table:
+
+$$
+\operatorname{cost}(r)=
+\frac{p^{\mathrm{in}}_m t^{\mathrm{in}}_r +
+p^{\mathrm{out}}_m t^{\mathrm{out}}_r}{10^6}.
+$$
+
+Here $t^{\mathrm{in}}_r$ and $t^{\mathrm{out}}_r$ are recorded token counts, while
+$p^{\mathrm{in}}_m$ and $p^{\mathrm{out}}_m$ are the fixture's prices per million tokens.
+Call the result an estimate, record the price-table version, and reject unknown model
+labels. Provider invoices may include cached tokens, batches, rounding, or other rules not
+represented by this exercise.
+
+Create these aggregates from completed requests:
+
+- request count by outcome;
+- request and stage latency distributions with count, median, and 95th percentile;
+- input and output token totals;
+- estimated cost by model label;
+- error count by bounded component and category.
+
+Percentiles describe the observed fixture only. With a small sample, do not present the
+95th percentile as a stable production service objective.
+
+## Project shape and incomplete interfaces
+
+```text
+week22/
+├── pyproject.toml
+├── observed_app/
+│   ├── app.py
+│   ├── fixtures.py
+│   └── faults.py
+├── telemetry_lab/
+│   ├── names.py
+│   ├── tracing.py
+│   ├── metrics.py
+│   ├── logging.py
+│   ├── pricing.py
+│   ├── instrument.py
+│   ├── report.py
+│   └── cli.py
+├── data/
+│   └── workload.jsonl
+├── tests/
+└── artifacts/
+```
+
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+@dataclass(frozen=True)
+class Usage:
+    model: str
+    input_tokens: int
+    output_tokens: int
+
+@dataclass(frozen=True)
+class RequestResult:
+    answer: str
+    usage: Usage
+
+class Telemetry(Protocol):
+    def span(self, name: str, attributes: dict[str, object]): ...
+    def add_counter(self, name: str, value: int, attributes: dict[str, str]): ...
+    def record_histogram(self, name: str, value: float, attributes: dict[str, str]): ...
+
+def ask(question: str, principal: str, telemetry: Telemetry) -> RequestResult: ...
+
+def estimated_cost(usage: Usage, price_table: dict, table_version: str) -> float: ...
+
+def build_report(trace_path: str, metric_path: str, log_path: str) -> str: ...
+```
+
+The protocol keeps the fixture testable, while the concrete adapter uses OpenTelemetry.
+The report reads exported records; it does not reach into the running application to infer
+what happened.
+
+## Run four disclosed scenarios
+
+The fixture contains 80 requests divided evenly among four labeled scenarios:
+
+| Scenario | Supplied behavior | Trace evidence to find |
+|---|---|---|
+| Healthy | all stages return normally | complete tree and bounded stage times |
+| Slow retrieval | retrieval waits for a fixed delay | longer `retrieval.search` and root spans |
+| Oversized context | retriever returns long readable chunks | higher input tokens and estimated cost |
+| Model error | model raises a known fixture exception | errored model/root spans and correlated log |
+
+The labels are available before inspection. This makes the task an instrumentation check:
+can the emitted data reveal a condition whose cause is already known? Do not tune the
+report until every scenario looks dramatic. A weak or missing signal is a result that may
+expose incomplete instrumentation.
+
+For each scenario, select one trace and reconstruct its path. Then aggregate all 80
+requests and compare stage latency, token use, cost, and errors. Explain which recorded
+fields support each statement and which conclusions the telemetry cannot support.
+
+## Check instrumentation quality
+
+Unit tests cover nested parent/child relationships, independent concurrent contexts,
+monotonic nonnegative durations, span closure after exceptions, bounded attributes,
+unknown price entries, and unchanged application outputs with telemetry enabled or
+disabled.
+
+Integration tests run one case per scenario and verify:
+
+- every request has one root span and the expected children;
+- every completed span shares the request's trace ID;
+- model usage appears only on the model span and request rollup;
+- the known error is visible in the span status and correlated log;
+- no forbidden content keys or fixture canaries appear in exported telemetry;
+- metric counts equal the number of completed requests.
+
+Also measure instrumentation overhead. Run the deterministic healthy fixture with a no-op
+adapter and with local export, alternating their order across repetitions. Report both
+distributions and the limitations of such a small local comparison. The lesson does not
+require a particular percentage improvement or overhead ceiling.
+
+## Build sequence — 17 hours
+
+1. **Read the fixture and contract, 2 hours.** Run one healthy request, draw the expected
+   span tree, and define the allowed attributes and units.
+2. **Trace instrumentation, 4 hours.** Add root and child spans, propagate context through
+   concurrent requests, and preserve errors and return values.
+3. **Metrics, logs, and cost, 4 hours.** Add bounded aggregates, one correlated error log,
+   and versioned synthetic cost estimates.
+4. **Known workloads, 3 hours.** Replay all four disclosed scenarios and verify that the
+   expected evidence appears without reading raw content.
+5. **Report and overhead, 4 hours.** Render example trace trees and aggregate tables,
+   measure local overhead, and document missing signals and limitations.
+
+## Commands and artifact
+
+Run the core exercise locally:
+
+```bash
+uv sync
+uv run pytest tests -q
+uv run python -m telemetry_lab.cli replay --workload data/workload.jsonl --out artifacts/raw
+uv run python -m telemetry_lab.cli report --input artifacts/raw --out artifacts/report.md
+uv run python -m telemetry_lab.cli overhead --repetitions 20 --out artifacts/overhead.json
+```
+
+The final report contains the telemetry contract, one trace tree per scenario, latency and
+token tables, estimated cost with its price version, the correlated error example, content
+leak checks, aggregate reconciliation, overhead results, and at least one missing or
+ambiguous signal. Default commands make no network calls.
+
+## Hardware, cost, and optional depth
+
+The core exercise runs on a CPU and costs $0. It uses local exporters and deterministic
+retrieval and model fixtures. An optional extension may send telemetry to a local
+OpenTelemetry collector and an established trace viewer, but that deployment is not part
+of the 17-hour core.
+
+Sampling, cross-service propagation, collector reliability, retention, live dashboards,
+alerts, and input-drift detection are optional studies. Systems Guide 14 uses
+instrumentation like this to investigate an undisclosed fault; this guide stops after you
+can emit, inspect, and reconcile telemetry for known behavior.
+
+## Agent-Era Study Lens
+
+- **Delegate to your AI agent:** Document-QA fixture, OpenTelemetry console/JSON exporter setup, and 4-workload runner.
+- **Inspect or write yourself:** Span wrapping around each stage (`validate`, `authz`, `retrieve`, `assemble_prompt`, `model_call`) with correlated `trace_id`, token counts, and estimated cost attributes.
+- **Break on purpose:** Omit `trace_id` propagation across an async boundary or log raw PII/prompt bodies — verify why unlinked spans destroy root-cause diagnosis and unredacted telemetry creates compliance leaks.
+
+## Learning Resources
+
+**Start here (streamlined explainers):**
+- OpenTelemetry Docs, [*Tracing & Context Propagation Concepts*](https://opentelemetry.io/docs/concepts/signals/traces/) — clean 10-min intro to spans, attributes, and traces.
+- Charity Majors et al., *Observability Engineering* (Chapters 1–2).
+
+**Canonical paper / spec (optional 10-min check):**
+- OpenTelemetry *Semantic Conventions for Generative AI (`gen_ai.*`)* — skim standard span attribute names for model, tokens, and finish reason.
