@@ -236,3 +236,5 @@ projects/*/_freeze/
 
 # Private learning history (not derived; back up separately)
 /learning/sessions/
+/.tmp
+.DS_Store
